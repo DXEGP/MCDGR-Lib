@@ -158,7 +158,7 @@ void prepareCrashSymbols(HMODULE ownModule) {
     info->SizeOfStruct = sizeof(SYMBOL_INFO);
     info->MaxNameLen = 255;
     DWORD64 displacement = 0;
-    gCrashSymbolsReady = ::SymFromAddr(process, reinterpret_cast<DWORD64>(&prepareCrashSymbols),
+    gCrashSymbolsReady = ::SymFromAddr(process, reinterpret_cast<DWORD64>(reinterpret_cast<void*>(&prepareCrashSymbols)),
                                        &displacement, info) != FALSE;
 }
 
@@ -246,10 +246,10 @@ void installCrashHandlerOnce() {
     installed = true;
     if (::GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                                  | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCSTR>(&dx12CrashFilter), &gCrashOwnModule)) {
+                             reinterpret_cast<LPCSTR>(reinterpret_cast<void*>(&dx12CrashFilter)), &gCrashOwnModule)) {
         prepareCrashSymbols(gCrashOwnModule);
     }
-    SetUnhandledExceptionFilter(&dx12CrashFilter);
+    SetUnhandledExceptionFilter(reinterpret_cast<LPTOP_LEVEL_EXCEPTION_FILTER>(reinterpret_cast<void*>(&dx12CrashFilter)));
 }
 
 int nativeLogLevel() { return gLogLevel; }

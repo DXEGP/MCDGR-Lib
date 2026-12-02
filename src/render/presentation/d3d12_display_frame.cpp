@@ -272,6 +272,12 @@ struct PendingDisplayFrame {
 };
 
 struct DisplayOwner {
+    DisplayOwner() = default;
+    DisplayOwner(const DisplayOwner&) = delete;
+    DisplayOwner& operator=(const DisplayOwner&) = delete;
+    DisplayOwner(DisplayOwner&&) = delete;
+    DisplayOwner& operator=(DisplayOwner&&) = delete;
+
     void* graph = nullptr;
     uint64_t generation = 0;
     uint64_t recordingVersion = 0;

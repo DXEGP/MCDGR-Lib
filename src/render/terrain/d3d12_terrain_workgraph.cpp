@@ -94,14 +94,6 @@ struct TerrainDrawBindingFact {
     bool laneAttachment = false;
     SampledTextureContentCapture sampled;
 
-    bool coversSampledRead(ID3D12Resource* source, uint32_t firstSubresource, uint32_t count) const {
-        if (!sampled.lease || resource.Get() != source) return false;
-        const auto mipLevels = source->GetDesc().MipLevels;
-        const auto layer = firstSubresource / mipLevels;
-        const auto mip = firstSubresource % mipLevels;
-        return layer < sampled.layerCount && mip >= sampled.firstMip &&
-            uint64_t(mip) + count <= uint64_t(sampled.firstMip) + sampled.mipCount;
-    }
 };
 
 struct TerrainDrawResourceFact {

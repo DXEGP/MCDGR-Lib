@@ -96,7 +96,7 @@ mcdr_dlss_input toDlssInput(const mcdr_sr_dispatch& d) {
     in.nearZ = d.cameraNear;
     in.farZ = d.cameraFar;
     in.depthInverted = 1;
-    in.reset = d.reset;
+    in.reset = d.reset != 0 ? 1u : 0u;
     in.depthFormatOrdinal = d.depthFormatOrdinal;
     in.pInColor = static_cast<mcdr_object*>(d.pColorInput);
     in.pInDepth = static_cast<mcdr_object*>(d.pDepth);
@@ -122,6 +122,11 @@ struct SrCreationSignature {
 SrCreationSignature gSrCreationSignature;
 
 struct PreparedSrProvider {
+    PreparedSrProvider() = default;
+    PreparedSrProvider(const PreparedSrProvider&) = delete;
+    PreparedSrProvider& operator=(const PreparedSrProvider&) = delete;
+    PreparedSrProvider(PreparedSrProvider&&) = delete;
+    PreparedSrProvider& operator=(PreparedSrProvider&&) = delete;
     uint64_t token = 0;
     int32_t backend = MCDR_SR_BACKEND_NONE;
     mcdr_sr_dispatch description{};
@@ -148,6 +153,11 @@ int32_t gSrLastDisplayHeight = 0;
 
 class DlssSrProvider final : public IUpscaleProvider {
 public:
+    DlssSrProvider() = default;
+    DlssSrProvider(const DlssSrProvider&) = delete;
+    DlssSrProvider& operator=(const DlssSrProvider&) = delete;
+    DlssSrProvider(DlssSrProvider&&) = delete;
+    DlssSrProvider& operator=(DlssSrProvider&&) = delete;
     SrBackendId backend() const override { return SrBackendId::Dlss; }
 
     std::string failureText() const override { return dlssLastFailureText(); }

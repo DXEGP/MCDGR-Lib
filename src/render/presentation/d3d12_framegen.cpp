@@ -35,6 +35,12 @@ constexpr uint64_t USABLE_GRACE_FRAMES = 300;
 constexpr uint64_t ROLLBACK_FRAMES = 60;
 
 struct FgRegistry {
+    FgRegistry() = default;
+    FgRegistry(const FgRegistry&) = delete;
+    FgRegistry& operator=(const FgRegistry&) = delete;
+    FgRegistry(FgRegistry&&) = delete;
+    FgRegistry& operator=(FgRegistry&&) = delete;
+
     std::mutex mutex;
     std::unique_ptr<IFrameGenProvider> provider;
     int32_t picked = MCDR_FG_BACKEND_NONE;
@@ -96,6 +102,12 @@ struct FgRegistry {
     bool warnedNotUsable = false;
     uint64_t unavailableFrames = 0;
     struct PreparedMode {
+        PreparedMode() = default;
+        PreparedMode(const PreparedMode&) = delete;
+        PreparedMode& operator=(const PreparedMode&) = delete;
+        PreparedMode(PreparedMode&&) = default;
+        PreparedMode& operator=(PreparedMode&&) = default;
+
         uint64_t token = 0;
         mcdr_fg_dispatch description{};
         uint64_t cameraGeneration = 0;
@@ -151,6 +163,12 @@ void logStateChange(const FgRegistry& s, const char* what, int32_t before, int32
 
 class DlssGFrameGenProvider final : public IFrameGenProvider {
 public:
+    DlssGFrameGenProvider() = default;
+    DlssGFrameGenProvider(const DlssGFrameGenProvider&) = delete;
+    DlssGFrameGenProvider& operator=(const DlssGFrameGenProvider&) = delete;
+    DlssGFrameGenProvider(DlssGFrameGenProvider&&) = delete;
+    DlssGFrameGenProvider& operator=(DlssGFrameGenProvider&&) = delete;
+
     FgBackendId backend() const override { return FgBackendId::DlssG; }
 
     void fillCaps(mcdr_fg_caps& out) const override { fillDlssGCaps(out); }
@@ -195,8 +213,8 @@ public:
         std::copy_n(inputs.projection, 16, camera.projection);
         camera.jitterOffsetX = inputs.jitterX;
         camera.jitterOffsetY = inputs.jitterY;
-        camera.mvecScaleX = inputs.mvScaleX / inputs.renderWidth;
-        camera.mvecScaleY = inputs.mvScaleY / inputs.renderHeight;
+        camera.mvecScaleX = static_cast<float>(inputs.mvScaleX) / static_cast<float>(inputs.renderWidth);
+        camera.mvecScaleY = static_cast<float>(inputs.mvScaleY) / static_cast<float>(inputs.renderHeight);
         camera.cameraPosX = inputs.cameraPosition[0];
         camera.cameraPosY = inputs.cameraPosition[1];
         camera.cameraPosZ = inputs.cameraPosition[2];
@@ -212,12 +230,12 @@ public:
         camera.cameraNear = inputs.cameraNear;
         camera.cameraFar = inputs.cameraFar;
         camera.cameraFovRadians = inputs.cameraVerticalFov;
-        camera.cameraAspectRatio = static_cast<float>(inputs.displayWidth) / inputs.displayHeight;
+        camera.cameraAspectRatio = static_cast<float>(inputs.displayWidth) / static_cast<float>(inputs.displayHeight);
         camera.depthInverted = 1;
         camera.cameraMotionIncluded = 1;
         camera.reset = constants_.resetHistory != 0 ? 1u : 0u;
         auto* context = recordingContextForCommandList(inputs.cmdList);
-        const auto transition = [](void* rawContext, void* rawResource, int32_t target) {
+        const auto transition = [](void* rawContext, void* rawResource, int32_t target) noexcept {
             transitionTo(static_cast<CommandContext*>(rawContext),
                 static_cast<ID3D12Resource*>(rawResource), D3D12_RESOURCE_STATE_COMMON,
                 static_cast<D3D12_RESOURCE_STATES>(target));

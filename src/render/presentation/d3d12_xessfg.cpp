@@ -124,7 +124,7 @@ std::wstring selfDirectory() {
     wchar_t path[MAX_PATH] = {};
     if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(&selfDirectory), &self) == FALSE ||
+                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)), &self) == FALSE ||
         self == nullptr || ::GetModuleFileNameW(self, path, MAX_PATH) == 0) {
         return {};
     }
@@ -162,6 +162,11 @@ struct XessFgApi {
 };
 
 struct XessFgRuntime {
+    XessFgRuntime() = default;
+    XessFgRuntime(const XessFgRuntime&) = delete;
+    XessFgRuntime& operator=(const XessFgRuntime&) = delete;
+    XessFgRuntime(XessFgRuntime&&) = delete;
+    XessFgRuntime& operator=(XessFgRuntime&&) = delete;
     std::mutex lock;
     bool attempted = false;
     XessFgApi api{};
@@ -251,6 +256,11 @@ int32_t loadLocked(XessFgRuntime& rt) {
 
 class XessFgFrameGenProvider final : public IFrameGenProvider {
 public:
+    XessFgFrameGenProvider() = default;
+    XessFgFrameGenProvider(const XessFgFrameGenProvider&) = delete;
+    XessFgFrameGenProvider& operator=(const XessFgFrameGenProvider&) = delete;
+    XessFgFrameGenProvider(XessFgFrameGenProvider&&) = delete;
+    XessFgFrameGenProvider& operator=(XessFgFrameGenProvider&&) = delete;
     FgBackendId backend() const override { return FgBackendId::XessFg; }
 
     void fillCaps(mcdr_fg_caps& out) const override { fillXessFgCaps(out); }
@@ -267,14 +277,14 @@ public:
             return;
         }
         if (markerOpen_) {
-            noteMarker(XELL_PRESENT_END, frameId_, "PRESENT_END(late)");
+            noteMarker(XELL_PRESENT_END, frameId_);
         }
         frameId_ = ++markerFrameCounter();
         markerOpen_ = true;
         noteSleep();
-        noteMarker(XELL_SIMULATION_START, frameId_, "SIMULATION_START");
-        noteMarker(XELL_SIMULATION_END, frameId_, "SIMULATION_END");
-        noteMarker(XELL_RENDERSUBMIT_START, frameId_, "RENDERSUBMIT_START");
+        noteMarker(XELL_SIMULATION_START, frameId_);
+        noteMarker(XELL_SIMULATION_END, frameId_);
+        noteMarker(XELL_RENDERSUBMIT_START, frameId_);
     }
 
     void discardFrameInputs() override {
@@ -304,8 +314,8 @@ public:
         }
         frames_ = interp;
         if (xell_ != nullptr && frameId_ != 0) {
-            noteMarker(XELL_RENDERSUBMIT_END, frameId_, "RENDERSUBMIT_END");
-            noteMarker(XELL_PRESENT_START, frameId_, "PRESENT_START");
+            noteMarker(XELL_RENDERSUBMIT_END, frameId_);
+            noteMarker(XELL_PRESENT_START, frameId_);
         }
     }
 
@@ -313,7 +323,7 @@ public:
         historyAccepted_ = false;
         taggedThisFrame_ = false;
         if (xell_ != nullptr && markerOpen_) {
-            noteMarker(XELL_PRESENT_END, frameId_, "PRESENT_END");
+            noteMarker(XELL_PRESENT_END, frameId_);
             markerOpen_ = false;
         }
         if (handle_ == nullptr || api_.getLastPresentStatus == nullptr) {
@@ -378,13 +388,6 @@ public:
         markerFails_ = 0;
     }
 
-void xefgLogCallback(const char* message, xefg_swapchain_logging_level_t level, void* userData)
-{
-    (void)userData;
-    if (message != nullptr) {
-        dbgLogInfo("sdk[%d] %.*s", static_cast<int>(level), 420, message);
-    }
-}
 
 void dumpInfoQueue(ID3D12Device* device, const char* tag)
 {
@@ -802,7 +805,7 @@ private:
         }
     }
 
-    void noteMarker(xell_latency_marker_type_t marker, uint32_t frameId, const char* name)
+    void noteMarker(xell_latency_marker_type_t marker, uint32_t frameId)
     {
         XellApi& xell = xellApi();
         if (xell_ == nullptr || !xell.ready())

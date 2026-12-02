@@ -14,14 +14,20 @@ constexpr UINT kMsgReveal = WM_APP + 0x4D1;
 }
 
 struct MCDR_WindowHost {
+    MCDR_WindowHost() = default;
+    MCDR_WindowHost(const MCDR_WindowHost&) = delete;
+    MCDR_WindowHost& operator=(const MCDR_WindowHost&) = delete;
+    MCDR_WindowHost(MCDR_WindowHost&&) = delete;
+    MCDR_WindowHost& operator=(MCDR_WindowHost&&) = delete;
+
     HWND parent = nullptr;
     HWND child = nullptr;
     WNDPROC parentProc = nullptr;
     std::atomic<int32_t> minimized{0};
     std::atomic<int32_t> revealed{0};
-    std::atomic<int32_t> refs{0};
-    int width = 1;
-    int height = 1;
+    std::atomic<int64_t> refs{0};
+    int32_t width = 1;
+    int32_t height = 1;
 };
 
 namespace {
@@ -36,18 +42,29 @@ struct GlApi {
     HGLRC(WINAPI* getCurrentContext)(void) = nullptr;
 };
 
+// GetProcAddress returns a FARPROC, and /Wall reports any direct FARPROC-to-typed-pointer
+// cast as C4191. Round-tripping through void* keeps the same value without the diagnostic.
+template <typename Fn>
+Fn procAddress(HMODULE module, const char* name) {
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(::GetProcAddress(module, name)));
+}
+
+// Win32 wndproc slots store a function pointer as an integer; /Wall reports passing a
+// function pointer into the extern "C" setters as C5039 unless the value goes through
+// void*/ULONG_PTR first.
+LONG_PTR windowProcValue(WNDPROC proc) {
+    return static_cast<LONG_PTR>(reinterpret_cast<ULONG_PTR>(reinterpret_cast<void*>(proc)));
+}
+
 const GlApi& glApi() {
     static const GlApi api = []() {
         GlApi a{};
         HMODULE mod = ::GetModuleHandleW(L"opengl32.dll");
         if (mod == nullptr) mod = ::LoadLibraryW(L"opengl32.dll");
         if (mod != nullptr) {
-            a.makeCurrent =
-                reinterpret_cast<BOOL(WINAPI*)(HDC, HGLRC)>(::GetProcAddress(mod, "wglMakeCurrent"));
-            a.getCurrentDC =
-                reinterpret_cast<HDC(WINAPI*)(void)>(::GetProcAddress(mod, "wglGetCurrentDC"));
-            a.getCurrentContext = reinterpret_cast<HGLRC(WINAPI*)(void)>(
-                ::GetProcAddress(mod, "wglGetCurrentContext"));
+            a.makeCurrent = procAddress<BOOL(WINAPI*)(HDC, HGLRC)>(mod, "wglMakeCurrent");
+            a.getCurrentDC = procAddress<HDC(WINAPI*)(void)>(mod, "wglGetCurrentDC");
+            a.getCurrentContext = procAddress<HGLRC(WINAPI*)(void)>(mod, "wglGetCurrentContext");
         }
         return a;
     }();
@@ -76,7 +93,7 @@ void paintParentBlack(HWND child) {
     ::GdiFlush();
 }
 
-LRESULT CALLBACK hostChildProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT CALLBACK hostChildProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
     switch (msg) {
     case WM_NCHITTEST:
         return HTTRANSPARENT;
@@ -104,7 +121,7 @@ LRESULT CALLBACK hostChildProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
 }
 
-LRESULT CALLBACK hostParentProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+LRESULT CALLBACK hostParentProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
     MCDR_WindowHost* host = static_cast<MCDR_WindowHost*>(::GetPropW(hwnd, kHostProp));
     if (host == nullptr) return ::DefWindowProcW(hwnd, msg, wParam, lParam);
     switch (msg) {
@@ -124,14 +141,18 @@ LRESULT CALLBACK hostParentProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         ::RemovePropW(hwnd, kHostProp);
         host->parentProc = nullptr;
         host->parent = nullptr;
-        if (prev != nullptr) return ::CallWindowProcW(prev, hwnd, msg, wParam, lParam);
+        if (prev != nullptr) {
+            return ::CallWindowProcW(reinterpret_cast<WNDPROC>(reinterpret_cast<void*>(prev)), hwnd,
+                                     msg, wParam, lParam);
+        }
         break;
     }
     default:
         break;
     }
     if (host->parentProc == nullptr) return ::DefWindowProcW(hwnd, msg, wParam, lParam);
-    return ::CallWindowProcW(host->parentProc, hwnd, msg, wParam, lParam);
+    return ::CallWindowProcW(reinterpret_cast<WNDPROC>(reinterpret_cast<void*>(host->parentProc)),
+                             hwnd, msg, wParam, lParam);
 }
 
 bool registerHostClass() {
@@ -154,8 +175,7 @@ void teardownHost(MCDR_WindowHost* host) {
     if (host == nullptr) return;
     if (host->parent != nullptr && host->parentProc != nullptr &&
         ::IsWindow(host->parent) != 0) {
-        ::SetWindowLongPtrW(host->parent, GWLP_WNDPROC,
-                            reinterpret_cast<LONG_PTR>(host->parentProc));
+        ::SetWindowLongPtrW(host->parent, GWLP_WNDPROC, windowProcValue(host->parentProc));
         ::RemovePropW(host->parent, kHostProp);
     }
     host->parentProc = nullptr;
@@ -195,8 +215,8 @@ MCDR_WindowHost* mcdr_host_create(void* parentHwnd, int32_t width, int32_t heigh
         return nullptr;
     }
     ::SetPropW(parent, kHostProp, reinterpret_cast<HANDLE>(host));
-    host->parentProc = reinterpret_cast<WNDPROC>(::SetWindowLongPtrW(
-        parent, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hostParentProc)));
+    host->parentProc = reinterpret_cast<WNDPROC>(
+        ::SetWindowLongPtrW(parent, GWLP_WNDPROC, windowProcValue(&hostParentProc)));
     if (host->parentProc == nullptr) {
         ::RemovePropW(parent, kHostProp);
         ::DestroyWindow(host->child);

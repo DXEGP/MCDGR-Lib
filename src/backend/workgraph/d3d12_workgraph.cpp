@@ -331,8 +331,8 @@ static mcdr::Result<void> dispatchInput(void* opaqueContext, void* opaqueProgram
     }
     if (gpuInput == 0 && recordCount == 0) return {};
     for (uint32_t index = 0; index < addressCount; ++index) {
-        const uint64_t alignment = program.bindings[index].kind == 0 ? 256 :
-            (program.bindings[index].kind <= 2 ? 4 : 1);
+        const uint64_t alignment = program.bindings[index].kind == 0 ? 256ull :
+            (program.bindings[index].kind <= 2 ? 4ull : 1ull);
         if (rootAddresses[index] == 0 || rootAddresses[index] % alignment != 0) {
             return mcdr::err("workgraph.dispatch", "Invalid root buffer address alignment");
         }

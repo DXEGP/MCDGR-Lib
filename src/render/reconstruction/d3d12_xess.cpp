@@ -189,7 +189,7 @@ std::wstring selfDirectory() {
     wchar_t path[MAX_PATH] = {};
     if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(&selfDirectory), &self) == FALSE ||
+                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)), &self) == FALSE ||
         self == nullptr || ::GetModuleFileNameW(self, path, MAX_PATH) == 0) {
         return {};
     }
@@ -220,6 +220,11 @@ struct XessApi {
 };
 
 struct XessRuntime {
+    XessRuntime() = default;
+    XessRuntime(const XessRuntime&) = delete;
+    XessRuntime& operator=(const XessRuntime&) = delete;
+    XessRuntime(XessRuntime&&) = delete;
+    XessRuntime& operator=(XessRuntime&&) = delete;
     std::mutex lock;
     bool attempted = false;
     XessApi api{};
@@ -300,32 +305,6 @@ bool isAvailable(std::string& why) {
     return ok;
 }
 
-xess_quality_settings_t qualityForRatio(double ratio) {
-    struct Entry {
-        double ratio;
-        xess_quality_settings_t setting;
-    };
-    static const Entry kTable[] = {
-        {1.00, XESS_QUALITY_SETTING_AA},
-        {1.30, XESS_QUALITY_SETTING_ULTRA_QUALITY_PLUS},
-        {1.50, XESS_QUALITY_SETTING_ULTRA_QUALITY},
-        {1.70, XESS_QUALITY_SETTING_QUALITY},
-        {2.00, XESS_QUALITY_SETTING_BALANCED},
-        {2.30, XESS_QUALITY_SETTING_PERFORMANCE},
-        {3.00, XESS_QUALITY_SETTING_ULTRA_PERFORMANCE},
-    };
-    if (!(ratio > 0.0) || !std::isfinite(ratio)) { return XESS_QUALITY_SETTING_QUALITY; }
-    double bestDistance = 1.0e9;
-    xess_quality_settings_t best = XESS_QUALITY_SETTING_QUALITY;
-    for (const Entry& entry : kTable) {
-        const double distance = std::fabs(ratio - entry.ratio);
-        if (distance < bestDistance) {
-            bestDistance = distance;
-            best = entry.setting;
-        }
-    }
-    return best;
-}
 
 Dx12Object* asObject(void* handle) {
     return handle == nullptr ? nullptr : static_cast<Dx12Object*>(handle);
@@ -360,6 +339,11 @@ void fillCapsFields(mcdr_sr_caps& out, bool available, const std::string& note) 
 
 class XessSrProvider final : public IUpscaleProvider {
 public:
+    XessSrProvider() = default;
+    XessSrProvider(const XessSrProvider&) = delete;
+    XessSrProvider& operator=(const XessSrProvider&) = delete;
+    XessSrProvider(XessSrProvider&&) = delete;
+    XessSrProvider& operator=(XessSrProvider&&) = delete;
     SrBackendId backend() const override { return SrBackendId::XeSS; }
 
     std::string failureText() const override { return problem_; }
@@ -787,7 +771,7 @@ private:
             return;
         }
         const uint64_t kAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-        auto alignUp = [kAlign](uint64_t v) { return (v + kAlign - 1) & ~(kAlign - 1); };
+        auto alignUp = [](uint64_t v) { return (v + kAlign - 1) & ~(kAlign - 1); };
         D3D12_HEAP_DESC desc{};
         desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
         desc.Properties.CreationNodeMask = 1;

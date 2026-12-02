@@ -798,6 +798,12 @@ void releaseMeshRootSignature(uint64_t rootSignature) {
 namespace {
 
 struct TerrainTileRoute {
+    TerrainTileRoute() = default;
+    TerrainTileRoute(const TerrainTileRoute&) = delete;
+    TerrainTileRoute& operator=(const TerrainTileRoute&) = delete;
+    TerrainTileRoute(TerrainTileRoute&&) = delete;
+    TerrainTileRoute& operator=(TerrainTileRoute&&) = delete;
+
     struct SourceBinding {
         uint64_t identity = 0;
         uint64_t generation = 0;

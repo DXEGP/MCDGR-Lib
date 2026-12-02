@@ -80,6 +80,11 @@ struct BlitPipeline;
 struct SharpenPipeline;
 
 struct DeviceContext {
+    DeviceContext() = default;
+    DeviceContext(const DeviceContext&) = delete;
+    DeviceContext& operator=(const DeviceContext&) = delete;
+    DeviceContext(DeviceContext&&) = default;
+    DeviceContext& operator=(DeviceContext&&) = default;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Device2> device2;
 
@@ -217,11 +222,21 @@ struct TextureWriteRecording {
     uint32_t subresourceCount = 0;
 };
 struct TextureWriteRecordingEntry {
+    TextureWriteRecordingEntry() = default;
+    TextureWriteRecordingEntry(const TextureWriteRecordingEntry&) = delete;
+    TextureWriteRecordingEntry& operator=(const TextureWriteRecordingEntry&) = delete;
+    TextureWriteRecordingEntry(TextureWriteRecordingEntry&&) = default;
+    TextureWriteRecordingEntry& operator=(TextureWriteRecordingEntry&&) = default;
     std::shared_ptr<void> budget;
     TextureWriteRecording recording;
     std::unique_ptr<TextureWriteRecordingEntry> next;
 };
 struct Dx12Object {
+    Dx12Object() = default;
+    Dx12Object(const Dx12Object&) = delete;
+    Dx12Object& operator=(const Dx12Object&) = delete;
+    Dx12Object(Dx12Object&&) = delete;
+    Dx12Object& operator=(Dx12Object&&) = delete;
     enum class Kind { Texture, Buffer, Sampler, TextureView, ComputePipeline };
 
     Kind kind = Kind::Buffer;
@@ -325,7 +340,17 @@ struct OitLaneOperationProvenance {
 };
 
 struct Dx12Pipeline {
+    Dx12Pipeline() = default;
+    Dx12Pipeline(const Dx12Pipeline&) = delete;
+    Dx12Pipeline& operator=(const Dx12Pipeline&) = delete;
+    Dx12Pipeline(Dx12Pipeline&&) = delete;
+    Dx12Pipeline& operator=(Dx12Pipeline&&) = delete;
     struct TileRoute {
+        TileRoute() = default;
+        TileRoute(const TileRoute&) = delete;
+        TileRoute& operator=(const TileRoute&) = delete;
+        TileRoute(TileRoute&&) = delete;
+        TileRoute& operator=(TileRoute&&) = delete;
         ComPtr<ID3D12RootSignature> root;
         ComPtr<ID3D12PipelineState> pso;
         uint64_t programGeneration = 0;
@@ -580,6 +605,11 @@ struct DisplayPresentResult {
 };
 
 struct CommandContext {
+    CommandContext() = default;
+    CommandContext(const CommandContext&) = delete;
+    CommandContext& operator=(const CommandContext&) = delete;
+    CommandContext(CommandContext&&) = delete;
+    CommandContext& operator=(CommandContext&&) = delete;
     ComPtr<ID3D12CommandAllocator> allocators[3];
     ComPtr<ID3D12GraphicsCommandList> commandLists[3];
     ComPtr<ID3D12GraphicsCommandList10> workGraphCommandLists[3];
@@ -1141,6 +1171,11 @@ mcdr::Result<void> drawMeshlets(CommandContext* ctx, Dx12Object* vertexBuffer, l
 constexpr UINT kSurfaceBufferCount = 3;
 
 struct Dx12Surface {
+    Dx12Surface() = default;
+    Dx12Surface(const Dx12Surface&) = delete;
+    Dx12Surface& operator=(const Dx12Surface&) = delete;
+    Dx12Surface(Dx12Surface&&) = delete;
+    Dx12Surface& operator=(Dx12Surface&&) = delete;
     std::mutex presentMutex;
     ComPtr<IDXGISwapChain3> swapChain;
     uintptr_t hwnd = 0;

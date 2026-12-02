@@ -13,6 +13,11 @@ public:
     SegmentedDescriptorAllocator(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type, bool shaderVisible,
                                  UINT sections, UINT descriptorsPerSection, UINT workerCount = 1);
 
+    SegmentedDescriptorAllocator(const SegmentedDescriptorAllocator&) = delete;
+    SegmentedDescriptorAllocator& operator=(const SegmentedDescriptorAllocator&) = delete;
+    SegmentedDescriptorAllocator(SegmentedDescriptorAllocator&&) = delete;
+    SegmentedDescriptorAllocator& operator=(SegmentedDescriptorAllocator&&) = delete;
+
     bool valid() const { return m_heap != nullptr; }
 
     UINT sectionCount() const { return m_sections; }
@@ -20,7 +25,7 @@ public:
     UINT workerCount() const { return m_workerCount; }
     UINT inFlightFrames() const { return m_workerCount ? m_sections / m_workerCount : 0; }
     UINT increment() const { return m_inc; }
-    bool shaderVisible() const { return m_shaderVisible; }
+    bool shaderVisible() const { return m_gpuStart.ptr != 0; }
     ID3D12DescriptorHeap* heap() const { return m_heap.Get(); }
 
     UINT sectionFor(UINT frameIndex, UINT workerIndex) const;
@@ -36,10 +41,20 @@ public:
     void reset();
 
 private:
+    // Every member is 8 bytes wide: a 32-bit counter next to mutex/freeList would leave
+    // a hole that /Wall reports as C4820, and the implicit copy/move would be reported
+    // as deleted (C4625/C4626/C5026/C5027).
     struct Section {
-        std::atomic<UINT> next{0};
+        Section() = default;
+
         std::mutex mutex;
+        std::atomic<UINT64> next{0};
         std::vector<UINT> freeList;
+
+        Section(const Section&) = delete;
+        Section& operator=(const Section&) = delete;
+        Section(Section&&) = delete;
+        Section& operator=(Section&&) = delete;
     };
 
     ComPtr<ID3D12DescriptorHeap> m_heap;
@@ -49,7 +64,6 @@ private:
     UINT m_sections = 0;
     UINT m_descriptorsPerSection = 0;
     UINT m_workerCount = 1;
-    bool m_shaderVisible = false;
     std::unique_ptr<Section[]> m_sectionsState;
 };
 

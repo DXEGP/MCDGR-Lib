@@ -1,8 +1,17 @@
 # MCDR
 
 纯 C ABI + C++23 模块的 native DLL。构建：msvc **v145**（VS2026 / MSBuild）+
-`/std:c++latest`，警告级别 **/W3 且 `TreatWarningAsError=true`**，`MCDR\MCDR.vcxproj`，
+`/std:c++latest`，警告级别 **/Wall 且 `TreatWarningAsError=true`**，`MCDR\MCDR.vcxproj`，
 配置 Release|x64（Debug|x64 亦可）。
+
+第三方头一律按 external 处理：Windows SDK、MSVC STL、`external\*` 与 `vcpkg_installed` 都写进
+`AdditionalOptions` 的 `/external:I`，配 `ExternalWarningLevel=TurnOffAllWarnings`。**MSBuild 的
+`ExternalIncludePath` 属性不产生 `/external:I`**（只并进 `IncludePath`/`ExcludePath`），写它无效。
+本树自己的告警一条都不豁免，`DisableSpecificWarnings` 只留
+`4820;4061;4191;4686;4710;4711;5045` 这七个结构性噪声（ABI/上下文结构的有意填充、枚举子集走
+default、`GetProcAddress` 原型转换、MSVC 14.52 `<format>` 自身的 UDT 返回约定、`/GL` 链接期的
+内联与 Spectre 提示），逐条理由写在 vcxproj 内注释里。新增代码撞上这七个之外的告警时改代码，
+不要往列表里加编号。
 
 ## 布局
 

@@ -35,7 +35,7 @@ std::wstring moduleDirectory() {
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                                 | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&moduleDirectory), &self)) {
+                            reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&moduleDirectory)), &self)) {
         return std::wstring();
     }
     wchar_t path[MAX_PATH] = {};

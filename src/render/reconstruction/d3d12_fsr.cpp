@@ -27,6 +27,11 @@ void* ffxAllocCb(void*, uint64_t size) { return std::malloc(static_cast<size_t>(
 void ffxDeallocCb(void*, void* mem) { std::free(mem); }
 
 struct FsrHeapBroker {
+    FsrHeapBroker() = default;
+    FsrHeapBroker(const FsrHeapBroker&) = delete;
+    FsrHeapBroker& operator=(const FsrHeapBroker&) = delete;
+    FsrHeapBroker(FsrHeapBroker&&) = delete;
+    FsrHeapBroker& operator=(FsrHeapBroker&&) = delete;
     std::mutex lock;
     ID3D12Device* device = nullptr;
     ComPtr<ID3D12Heap> shared;
@@ -67,7 +72,7 @@ ffxReturnCode_t fsrHeapAlloc(uint32_t, const D3D12_HEAP_DESC* desc, bool aliasab
     if (!shareable) { return createLooseHeap(desc, out, offset); }
 
     const uint64_t kAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    auto alignUp = [kAlign](uint64_t v) { return (v + kAlign - 1) & ~(kAlign - 1); };
+    auto alignUp = [](uint64_t v) { return (v + kAlign - 1) & ~(kAlign - 1); };
     const uint64_t need = alignUp(desc->SizeInBytes);
     if (b.shared == nullptr) {
         const uint64_t cap = alignUp(std::max<uint64_t>(need * 4, 96ull << 20));
@@ -135,7 +140,7 @@ std::wstring selfDirectory() {
     wchar_t path[MAX_PATH] = {};
     if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(&selfDirectory), &self) == FALSE ||
+                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)), &self) == FALSE ||
         self == nullptr || ::GetModuleFileNameW(self, path, MAX_PATH) == 0) {
         return {};
     }
@@ -159,6 +164,11 @@ struct FfxApi {
 };
 
 struct FfxRuntime {
+    FfxRuntime() = default;
+    FfxRuntime(const FfxRuntime&) = delete;
+    FfxRuntime& operator=(const FfxRuntime&) = delete;
+    FfxRuntime(FfxRuntime&&) = delete;
+    FfxRuntime& operator=(FfxRuntime&&) = delete;
     std::mutex lock;
     bool attempted = false;
     FfxApi api{};
@@ -266,6 +276,11 @@ void fillCapsFields(mcdr_sr_caps& out, bool available, const std::string& note) 
 
 class FsrSrProvider final : public IUpscaleProvider {
 public:
+    FsrSrProvider() = default;
+    FsrSrProvider(const FsrSrProvider&) = delete;
+    FsrSrProvider& operator=(const FsrSrProvider&) = delete;
+    FsrSrProvider(FsrSrProvider&&) = delete;
+    FsrSrProvider& operator=(FsrSrProvider&&) = delete;
     SrBackendId backend() const override { return SrBackendId::Fsr; }
 
     std::string failureText() const override { return problem_; }

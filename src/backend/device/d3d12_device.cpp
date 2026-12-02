@@ -158,7 +158,7 @@ std::atomic<long long> gLiveBuf{0};
 std::atomic<long long> gLiveUploadBytes{0};
 std::atomic<long long> gLiveDefaultBytes{0};
 std::atomic<long long> gLiveReadbackBytes{0};
-static void accountLiveBuffer(D3D12_HEAP_TYPE heapType, long long bytes) {
+void accountLiveBuffer(D3D12_HEAP_TYPE heapType, long long bytes) {
     if (heapType == D3D12_HEAP_TYPE_UPLOAD) gLiveUploadBytes += bytes;
     else if (heapType == D3D12_HEAP_TYPE_READBACK) gLiveReadbackBytes += bytes;
     else gLiveDefaultBytes += bytes;
@@ -443,7 +443,7 @@ PFN_SL_D3D12CreateDevice interposerCreateDeviceFn() {
         HMODULE self = nullptr;
         if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                  reinterpret_cast<LPCWSTR>(&interposerCreateDeviceFn), &self)) {
+                                  reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&interposerCreateDeviceFn)), &self)) {
             return nullptr;
         }
         wchar_t path[MAX_PATH] = {};
@@ -624,7 +624,7 @@ void notifyDlssDeviceReady() {
         wchar_t ownPath[MAX_PATH] = {};
         if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                      GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                 reinterpret_cast<LPCWSTR>(&notifyDlssDeviceReady), &self) != FALSE &&
+                                 reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&notifyDlssDeviceReady)), &self) != FALSE &&
             self != nullptr &&
             ::GetModuleFileNameW(self, ownPath, static_cast<DWORD>(std::size(ownPath))) > 0) {
             std::wstring dir(ownPath);
@@ -843,7 +843,7 @@ AgilityAttempt gAgility;
 std::wstring ownModuleDir() {    HMODULE mod = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                                 | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&ownModuleDir), &mod)
+                            reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&ownModuleDir)), &mod)
         || !mod)
         return {};
     wchar_t path[1024] = {};
@@ -1488,10 +1488,6 @@ mcdr::Result<void*> createBuffer(int usage, long long size) {
             reused->size = size;
             reused->mappedPtr = nullptr;
             DBG_LOG_DEBUG("createBuffer: reused pooled buffer size=%lld usage=0x%x", (long long)size, usage);
-            if (heapType == D3D12_HEAP_TYPE_READBACK) {
-                static std::atomic<int> gRbReuseLog{0};
-                const int n = gRbReuseLog.fetch_add(1);
-            }
             return reused;
         }
     }
@@ -1512,10 +1508,6 @@ mcdr::Result<void*> createBuffer(int usage, long long size) {
     obj->kind = Dx12Object::Kind::Buffer;
     ++gLiveBuf;
     accountLiveBuffer(heapType, static_cast<long long>(alignedSize));
-    if (heapType == D3D12_HEAP_TYPE_READBACK) {
-        static std::atomic<int> gRbLog{0};
-        const int rbn = gRbLog.fetch_add(1);
-    }
     obj->usage = usage;
     obj->size = size;
     obj->heapType = heapType;
@@ -1686,10 +1678,6 @@ void destroyObject(Dx12Object* obj) {
         obj->mappedPtr = nullptr;
     }
     DBG_LOG_DEBUG("destroyObject: kind=%d size=%lld", (int)obj->kind, (long long)obj->size);
-    if (obj->kind == Dx12Object::Kind::Buffer && obj->heapType == D3D12_HEAP_TYPE_READBACK) {
-        static std::atomic<int> gRbDestroyLog{0};
-        const int n = gRbDestroyLog.fetch_add(1);
-    }
     UINT64 required = (gOpenListCount > 0) ? kFenceBlockedByOpenList : (gCtx.queueFenceValue + 1);
     {
         std::lock_guard<std::mutex> lk(gPendingMutex);
@@ -1707,6 +1695,13 @@ mcdr::Result<uint32_t> sampledTextureSubresourceCount(Dx12Object& texture) {
     return total;
 }
 struct SampledTextureVersion {
+    // Owned through shared_ptr only; Dx12Object is neither copyable nor movable, so the
+    // deleted set is stated here instead of being implied.
+    SampledTextureVersion() = default;
+    SampledTextureVersion(const SampledTextureVersion&) = delete;
+    SampledTextureVersion& operator=(const SampledTextureVersion&) = delete;
+    SampledTextureVersion(SampledTextureVersion&&) = delete;
+    SampledTextureVersion& operator=(SampledTextureVersion&&) = delete;
     std::shared_ptr<const void> recording;
     std::shared_ptr<std::atomic<bool>> discarded;
     ComPtr<ID3D12Fence> fence;
@@ -1769,6 +1764,11 @@ struct SampledTextureOwner {
           versions(SampledVersionAllocator<std::weak_ptr<SampledTextureVersion>>{&budgetLimit}) {}
 };
 struct SampledTextureRead {
+    SampledTextureRead() = default;
+    SampledTextureRead(const SampledTextureRead&) = delete;
+    SampledTextureRead& operator=(const SampledTextureRead&) = delete;
+    SampledTextureRead(SampledTextureRead&&) = delete;
+    SampledTextureRead& operator=(SampledTextureRead&&) = delete;
     std::shared_ptr<SampledTextureOwner> owner;
     std::shared_ptr<SampledTextureVersion> version;
     std::shared_ptr<void> sourceViewLease;
@@ -1865,6 +1865,11 @@ SampledTextureContentStatus recordTextureWrite(Dx12Object& texture, CommandConte
     return SampledTextureContentStatus::Ready;
 }
 struct SampledTextureCpuWriteLease {
+    SampledTextureCpuWriteLease() = default;
+    SampledTextureCpuWriteLease(const SampledTextureCpuWriteLease&) = delete;
+    SampledTextureCpuWriteLease& operator=(const SampledTextureCpuWriteLease&) = delete;
+    SampledTextureCpuWriteLease(SampledTextureCpuWriteLease&&) = default;
+    SampledTextureCpuWriteLease& operator=(SampledTextureCpuWriteLease&&) = default;
     std::shared_ptr<void> budget;
     std::shared_ptr<void> sourceLease;
     std::unique_lock<std::mutex> lock;
@@ -2110,11 +2115,11 @@ SampledTextureContentResolution resolveSampledTextureContent(void* opaqueContext
         try {
             auto budget = mcdr::oit_budget::reserve(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, version.budgetLimit);
             if (!budget) return {SampledTextureContentStatus::BudgetExceeded};
-            D3D12_DESCRIPTOR_HEAP_DESC description{};
-            description.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            description.NumDescriptors = 1;
+            D3D12_DESCRIPTOR_HEAP_DESC heapDescription{};
+            heapDescription.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            heapDescription.NumDescriptors = 1;
             ComPtr<ID3D12DescriptorHeap> descriptors;
-            if (FAILED(gCtx.device->CreateDescriptorHeap(&description, IID_PPV_ARGS(&descriptors))))
+            if (FAILED(gCtx.device->CreateDescriptorHeap(&heapDescription, IID_PPV_ARGS(&descriptors))))
                 return {SampledTextureContentStatus::BudgetExceeded};
             const auto descriptor = descriptors->GetCPUDescriptorHandleForHeapStart();
             gCtx.device->CreateShaderResourceView(version.saved.resource.Get(), &read->description, descriptor);
@@ -4376,7 +4381,7 @@ mcdr::Result<void> copyBufferToTexture(CommandContext* ctx, Dx12Object* srcBuf, 
         dst.pResource = dstTex->resource.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.SubresourceIndex = subresource;
-        ctx->commandList->CopyTextureRegion(&dst, dstX, dstY, 0, &src, nullptr);
+        ctx->commandList->CopyTextureRegion(&dst, static_cast<UINT>(dstX), static_cast<UINT>(dstY), 0, &src, nullptr);
     } else {
         const UINT pitch = alignedPitch(rowBytes);
         const UINT64 scratchSize = static_cast<UINT64>(pitch) * rows;
@@ -4425,7 +4430,7 @@ mcdr::Result<void> copyBufferToTexture(CommandContext* ctx, Dx12Object* srcBuf, 
         dst.pResource = dstTex->resource.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.SubresourceIndex = subresource;
-        ctx->commandList->CopyTextureRegion(&dst, dstX, dstY, 0, &src, nullptr);
+        ctx->commandList->CopyTextureRegion(&dst, static_cast<UINT>(dstX), static_cast<UINT>(dstY), 0, &src, nullptr);
     }
     transitionTextureTo(ctx, dstTex, D3D12_RESOURCE_STATE_COMMON);
     writeRecording.completed = true;
@@ -4649,7 +4654,7 @@ mcdr::Result<void> copyTextureToTexture(CommandContext* ctx, Dx12Object* srcTex,
     for (UINT plane = 0; plane < sourceFormatInfo.PlaneCount; ++plane) {
         src.SubresourceIndex = srcSub + plane * sourceDesc.MipLevels * sourceDesc.DepthOrArraySize;
         dst.SubresourceIndex = dstSub + plane * destinationDesc.MipLevels * destinationDesc.DepthOrArraySize;
-        ctx->commandList->CopyTextureRegion(&dst, dstX, dstY, 0, &src, wholeSubresource ? nullptr : &srcBox);
+        ctx->commandList->CopyTextureRegion(&dst, static_cast<UINT>(dstX), static_cast<UINT>(dstY), 0, &src, wholeSubresource ? nullptr : &srcBox);
     }
     transitionTextureTo(ctx, srcTex, D3D12_RESOURCE_STATE_COMMON);
     transitionTextureTo(ctx, dstTex, D3D12_RESOURCE_STATE_COMMON);
@@ -5605,10 +5610,12 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     }
     if (desc.rasterMotion) {
         if (desc.colorCount < 2 ||
-            toDxgiFormat(desc.colorTargets[desc.colorCount - 1].format) != DXGI_FORMAT_R32G32B32A32_FLOAT ||
-            desc.colorTargets[desc.colorCount - 1].writeMask != D3D12_COLOR_WRITE_ENABLE_ALL)
+            toDxgiFormat(desc.colorTargets[static_cast<size_t>(desc.colorCount) - 1].format) !=
+                DXGI_FORMAT_R32G32B32A32_FLOAT ||
+            desc.colorTargets[static_cast<size_t>(desc.colorCount) - 1].writeMask !=
+                D3D12_COLOR_WRITE_ENABLE_ALL)
             return mcdr::err("createGraphicsPipeline", "raster motion requires a world target and a final full RGBA32_FLOAT MRT");
-        const auto& motion = desc.colorTargets[desc.colorCount - 1];
+        const auto& motion = desc.colorTargets[static_cast<size_t>(desc.colorCount) - 1];
         if (motion.blendEnabled) {
             if (motion.srcColor != 11 || motion.dstColor != 9 || motion.colorOp != 0 ||
                 motion.srcAlpha != 11 || motion.dstAlpha != 9 || motion.alphaOp != 0)
@@ -5968,7 +5975,7 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     blend.IndependentBlendEnable = TRUE;
     int numRT = 0;
     for (int i = 0; i < desc.colorCount; ++i) {
-        const PipelineDesc::ColorTarget& ct = desc.colorTargets[i];
+        const PipelineDesc::ColorTarget& ct = desc.colorTargets[static_cast<size_t>(i)];
         if (ct.format < 0) continue;
         numRT = i + 1;
         D3D12_RENDER_TARGET_BLEND_DESC& rt = blend.RenderTarget[i];
@@ -6023,19 +6030,19 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     pipeline->rasterMotionWritesWorldColor = false;
     const int worldColorCount = desc.colorCount - (desc.rasterMotion ? 1 : 0);
     for (int targetIndex = 0; targetIndex < worldColorCount; ++targetIndex) {
-        const auto& target = desc.colorTargets[targetIndex];
+        const auto& target = desc.colorTargets[static_cast<size_t>(targetIndex)];
         if (target.format >= 0 && target.writeMask != 0) pipeline->rasterMotionWritesWorldColor = true;
     }
     pipeline->colorTargetCount = static_cast<UINT>(numRT);
-    pipeline->colorTargetFormats.reserve(numRT);
+    pipeline->colorTargetFormats.reserve(static_cast<size_t>(numRT));
     for (int index = 0; index < numRT; ++index) {
-        const auto format = desc.colorTargets[index].format;
+        const auto format = desc.colorTargets[static_cast<size_t>(index)].format;
         pipeline->colorTargetFormats.push_back(format < 0 ? DXGI_FORMAT_UNKNOWN : toDxgiFormat(format));
     }
     pipeline->depthTargetFormat = desc.hasDepth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN;
 
     for (UINT slot = 0; slot < 16; ++slot) {
-        if (slotStride[slot] != 0) pipeline->vertexStrides[slot] = slotStride[slot];
+        if (slotStride[slot] != 0) pipeline->vertexStrides[static_cast<int>(slot)] = slotStride[slot];
     }
 
     auto buildPso = [&](DXGI_FORMAT dsvFormat, bool depthEnable, D3D12_DEPTH_WRITE_MASK depthWrite,
@@ -6063,7 +6070,7 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
         pso.PrimitiveTopologyType = toTopologyType(desc.topology);
         pso.NumRenderTargets = static_cast<UINT>(numRT);
         for (int i = 0; i < desc.colorCount; ++i) {
-            const PipelineDesc::ColorTarget& ct = desc.colorTargets[i];
+            const PipelineDesc::ColorTarget& ct = desc.colorTargets[static_cast<size_t>(i)];
             pso.RTVFormats[i] = ct.format < 0 ? DXGI_FORMAT_UNKNOWN : toDxgiFormat(ct.format);
         }
         pso.DSVFormat = dsvFormat;
@@ -6278,7 +6285,7 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
                 depthOnly.BlendState = blend;
                 depthOnly.NumRenderTargets = static_cast<UINT>(numRT);
                 for (int index = 0; index < desc.colorCount; ++index) {
-                    const auto format = desc.colorTargets[index].format;
+                    const auto format = desc.colorTargets[static_cast<size_t>(index)].format;
                     depthOnly.RTVFormats[index] = format < 0 ? DXGI_FORMAT_UNKNOWN : toDxgiFormat(format);
                 }
             }
@@ -6465,7 +6472,7 @@ mcdr::Result<void> setVertexBuffer(CommandContext* ctx, int slot, Dx12Object* bu
     ctx->commandList->IASetVertexBuffers(static_cast<UINT>(slot), 1, &vb);
     ctx->graphicsVertexBuffers[slot] = buffer;
     ctx->graphicsVertexViews[slot] = vb;
-    ctx->graphicsVertexSlices[slot] = length != 0;
+    ctx->graphicsVertexSlices[static_cast<size_t>(slot)] = length != 0;
     retainObjectForRecording(ctx, buffer);
     DBG_LOG_DEBUG("setVertexBuffer: slot=%d buf=%p size=%lld off=%lld javaStride=%d effStride=%d heap=%d",
                   slot, (void*)buffer, (long long)buffer->size, (long long)offset, (int)stride,
@@ -7401,7 +7408,7 @@ mcdr::Result<void> freezeTileDraw(CommandContext* context, GraphicsCommandPacket
         auto* buffer = context->graphicsVertexBuffers[slot];
         const auto& view = packet.vertices[slot];
         if (!stride || !view.SizeInBytes || stride != view.StrideInBytes) return explain("vertex stride");
-        const auto stepRate = route.vertexStepRates[slot];
+        const auto stepRate = route.vertexStepRates[static_cast<size_t>(slot)];
         uint64_t firstByte = 0;
         uint64_t bytes = view.SizeInBytes;
         if (stepRate) {
@@ -7412,7 +7419,7 @@ mcdr::Result<void> freezeTileDraw(CommandContext* context, GraphicsCommandPacket
             if (uint64_t(draw.firstVertexOrIndex) + draw.count > bytes / stride) return explain("vertex range");
             firstByte = uint64_t(draw.firstVertexOrIndex) * stride;
             bytes = uint64_t(draw.count) * stride;
-        } else if (!context->graphicsVertexSlices[slot]) {
+        } else if (!context->graphicsVertexSlices[static_cast<size_t>(slot)]) {
             return explain("missing vertex range");
         }
         const auto offset = view.BufferLocation - buffer->resource->GetGPUVirtualAddress();
@@ -7436,7 +7443,8 @@ mcdr::Result<void> freezeTileDraw(CommandContext* context, GraphicsCommandPacket
             return explain("shader buffer binding");
         const auto state = binding.type == 0 ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
             : D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-        if (!appendBuffer(binding.buffer, binding.offset, binding.length, state)) return explain("shader buffer range");
+        if (!appendBuffer(binding.buffer, static_cast<uint64_t>(binding.offset),
+                         static_cast<uint64_t>(binding.length), state)) return explain("shader buffer range");
     }
     packet.sampledReads.resize(bindings.size());
     for (size_t i = 0; i < bindings.size(); ++i) {
@@ -7568,7 +7576,8 @@ mcdr::Result<std::shared_ptr<GraphicsCommandPacket>> prepareGraphicsCommand(Comm
     packet->topology = pipeline->topology;
     packet->bindingTypes = pipeline->graphicsBindingTypes;
     for (const auto& input : pipeline->vertexStrides)
-        if (input.first >= 0 && input.first < 16) packet->vertexStrides[input.first] = input.second;
+        if (input.first >= 0 && input.first < 16)
+            packet->vertexStrides[static_cast<size_t>(input.first)] = input.second;
     packet->shadingRate = context->recordedShadingRate;
     std::copy_n(context->recordedShadingCombiners, 2, packet->shadingCombiners);
     std::copy_n(context->graphicsVertexViews, 16, packet->vertices);
@@ -8250,7 +8259,7 @@ mcdr::Result<void> drawIndexedInstanced(CommandContext* ctx, UINT indexCount, UI
         command.firstInstance = startInstanceLocation;
         if (prepareGraphicsCommandCapture(ctx, command, &graphicsPacket) != 1) return mcdr::err("drawIndexedInstanced", "graphics command capture preparation failed");
     }
-    ctx->commandList->DrawIndexedInstanced(indexCount, instanceCount, startIndexLocation, baseVertexLocation,
+    ctx->commandList->DrawIndexedInstanced(indexCount, instanceCount, static_cast<UINT>(startIndexLocation), baseVertexLocation,
                                            startInstanceLocation);
     if (graphicsPacket && confirmGraphicsCommandCapture(ctx, graphicsPacket) != 1) return mcdr::err("drawIndexedInstanced", "graphics command capture confirmation failed");
     if (ctx->vanillaDepthSeedDraw && ctx->activeDepthTarget)
@@ -8596,12 +8605,11 @@ void dbgDumpPixelsToFile(const uint8_t* rgba, UINT w, UINT h, UINT64 pitch, cons
             g /= cnt;
             b /= cnt;
             a /= cnt;
-            int mx = static_cast<int>(r), mn = static_cast<int>(r);
-            if (static_cast<int>(g) > mx) mx = g;
-            if (static_cast<int>(b) > mx) mx = b;
-            if (static_cast<int>(g) < mn) mn = g;
-            if (static_cast<int>(b) < mn) mn = b;
-            int luma = (r * 299 + g * 587 + b * 114) / 1000;
+            int mx = static_cast<int>(r);
+            int mn = mx;
+            mx = std::max({mx, static_cast<int>(g), static_cast<int>(b)});
+            mn = std::min({mn, static_cast<int>(g), static_cast<int>(b)});
+            const int luma = static_cast<int>((r * 299u + g * 587u + b * 114u) / 1000u);
             int sat = (mx == 0) ? 0 : (mx - mn) * 255 / mx;
             if (sat > 90 && luma > 40) {
                 char hue = '?';
@@ -8762,8 +8770,9 @@ std::string enumerateAdaptersJson() {
             const D3D_FEATURE_LEVEL highest = probeHighestFeatureLevel(adapter.Get());
             if (highest < D3D_FEATURE_LEVEL_12_0) continue;
             char luidBuf[32] = {};
-            snprintf(luidBuf, sizeof(luidBuf), "%08X%08X", desc.AdapterLuid.LowPart,
-                     desc.AdapterLuid.HighPart);
+            snprintf(luidBuf, sizeof(luidBuf), "%08X%08X",
+                     static_cast<unsigned>(desc.AdapterLuid.LowPart),
+                     static_cast<unsigned>(desc.AdapterLuid.HighPart));
             char vidBuf[16] = {};
             snprintf(vidBuf, sizeof(vidBuf), "0x%08X", desc.VendorId);
             char didBuf[16] = {};
@@ -8949,7 +8958,8 @@ std::string adapterInfoJson() {
     }
 
     char luidBuf[32] = {};
-    snprintf(luidBuf, sizeof(luidBuf), "%08X%08X", luid.LowPart, luid.HighPart);
+    snprintf(luidBuf, sizeof(luidBuf), "%08X%08X", static_cast<unsigned>(luid.LowPart),
+             static_cast<unsigned>(luid.HighPart));
 
     nlohmann::json j;
     j["name"] = name;
@@ -9144,7 +9154,7 @@ int applyDlssToTexture(CommandContext* ctx, const mcdr_dlss_input& in) {
     if (mcdr_dlss_can_run(reinterpret_cast<void*>(gCtx.device.Get())) != 1) {
         return reject("initialization unavailable");
     }
-    DlssTransitionFn tl = [](void* opaqueCtx, void* resource, int32_t toState) {
+    DlssTransitionFn tl = [](void* opaqueCtx, void* resource, int32_t toState) noexcept {
         auto* c = static_cast<CommandContext*>(opaqueCtx);
         if (c == nullptr || resource == nullptr) {
             return;
@@ -9273,7 +9283,7 @@ int snapshotDlssDepth(CommandContext* ctx, mcdr_object* depthHandle) {
     if (res == nullptr) {
         return 0;
     }
-    DlssTransitionFn tl = [](void* opaqueCtx, void* resource, int32_t toState) {
+    DlssTransitionFn tl = [](void* opaqueCtx, void* resource, int32_t toState) noexcept {
         auto* c = static_cast<CommandContext*>(opaqueCtx);
         if (c == nullptr || resource == nullptr) {
             return;
@@ -9281,7 +9291,7 @@ int snapshotDlssDepth(CommandContext* ctx, mcdr_object* depthHandle) {
         transitionTo(c, static_cast<ID3D12Resource*>(resource), D3D12_RESOURCE_STATE_COMMON,
                      static_cast<D3D12_RESOURCE_STATES>(toState));
     };
-    DlssQueryStateFn queryState = [](void* opaqueCtx, void* resource) -> int32_t {
+    DlssQueryStateFn queryState = [](void* opaqueCtx, void* resource) noexcept -> int32_t {
         auto* c = static_cast<CommandContext*>(opaqueCtx);
         if (c == nullptr || resource == nullptr) {
             return static_cast<int32_t>(D3D12_RESOURCE_STATE_COMMON);

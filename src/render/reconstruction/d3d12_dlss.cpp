@@ -238,7 +238,7 @@ namespace
         HMODULE self = nullptr;
         if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                      GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                 reinterpret_cast<LPCWSTR>(&moduleDirectoryW), &self) == FALSE ||
+                                 reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&moduleDirectoryW)), &self) == FALSE ||
             self == nullptr) {
             return {};
         }
@@ -632,13 +632,6 @@ namespace
         return s.dlssOutput;
     }
 
-    void NVSDK_CONV dlssNgxLogCallback(const char* message, NVSDK_NGX_Logging_Level loggingLevel,
-                                       NVSDK_NGX_Feature sourceComponent) {
-        (void)loggingLevel;
-        if (message != nullptr) {
-            logInfo("NGX[%d] %s", static_cast<int>(sourceComponent), message);
-        }
-    }
 
     std::wstring buildAppDataPath() {
         std::wstring own = moduleDirectoryW();
@@ -702,7 +695,7 @@ namespace
         HMODULE self = nullptr;
         if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                  reinterpret_cast<LPCWSTR>(&dlssModuleDirectory), &self)) {
+                                  reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&dlssModuleDirectory)), &self)) {
             return {};
         }
         wchar_t path[MAX_PATH] = {};
@@ -1190,7 +1183,8 @@ static const uint32_t kTierToNgx[5] = {
             chooseQuality(s.params, static_cast<uint32_t>(in.targetWidth),
                           static_cast<uint32_t>(in.targetHeight),
                           static_cast<uint32_t>(in.renderWidth),
-                          static_cast<uint32_t>(in.renderHeight), s.qualityValue);
+                          static_cast<uint32_t>(in.renderHeight),
+                          static_cast<int>(s.qualityValue));
         } else {
             s.qualityValue = chooseQuality(s.params, static_cast<uint32_t>(in.targetWidth),
                                            static_cast<uint32_t>(in.targetHeight),
@@ -1618,8 +1612,8 @@ int32_t mcdr_dlss_snapshot_depth(void* commandList, void* depthResource, DlssTra
         s.depthSnapshotWidth = w;
         s.depthSnapshotHeight = h;
         s.depthSnapshotFormat = snapFormat;
-        s.depthSnapshotMips = (dd.MipLevels > 1) ? dd.MipLevels : 1;
-        s.depthSnapshotArray = (dd.DepthOrArraySize > 1) ? dd.DepthOrArraySize : 1;
+        s.depthSnapshotMips = dd.MipLevels > 1 ? static_cast<UINT>(dd.MipLevels) : 1u;
+        s.depthSnapshotArray = dd.DepthOrArraySize > 1 ? static_cast<UINT>(dd.DepthOrArraySize) : 1u;
         s.depthSnapshotSamples = dd.SampleDesc.Count;
         logInfo("DLSS depth snapshot texture created by the device module: %ux%u fmt=%d "
                 "(private, tracked, COPY_DEST/COPY_SOURCE)",
@@ -2329,8 +2323,10 @@ int32_t mcdr_dlss_prepare_sr(void* commandList, const mcdr_dlss_input* seed,
         std::memcpy(candidateCamera.projection, camera->projection, sizeof(candidateCamera.projection));
         candidateCamera.jitterOffsetX = seed->jitterOffsetX;
         candidateCamera.jitterOffsetY = seed->jitterOffsetY;
-        candidateCamera.mvecScaleX = seed->mvScaleX / seed->renderWidth;
-        candidateCamera.mvecScaleY = seed->mvScaleY / seed->renderHeight;
+        candidateCamera.mvecScaleX =
+            static_cast<float>(seed->mvScaleX) / static_cast<float>(seed->renderWidth);
+        candidateCamera.mvecScaleY =
+            static_cast<float>(seed->mvScaleY) / static_cast<float>(seed->renderHeight);
         candidateCamera.cameraPosX = static_cast<float>(camera->origin[0]);
         candidateCamera.cameraPosY = static_cast<float>(camera->origin[1]);
         candidateCamera.cameraPosZ = static_cast<float>(camera->origin[2]);
@@ -2346,7 +2342,8 @@ int32_t mcdr_dlss_prepare_sr(void* commandList, const mcdr_dlss_input* seed,
         candidateCamera.cameraNear = camera->nearPlane;
         candidateCamera.cameraFar = camera->farPlane;
         candidateCamera.cameraFovRadians = camera->verticalFovRadians;
-        candidateCamera.cameraAspectRatio = static_cast<float>(seed->renderWidth) / seed->renderHeight;
+        candidateCamera.cameraAspectRatio =
+            static_cast<float>(seed->renderWidth) / static_cast<float>(seed->renderHeight);
         candidateCamera.depthInverted = (camera->flags & 256u) != 0 ? 1u : 0u;
         candidateCamera.cameraMotionIncluded = 1;
         candidateCamera.reset = 1;

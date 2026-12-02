@@ -61,10 +61,42 @@
   <ItemDefinitionGroup>
     <!-- Everything here applies to all four configurations, so the language
          standard, warning level and export macro can never drift between them.
-         The project is C++23 (/std:c++latest) on MSVC v145 by requirement; the
-         D3D12/DXGI headers are clean at /W3 under it. -->
+         The project is C++23 (/std:c++latest) on MSVC v145 by requirement and is
+         built at /Wall; every header outside this tree is classified external so
+         that /Wall measures this tree alone. -->
     <ClCompile>
       <WarningLevel>EnableAllWarnings</WarningLevel>
+      <!-- /Wall only pays off if it applies to this tree alone: the platform headers
+           cannot be made warning-clean (C4820/C4865/C4668/C5039 inside SDK/CRT
+           headers, plus C4263/C4264 in the legacy DirectX headers), so the MSVC and
+           Windows SDK include directories are compiled as external includes and are
+           exempt from /WX. Every project file is still compiled at /Wall with
+           TreatWarningAsError. -->
+      <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
+      <!-- The toolset routes the ExternalIncludePath *property* into ExcludePath but emits no
+           /external:I for it, and a directory is only treated as external when the compiler is
+           told so explicitly; the vcpkg ports and the vendored upscaler/denoiser SDKs therefore
+           go on the command line as /external:I (see AdditionalOptions). Stating the same
+           directory as both /I and /external:I is supported and classifies it as external. -->
+      <!-- Seven /Wall diagnostics stay off, each for a structural reason rather than to hide a
+           defect, and every other /Wall diagnostic is fatal:
+             C4820 — implicit padding is a layout decision here: the ABI structs in
+                     include\mcdr_abi.h pin the Java-side layout with explicit pad members, and
+                     the RHI context structs intentionally mix 8/4/1-byte members.
+             C4061 — switch statements over external enums (DXGI_FORMAT alone has 115
+                     enumerators) handle the subset that is valid for this renderer and route the
+                     rest to a default case; enumerating them all would not catch a single real
+                     bug.
+             C4191 — GetProcAddress returns FARPROC and every call site casts it to the
+                     documented prototype of a function the SDK is contracted to export.
+             C4686 — MSVC 14.52 raises it inside <format> while the compile-time format
+                     checker instantiates std::_Decode_utf; it is a note about the STL's own
+                     UDT return convention, not about this tree.
+             C4710, C4711, C5045 — /GL reports these three per function while generating code at
+                     link time: whether a function was inlined, and that a load would carry a
+                     Spectre mitigation if /Qspectre were requested. They describe the
+                     optimiser's choices, not a defect, and no source change removes them. -->
+      <DisableSpecificWarnings>4820;4061;4191;4686;4710;4711;5045;%(DisableSpecificWarnings)</DisableSpecificWarnings>
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpplatest</LanguageStandard>
@@ -121,7 +153,12 @@
       <AdditionalIncludeDirectories>$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\include;$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\include\directx-dxc;$(ProjectDir)include;$(ProjectDir)src\c_abi;$(MCDRDependencyDirectory)external\dlss\include;$(MCDRDependencyDirectory)external\nrd\Include;$(MCDRDependencyDirectory)external\xess\inc;$(MCDRDependencyDirectory)external\xess\inc\xess;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\api\include;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\api\include\dx12;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\framegeneration\include;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\framegeneration\include\dx12;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\upscalers\include;$(MCDRDependencyDirectory)external\fidelityfx\include;$(MCDRDependencyDirectory)external\streamline\include;$(MCDRDependencyDirectory)external\nrc\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <!-- These sources have Chinese comments; without /utf-8 the compiler
            reads them under the active code page and mangles them. -->
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <!-- /utf-8: the sources carry Chinese comments, which the compiler would otherwise read
+           under the active code page and mangle.
+           The /external:I entries repeat the third-party include directories above so that /Wall
+           and /WX apply to this tree alone; every project header (include\, src\c_abi\) stays
+           inside /Wall. -->
+      <AdditionalOptions>/utf-8 /external:I"$(VCToolsInstallDir)include" /external:I"$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\include" /external:I"$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\include\directx-dxc" /external:I"$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\$(VcpkgTriplet)\include" /external:I"$(MCDRDependencyDirectory)external\dlss\include" /external:I"$(MCDRDependencyDirectory)external\nrd\Include" /external:I"$(MCDRDependencyDirectory)external\xess\inc" /external:I"$(MCDRDependencyDirectory)external\xess\inc\xess" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\api\include" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\api\include\dx12" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\framegeneration\include" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\framegeneration\include\dx12" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\upscalers\include" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\include" /external:I"$(MCDRDependencyDirectory)external\streamline\include" /external:I"$(MCDRDependencyDirectory)external\nrc\Include" %(AdditionalOptions)</AdditionalOptions>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <UseFullPaths>false</UseFullPaths>
       <ScanSourceForModuleDependencies>true</ScanSourceForModuleDependencies>

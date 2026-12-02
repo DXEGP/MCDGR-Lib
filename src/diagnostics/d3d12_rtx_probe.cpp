@@ -528,7 +528,7 @@ namespace mcdr
                 return;
             }
             s.dlssQueried = true;
-            const auto ask = [&s, adapter](NVSDK_NGX_Feature feature, bool& outOk, std::string& outWhy) {
+            const auto ask = [adapter](NVSDK_NGX_Feature feature, bool& outOk, std::string& outWhy) {
                 const NVSDK_NGX_FeatureDiscoveryInfo info = makeDiscovery(feature);
                 NVSDK_NGX_FeatureRequirement req = {};
                 const NVSDK_NGX_Result r =

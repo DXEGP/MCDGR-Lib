@@ -140,7 +140,6 @@ mcdr::Result<void> createCompositionSwapChain(IDXGIFactory2* factory2, ID3D12Com
     return {};
 }
 
-constexpr wchar_t kPresentWindowClass[] = L"MCDR_D3D12_PresentChild";
 
 static void paintWindowBlack(HWND hwnd) {
     if (hwnd == nullptr || !IsWindow(hwnd)) return;
@@ -202,45 +201,7 @@ static void logWindowState(const char* tag, HWND hwnd) {
                static_cast<int>(IsWindowVisible(hwnd)), static_cast<int>(IsIconic(hwnd)), brush);
 }
 
-LRESULT CALLBACK presentationWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    switch (msg) {
-    case WM_NCHITTEST:
-        return HTTRANSPARENT;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;
-    default:
-        return DefWindowProcW(hwnd, msg, wParam, lParam);
-    }
-}
 
-HWND createPresentationWindow(HWND parent, UINT width, UINT height) {
-    if (!parent) return nullptr;
-    static const bool registered = []() {
-        WNDCLASSEXW wc{};
-        wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = presentationWindowProc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = nullptr;
-        wc.lpszClassName = kPresentWindowClass;
-        if (RegisterClassExW(&wc)) return true;
-        return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
-    }();
-    if (!registered) return nullptr;
-    const int w = width > 0 ? static_cast<int>(width) : 1;
-    const int h = height > 0 ? static_cast<int>(height) : 1;
-    HWND child = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY, kPresentWindowClass,
-                                 L"MCDR D3D12 present", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, w,
-                                 h, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
-    if (!child) return nullptr;
-    paintWindowBlack(child);
-    paintWindowBlack(parent);
-    SetWindowPos(child, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    return child;
-}
 
 void resizePresentationWindow(HWND child, UINT width, UINT height) {
     if (!child || width == 0 || height == 0) return;
@@ -813,8 +774,8 @@ mcdr::Result<void> configureSurface(Dx12Surface* s, int width, int height, int p
     }
     s->backBuffers.clear();
     const DXGI_FORMAT scFmt = s->swapChainFormat;
-    const UINT scFlags =
-        s->compositionMode ? 0 : (s->allowTearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+    const UINT scFlags = s->compositionMode ? 0u
+        : (s->allowTearing ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u);
     HRESULT hr = S_OK;
     dbgLogInfo("configureSurface: target=%ux%u presentWindow=%p", static_cast<unsigned>(width),
                static_cast<unsigned>(height), reinterpret_cast<void*>(s->presentWindow));

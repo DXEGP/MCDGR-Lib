@@ -40,7 +40,7 @@ std::wstring selfDirectory() {
     wchar_t path[MAX_PATH] = {};
     if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(&selfDirectory), &self) == FALSE ||
+                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)), &self) == FALSE ||
         self == nullptr || ::GetModuleFileNameW(self, path, MAX_PATH) == 0) {
         return {};
     }
@@ -51,6 +51,11 @@ std::wstring selfDirectory() {
 }
 
 struct FsrFgRuntime {
+    FsrFgRuntime() = default;
+    FsrFgRuntime(const FsrFgRuntime&) = delete;
+    FsrFgRuntime& operator=(const FsrFgRuntime&) = delete;
+    FsrFgRuntime(FsrFgRuntime&&) = delete;
+    FsrFgRuntime& operator=(FsrFgRuntime&&) = delete;
     std::mutex lock;
     bool attempted = false;
     HMODULE module = nullptr;
@@ -122,6 +127,11 @@ FfxApiResource makeResource(void* resource, D3D12_RESOURCE_STATES state) {
 
 class FsrFgFrameGenProvider final : public IFrameGenProvider {
 public:
+    FsrFgFrameGenProvider() = default;
+    FsrFgFrameGenProvider(const FsrFgFrameGenProvider&) = delete;
+    FsrFgFrameGenProvider& operator=(const FsrFgFrameGenProvider&) = delete;
+    FsrFgFrameGenProvider(FsrFgFrameGenProvider&&) = delete;
+    FsrFgFrameGenProvider& operator=(FsrFgFrameGenProvider&&) = delete;
     FgBackendId backend() const override { return FgBackendId::FsrFg; }
 
     void fillCaps(mcdr_fg_caps& out) const override { fillFsrFgCaps(out); }
@@ -430,8 +440,8 @@ public:
 
     void onResize(int32_t displayWidth, int32_t displayHeight) override {
         std::lock_guard<std::mutex> lk(lock_);
-        displayWidth_ = displayWidth;
-        displayHeight_ = displayHeight;
+        displayWidth_ = displayWidth > 0 ? static_cast<uint32_t>(displayWidth) : 0u;
+        displayHeight_ = displayHeight > 0 ? static_cast<uint32_t>(displayHeight) : 0u;
     }
 
     void shutdown() override {
@@ -638,7 +648,7 @@ public:
         fgCtx_ = fgCtx;
         registeredUi_ = nullptr;
         uiRegisteredForPresent_ = false;
-        proxyChain_ = reinterpret_cast<IDXGISwapChain*>(chain4);
+        proxyChain_ = static_cast<IDXGISwapChain*>(chain4);
         proxyChain3_ = nullptr;
         if (chain4 != nullptr) {
             (void)chain4->QueryInterface(__uuidof(IDXGISwapChain3),
@@ -676,7 +686,7 @@ public:
         }
 
         if (outPresentChain != nullptr) {
-            *outPresentChain = reinterpret_cast<IDXGISwapChain*>(chain4);
+            *outPresentChain = static_cast<IDXGISwapChain*>(chain4);
         } else {
             chain4->Release();
         }

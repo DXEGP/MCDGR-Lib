@@ -50,11 +50,23 @@ struct PreparedPrograms {
     std::shared_ptr<Programs> programs;
 };
 struct Buffer {
+    Buffer() = default;
+    Buffer(const Buffer&) = delete;
+    Buffer& operator=(const Buffer&) = delete;
+    Buffer(Buffer&&) = delete;
+    Buffer& operator=(Buffer&&) = delete;
+
     std::unique_ptr<Dx12Object> object;
     std::byte* mapped = nullptr;
     ~Buffer() { if (mapped && object && object->resource) object->resource->Unmap(0, nullptr); }
 };
 struct ConstantsPage {
+    ConstantsPage() = default;
+    ConstantsPage(const ConstantsPage&) = delete;
+    ConstantsPage& operator=(const ConstantsPage&) = delete;
+    ConstantsPage(ConstantsPage&&) = delete;
+    ConstantsPage& operator=(ConstantsPage&&) = delete;
+
     std::shared_ptr<mcdr::oit_budget::Reservation> budget;
     Buffer buffer;
     uint32_t usedBytes = 0;
@@ -94,6 +106,12 @@ struct HistoryIdentity {
     uint32_t maxRecords = 0, maxRecordsPerPixel = 0;
 };
 struct HistoryResources {
+    HistoryResources() = default;
+    HistoryResources(const HistoryResources&) = delete;
+    HistoryResources& operator=(const HistoryResources&) = delete;
+    HistoryResources(HistoryResources&&) = delete;
+    HistoryResources& operator=(HistoryResources&&) = delete;
+
     HistoryIdentity input{};
     uint64_t serial = 0;
     uint32_t primitiveCount = 0;
@@ -144,20 +162,6 @@ struct ExecutionScopeV2 {
     mcdr_oit_execution_scope_v2 value{};
     uint32_t drawCount = 0;
     bool open = false;
-};
-struct ExecutionScopeIdentity {
-    uint64_t producerId = 0;
-    uint64_t producerScopeSerial = 0;
-    bool operator==(const ExecutionScopeIdentity& other) const noexcept {
-        return producerId == other.producerId && producerScopeSerial == other.producerScopeSerial;
-    }
-};
-struct ExecutionScopeIdentityHash {
-    size_t operator()(const ExecutionScopeIdentity& identity) const noexcept {
-        auto hash = identity.producerId;
-        hash ^= identity.producerScopeSerial + 0x9e3779b97f4a7c15ull + (hash << 6) + (hash >> 2);
-        return static_cast<size_t>(hash ^ (hash >> 32));
-    }
 };
 struct ExecutionPassV2 {
     mcdr_oit_execution_pass_v2 value{};
@@ -216,6 +220,12 @@ struct SeedDepthViews {
     std::shared_ptr<mcdr::oit_budget::Reservation> budget;
 };
 struct ExecutionStreamV2 {
+    ExecutionStreamV2() = default;
+    ExecutionStreamV2(const ExecutionStreamV2&) = delete;
+    ExecutionStreamV2& operator=(const ExecutionStreamV2&) = delete;
+    ExecutionStreamV2(ExecutionStreamV2&&) = delete;
+    ExecutionStreamV2& operator=(ExecutionStreamV2&&) = delete;
+
     uintptr_t token = 0;
     mcdr_oit_execution_begin_v2 input{};
     std::shared_ptr<const void> recordingIdentity;
@@ -226,7 +236,6 @@ struct ExecutionStreamV2 {
     std::vector<mcdr_oit_execution_event_v2> events;
     std::vector<ExecutionScopeV2> scopes;
     std::vector<ExecutionPassV2> passes;
-    std::unordered_map<ExecutionScopeIdentity, uint32_t, ExecutionScopeIdentityHash> scopeIndex;
     std::unordered_map<uint64_t, uint32_t> passIndex;
     std::vector<mcdr_oit_execution_resource_v2> resources;
     std::vector<std::shared_ptr<void>> leases;
@@ -287,10 +296,22 @@ struct TerrainStageDraw {
     TerrainStagePacket packet;
 };
 struct TerrainStageReceiptReservation {
+    TerrainStageReceiptReservation() = default;
+    TerrainStageReceiptReservation(const TerrainStageReceiptReservation&) = delete;
+    TerrainStageReceiptReservation& operator=(const TerrainStageReceiptReservation&) = delete;
+    TerrainStageReceiptReservation(TerrainStageReceiptReservation&&) = delete;
+    TerrainStageReceiptReservation& operator=(TerrainStageReceiptReservation&&) = delete;
+
     std::shared_ptr<mcdr::oit_budget::Reservation> budget;
     std::unique_ptr<TerrainStageReceiptReservation> previous;
 };
 struct ExecutionOperationPacket {
+    ExecutionOperationPacket() = default;
+    ExecutionOperationPacket(const ExecutionOperationPacket&) = delete;
+    ExecutionOperationPacket& operator=(const ExecutionOperationPacket&) = delete;
+    ExecutionOperationPacket(ExecutionOperationPacket&&) = delete;
+    ExecutionOperationPacket& operator=(ExecutionOperationPacket&&) = delete;
+
     mcdr_oit_execution_operation_receipt_v1 receipt{};
     std::shared_ptr<const void> packet;
     mcdr::graphics_recording::AdapterFacts adapter;
@@ -308,6 +329,12 @@ struct ExecutionOperationPacket {
 };
 enum class ExecutionOperationState { Active, Finished, Cancelled, Failed };
 struct ExecutionOperation {
+    ExecutionOperation() = default;
+    ExecutionOperation(const ExecutionOperation&) = delete;
+    ExecutionOperation& operator=(const ExecutionOperation&) = delete;
+    ExecutionOperation(ExecutionOperation&&) = delete;
+    ExecutionOperation& operator=(ExecutionOperation&&) = delete;
+
     uintptr_t token = 0;
     mcdr_oit_execution_operation_begin_v1 input{};
     ExecutionOperationState state = ExecutionOperationState::Active;
@@ -330,6 +357,12 @@ struct ExecutionOperationReceiptEntry {
     ExecutionOperationPacket* packet = nullptr;
 };
 struct ExecutionTextureCapture {
+    ExecutionTextureCapture() = default;
+    ExecutionTextureCapture(const ExecutionTextureCapture&) = delete;
+    ExecutionTextureCapture& operator=(const ExecutionTextureCapture&) = delete;
+    ExecutionTextureCapture(ExecutionTextureCapture&&) = delete;
+    ExecutionTextureCapture& operator=(ExecutionTextureCapture&&) = delete;
+
     mcdr_oit_execution_texture_v1 value{};
     SampledTextureContentCapture content;
     Dx12Object* sourceView = nullptr;
@@ -344,6 +377,12 @@ std::mutex registryMutex;
 std::unordered_map<uintptr_t,std::weak_ptr<Frame>> registry;
 std::atomic<uintptr_t> nextToken{1};
 struct Frame {
+    Frame() = default;
+    Frame(const Frame&) = delete;
+    Frame& operator=(const Frame&) = delete;
+    Frame(Frame&&) = delete;
+    Frame& operator=(Frame&&) = delete;
+
     void* context = nullptr;
     uintptr_t token = 0;
     uint64_t serial = 0;
@@ -711,155 +750,8 @@ int queryExecutionOperationReceipt(void* opaqueContext, void* opaqueFrame, void*
     return 0;
 }
 namespace {
-std::shared_ptr<ExecutionStream> findExecutionStream(void* opaqueContext, void* opaqueStream) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !context->oitFrameState || !opaqueStream) return {};
-    auto frame = std::static_pointer_cast<Frame>(context->oitFrameState);
-    if (!frame || !frame->executionStream || frame->executionStream->context != context ||
-        reinterpret_cast<uintptr_t>(opaqueStream) != frame->executionStream->token ||
-        frame->executionStream->recordingIdentity != context->recordingIdentity ||
-        !context->listOpen || !context->commandList || frame->serial != context->fenceValue + 1 ||
-        frame->phase == Phase::Aborted) return {};
-    return frame->executionStream;
-}
-bool validExecutionResource(const mcdr_oit_execution_resource_v1& resource) {
-    return resource.schemaVersion == 1 && resource.structSize == sizeof(resource) && resource.role >= 1 &&
-        resource.role <= 11 && (resource.role == 7 ? resource.roleIndex < 4 : resource.roleIndex == 0) &&
-        resource.source >= 1 && resource.source <= 2 && resource.access >= 1 && resource.access <= 3 &&
-        resource.object != nullptr && resource.resourceIdentity != 0 && resource.contentVersion != 0 &&
-        resource.resourceVersion != 0 && resource.subresourceCount != 0 &&
-        resource.firstSubresource <= UINT32_MAX - resource.subresourceCount &&
-        resource.byteOffset <= UINT64_MAX - resource.byteLength && resource.reserved[0] == 0 &&
-        resource.reserved[1] == 0;
-}
-std::shared_ptr<Frame> findExecutionFrameV2(void* opaqueContext, void* opaqueStream) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !context->oitFrameState || !opaqueStream) return {};
-    auto frame = std::static_pointer_cast<Frame>(context->oitFrameState);
-    if (!frame || frame->context != opaqueContext || !frame->executionStreamV2 ||
-        frame->executionStreamV2->token != reinterpret_cast<uintptr_t>(opaqueStream) ||
-        frame->recordingIdentity != context->recordingIdentity ||
-        frame->executionStreamV2->recordingIdentity != frame->recordingIdentity ||
-        frame->serial != context->fenceValue + 1 || !context->commandList || !context->listOpen ||
-        frame->phase == Phase::Aborted) return {};
-    return frame;
-}
-bool validExecutionResourceV2(const mcdr_oit_execution_resource_v2& value, uint64_t resourceVersion) {
-    const bool objectOnly = value.contentRequirement == MCDR_OIT_EXECUTION_V2_CONTENT_OBJECT_ONLY &&
-        !value.ownerIdentity && !value.ownerGeneration && !value.contentVersion;
-    if (value.schemaVersion != 2 || value.structSize != sizeof(value) || value.role < 1 || value.role > 11 ||
-        (value.role == 7 ? value.roleIndex >= 4 : value.roleIndex != 0) || value.access < 1 || value.access > 3 ||
-        value.contentRequirement > 4 || !value.object || !value.resourceIdentity ||
-        (!objectOnly && (!value.ownerIdentity || !value.ownerGeneration || !value.contentVersion)) ||
-        value.resourceVersion != resourceVersion ||
-        value.reserved[0] || value.reserved[1] || value.byteOffset > UINT64_MAX - value.byteLength ||
-        value.firstSubresource > UINT32_MAX - value.subresourceCount) return false;
-    const auto* object = static_cast<const Dx12Object*>(value.object);
-    if (!object->resource || (object->sourceTexture && object->sourceTexture->sourceTexture)) return false;
-    if (objectOnly && (object->kind != Dx12Object::Kind::Texture ||
-        value.resourceIdentity != reinterpret_cast<uintptr_t>(object))) return false;
-    if (object->kind == Dx12Object::Kind::Buffer)
-        return value.role == MCDR_OIT_EXECUTION_V2_RESOURCE_EXTERNAL &&
-            object->size >= 0 && value.firstSubresource == 0 && value.subresourceCount == 1 &&
-            value.byteLength != 0 && value.byteOffset <= static_cast<uint64_t>(object->size) &&
-            value.byteLength <= static_cast<uint64_t>(object->size) - value.byteOffset;
-    if (object->kind != Dx12Object::Kind::Texture || value.byteOffset || value.byteLength ||
-        value.subresourceCount == 0) return false;
-    const auto description = object->resource->GetDesc();
-    D3D12_FEATURE_DATA_FORMAT_INFO format{description.Format, 0};
-    if (FAILED(deviceContext().device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format))))
-        return false;
-    const uint64_t slices = description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : description.DepthOrArraySize;
-    const uint64_t count = slices * description.MipLevels * format.PlaneCount;
-    return value.firstSubresource < count && value.subresourceCount <= count - value.firstSubresource;
-}
 
-bool coversOriginalLaneExtent(const GraphicsPacketInspection& inspection, const LaneTexture& texture,
-    uint32_t width, uint32_t height) {
-    const auto* object = static_cast<const Dx12Object*>(texture.object);
-    if (!object || texture.subresource != 0 || !inspection.fullScreenTriangle) return false;
-    const auto description = object->resource->GetDesc();
-    const auto& viewport = inspection.viewport;
-    const auto& scissor = inspection.scissor;
-    return description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        description.Width == width && description.Height == height &&
-        description.DepthOrArraySize == 1 && description.MipLevels == 1 &&
-        description.SampleDesc.Count == 1 &&
-        viewport.TopLeftX == 0.f && viewport.TopLeftY == 0.f && viewport.MinDepth == 0.f &&
-        viewport.MaxDepth == 1.f && viewport.Width == float(width) && viewport.Height == float(height) &&
-        scissor.left == 0 && scissor.top == 0 && scissor.right == static_cast<LONG>(width) &&
-        scissor.bottom == static_cast<LONG>(height);
-}
 
-bool validLaneScratch(const Dx12Object* texture, uint32_t residentCount, DXGI_FORMAT format) {
-    if (!texture || !texture->resource || texture->kind != Dx12Object::Kind::Texture ||
-        texture->dxgiFormat != format || !residentCount || residentCount > mcdr::terrain_tile::maximumResidentTiles)
-        return false;
-    const auto description = texture->resource->GetDesc();
-    const auto backingFormat = format == DXGI_FORMAT_D32_FLOAT ? DXGI_FORMAT_R32_TYPELESS : format;
-    return description.Format == backingFormat && description.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        description.Width == mcdr::terrain_tile::scratchSize && description.Height == mcdr::terrain_tile::scratchSize &&
-        description.DepthOrArraySize == residentCount && description.MipLevels == 1 &&
-        description.SampleDesc.Count == 1 && description.SampleDesc.Quality == 0;
-}
-int sampledContentResult(SampledTextureContentStatus status) {
-    switch (status) {
-    case SampledTextureContentStatus::Ready: return success;
-    case SampledTextureContentStatus::UnsupportedView: return unsupported;
-    case SampledTextureContentStatus::OrderingUnavailable: return busy;
-    case SampledTextureContentStatus::BudgetExceeded: return overBudget;
-    case SampledTextureContentStatus::StaleRecording: return stale;
-    case SampledTextureContentStatus::RecordingFailed: return recordingFailed;
-    }
-    return recordingFailed;
-}
-const ExecutionTextureCapture* findExecutionTexture(const Frame& frame, uint64_t captureId) {
-    for (auto* capture = frame.executionTextures.get(); capture; capture = capture->previous.get())
-        if (capture->value.captureId == captureId) return capture;
-    return nullptr;
-}
-bool sameExecutionTextureView(const D3D12_SHADER_RESOURCE_VIEW_DESC& first, const D3D12_SHADER_RESOURCE_VIEW_DESC& second) {
-    return first.ViewDimension == second.ViewDimension && first.Format == second.Format &&
-        first.Shader4ComponentMapping == second.Shader4ComponentMapping &&
-        first.Texture2D.MostDetailedMip == second.Texture2D.MostDetailedMip &&
-        first.Texture2D.MipLevels == second.Texture2D.MipLevels && first.Texture2D.PlaneSlice == second.Texture2D.PlaneSlice &&
-        first.Texture2D.ResourceMinLODClamp == second.Texture2D.ResourceMinLODClamp;
-}
-ExecutionScopeState* findScope(ExecutionStream& stream, uint64_t producerId, uint64_t producerScopeSerial,
-    uint64_t sourcePassId, uint32_t producerKind, uint32_t stage) {
-    for (auto& scope : stream.scopes) {
-        const auto& value = scope.value;
-        if (value.producerId == producerId && value.producerScopeSerial == producerScopeSerial &&
-            value.sourcePassId == sourcePassId && value.producerKind == producerKind && value.stage == stage)
-            return &scope;
-    }
-    return nullptr;
-}
-ExecutionScopeV2* findScopeV2(ExecutionStreamV2& stream, uint64_t producerId, uint64_t scopeSerial) {
-    const auto found = stream.scopeIndex.find(ExecutionScopeIdentity{producerId, scopeSerial});
-    if (found == stream.scopeIndex.end() || found->second >= stream.scopes.size()) return nullptr;
-    return &stream.scopes[found->second];
-}
-ExecutionPassV2* findPassV2(ExecutionStreamV2& stream, uint64_t passId) {
-    const auto found = stream.passIndex.find(passId);
-    if (found == stream.passIndex.end() || found->second >= stream.passes.size()) return nullptr;
-    return &stream.passes[found->second];
-}
-std::pair<uint64_t, uint32_t>* findTerrainSourceOrdinal(
-    std::vector<std::pair<uint64_t, uint32_t>>& entries, uint64_t sourceDrawId) {
-    if (entries.empty() || !sourceDrawId) return nullptr;
-    auto hash = sourceDrawId;
-    hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9ull;
-    hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebull;
-    hash ^= hash >> 31;
-    auto slot = static_cast<size_t>(hash) & (entries.size() - 1);
-    for (size_t visited = 0; visited < entries.size(); ++visited) {
-        auto& entry = entries[slot];
-        if (!entry.first || entry.first == sourceDrawId) return &entry;
-        slot = (slot + 1) & (entries.size() - 1);
-    }
-    return nullptr;
-}
 bool compatibleHistory(const HistoryIdentity& previous, const mcdr_oit_begin_v1& current) {
     return previous.identity.worldEpoch==current.identity.worldEpoch &&
         previous.identity.configVersion==current.identity.configVersion && previous.identity.resourceVersion==current.identity.resourceVersion &&
@@ -1690,27 +1582,6 @@ int validateTerrainDraw(void* opaqueContext, void* vertex, uint64_t offset) {
     return success;
 }
 namespace {
-bool sameExecutionKey(const mcdr_oit_execution_key_v2& first, const mcdr_oit_execution_key_v2& second) {
-    return first.producerId == second.producerId && first.producerScopeSerial == second.producerScopeSerial &&
-        first.sourcePassId == second.sourcePassId && first.sourceDrawId == second.sourceDrawId &&
-        first.parentSourceDrawId == second.parentSourceDrawId && first.producerKind == second.producerKind &&
-        first.stage == second.stage && first.commandOrdinal == second.commandOrdinal && first.reserved == second.reserved;
-}
-bool sameExecutionOperationReceipt(const mcdr_oit_execution_operation_receipt_v1& first,
-    const mcdr_oit_execution_operation_receipt_v1& second) {
-    return first.schemaVersion == second.schemaVersion && first.structSize == second.structSize &&
-        first.kind == second.kind && first.commandFamily == second.commandFamily &&
-        first.receiptId == second.receiptId && first.nativeSequence == second.nativeSequence &&
-        first.frameSerial == second.frameSerial && sameIdentity(first.identity, second.identity) &&
-        sameExecutionKey(first.key, second.key) && first.pipelineIdentity == second.pipelineIdentity &&
-        first.shaderGeneration == second.shaderGeneration && first.programGeneration == second.programGeneration &&
-        first.resourceVersion == second.resourceVersion && first.packetId == second.packetId &&
-        first.readSetId == second.readSetId && first.recordState == second.recordState &&
-        first.contentState == second.contentState && first.adapterState == second.adapterState &&
-        first.reserved == second.reserved;
-}
-}
-namespace {
 
 template<class MatchesBinding>
 LaneGeometry matchLaneGeometry(const mcdr_oit_execution_event_v2& event, const LaneOperationTextures& textures,
@@ -1766,27 +1637,6 @@ LaneGeometry matchLaneGeometry(const mcdr_oit_execution_event_v2& event, const L
 
 }
 
-namespace {
-mcdr::terrain_tile::ResourceRef laneDepth(const mcdr::terrain_tile::BatchV2& batch, uint32_t role) {
-    switch (role) {
-    case MCDR_OIT_EXECUTION_V2_RESOURCE_MAIN_DEPTH: return batch.stages[0].depth;
-    case MCDR_OIT_EXECUTION_V2_RESOURCE_TERRAIN_DEPTH: return batch.depthTerrain;
-    case MCDR_OIT_EXECUTION_V2_RESOURCE_CLOUD_DEPTH: return batch.depthCloud;
-    default: return {};
-    }
-}
-
-mcdr::terrain_tile::StageBindingV2 laneStage(const mcdr::terrain_tile::BatchV2& batch, uint32_t stageIndex,
-    const LaneGeometry& geometry) {
-    auto stage = batch.stages[stageIndex];
-    stage.pipeline = nullptr;
-    stage.depth = laneDepth(batch, geometry.depthRole);
-    if (stageIndex == 0 && geometry.outputRole == MCDR_OIT_EXECUTION_V2_RESOURCE_CULLED_BOUNDS)
-        stage.renderTargets[0] = batch.culledBounds;
-    return stage;
-}
-
-}
 
 int unbindDraw(void* context, void* token) {
     if (const auto status=recordingStatus(context); status!=success) return status;

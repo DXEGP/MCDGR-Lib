@@ -465,7 +465,9 @@ bool subresourceCount(const D3D12_RESOURCE_DESC& desc, uint32_t& count) {
     format.Format = desc.Format;
     if (!deviceContext().device || FAILED(deviceContext().device->CheckFeatureSupport(
             D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format))) || format.PlaneCount == 0) return false;
-    const uint32_t arrays = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc.DepthOrArraySize;
+    const uint32_t arrays = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                 ? 1u
+                                 : static_cast<uint32_t>(desc.DepthOrArraySize);
     const uint64_t total = static_cast<uint64_t>(desc.MipLevels) * arrays * format.PlaneCount;
     if (total == 0 || total > UINT32_MAX) return false;
     count = static_cast<uint32_t>(total);

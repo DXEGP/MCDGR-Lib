@@ -9,8 +9,7 @@ namespace d3d12_mc {
 SegmentedDescriptorAllocator::SegmentedDescriptorAllocator(ID3D12Device* device,
                                                            D3D12_DESCRIPTOR_HEAP_TYPE type,
                                                            bool shaderVisible, UINT sections,
-                                                           UINT descriptorsPerSection, UINT workerCount)
-    : m_shaderVisible(shaderVisible) {
+                                                           UINT descriptorsPerSection, UINT workerCount) {
     if (!device || sections == 0 || descriptorsPerSection == 0 || workerCount == 0
         || sections % workerCount != 0) {
         return;
@@ -69,7 +68,7 @@ D3D12_CPU_DESCRIPTOR_HANDLE SegmentedDescriptorAllocator::cpuStartFor(UINT secti
 
 D3D12_GPU_DESCRIPTOR_HANDLE SegmentedDescriptorAllocator::gpuStartFor(UINT section) const {
     D3D12_GPU_DESCRIPTOR_HANDLE h{};
-    if (m_shaderVisible && m_heap && section < m_sections) {
+    if (m_gpuStart.ptr != 0 && m_heap && section < m_sections) {
         const SIZE_T sectionBytes = static_cast<SIZE_T>(section) * m_descriptorsPerSection * m_inc;
         h.ptr = m_gpuStart.ptr + sectionBytes;
     }
@@ -82,9 +81,9 @@ UINT SegmentedDescriptorAllocator::allocSlot(UINT section) {
     }
     Section& st = m_sectionsState[section];
 
-    const UINT idx = st.next.fetch_add(1, std::memory_order_relaxed);
+    const UINT64 idx = st.next.fetch_add(1, std::memory_order_relaxed);
     if (idx < m_descriptorsPerSection) {
-        return idx;
+        return static_cast<UINT>(idx);
     }
 
     std::lock_guard<std::mutex> lock(st.mutex);

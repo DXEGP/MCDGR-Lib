@@ -9,6 +9,11 @@ module mcdr.d3d12.device;
 namespace d3d12_mc {
 namespace {
 struct ReconstructionReceipt {
+    ReconstructionReceipt() = default;
+    ReconstructionReceipt(const ReconstructionReceipt&) = delete;
+    ReconstructionReceipt& operator=(const ReconstructionReceipt&) = delete;
+    ReconstructionReceipt(ReconstructionReceipt&&) = delete;
+    ReconstructionReceipt& operator=(ReconstructionReceipt&&) = delete;
     std::mutex mutex;
     mcdr_frame_identity identity{};
     uint64_t historyGeneration = 0;
@@ -54,8 +59,8 @@ bool prepareDlssCamera(const mcdr_vanilla_frame_input& frame, bool reset) {
     std::memcpy(constants.projection, frame.current.projection, sizeof(constants.projection));
     constants.jitterOffsetX = static_cast<float>(frame.current.jitterX);
     constants.jitterOffsetY = -static_cast<float>(frame.current.jitterY);
-    constants.mvecScaleX = frame.motionScaleX / frame.renderWidth;
-    constants.mvecScaleY = frame.motionScaleY / frame.renderHeight;
+    constants.mvecScaleX = frame.motionScaleX / static_cast<float>(frame.renderWidth);
+    constants.mvecScaleY = frame.motionScaleY / static_cast<float>(frame.renderHeight);
     constants.cameraRightX = frame.current.viewRotation[0];
     constants.cameraRightY = frame.current.viewRotation[4];
     constants.cameraRightZ = frame.current.viewRotation[8];
@@ -68,7 +73,7 @@ bool prepareDlssCamera(const mcdr_vanilla_frame_input& frame, bool reset) {
     constants.cameraNear = frame.current.nearPlane;
     constants.cameraFar = frame.current.farPlane;
     constants.cameraFovRadians = frame.current.verticalFovRadians;
-    constants.cameraAspectRatio = static_cast<float>(frame.displayWidth) / frame.displayHeight;
+    constants.cameraAspectRatio = static_cast<float>(frame.displayWidth) / static_cast<float>(frame.displayHeight);
     constants.depthInverted = 1;
     constants.cameraMotionIncluded = 1;
     constants.reset = reset ? 1u : 0u;
@@ -158,8 +163,10 @@ int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
     }
     if (prepared.consumer == 3) {
         mcdr_dlss_input input{};
-        input.renderWidth = frame.renderWidth; input.renderHeight = frame.renderHeight;
-        input.targetWidth = frame.displayWidth; input.targetHeight = frame.displayHeight;
+        input.renderWidth = static_cast<int32_t>(frame.renderWidth);
+        input.renderHeight = static_cast<int32_t>(frame.renderHeight);
+        input.targetWidth = static_cast<int32_t>(frame.displayWidth);
+        input.targetHeight = static_cast<int32_t>(frame.displayHeight);
         input.jitterOffsetX = static_cast<float>(frame.current.jitterX);
         input.jitterOffsetY = -static_cast<float>(frame.current.jitterY);
         input.mvScaleX = frame.motionScaleX; input.mvScaleY = frame.motionScaleY;
@@ -173,8 +180,10 @@ int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
         return finish(applyDlssToTexture(context, input));
     }
     mcdr_sr_dispatch dispatch{};
-    dispatch.renderWidth = frame.renderWidth; dispatch.renderHeight = frame.renderHeight;
-    dispatch.displayWidth = frame.displayWidth; dispatch.displayHeight = frame.displayHeight;
+    dispatch.renderWidth = static_cast<int32_t>(frame.renderWidth);
+    dispatch.renderHeight = static_cast<int32_t>(frame.renderHeight);
+    dispatch.displayWidth = static_cast<int32_t>(frame.displayWidth);
+    dispatch.displayHeight = static_cast<int32_t>(frame.displayHeight);
     dispatch.jitterOffsetX = static_cast<float>(frame.current.jitterX);
     dispatch.jitterOffsetY = -static_cast<float>(frame.current.jitterY);
     dispatch.motionVectorScaleX = frame.motionScaleX; dispatch.motionVectorScaleY = frame.motionScaleY;
@@ -190,7 +199,7 @@ int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
     dispatch.pReactiveMask = dispatch.backend == MCDR_SR_BACKEND_XESS
         ? prepared.responsive.object : prepared.reactive.object;
     dispatch.pTransparencyAndComposition = prepared.composition.object;
-    dispatch.cameraAspectRatio = static_cast<float>(frame.displayWidth) / frame.displayHeight;
+    dispatch.cameraAspectRatio = static_cast<float>(frame.displayWidth) / static_cast<float>(frame.displayHeight);
     dispatch.viewSpaceToMetersFactor = frame.viewSpaceToMeters;
     return finish(srEvaluateFrame(context, dispatch));
 }

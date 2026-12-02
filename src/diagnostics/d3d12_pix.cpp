@@ -30,7 +30,7 @@ std::wstring pixSelfDirectory() {
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                                 | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&gPixCapturer), &self)
+                            reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&gPixCapturer)), &self)
         || self == nullptr) {
         return std::wstring();
     }
@@ -405,7 +405,7 @@ int startPixTimingCapture(const char* utf8Path) {
     }
     auto* const job = new PixBeginJob();
     job->file = gPixTimingFilePath.c_str();
-    HANDLE thread = CreateThread(nullptr, 0, &pixBeginThread, job, 0, nullptr);
+    HANDLE thread = CreateThread(nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<void*>(&pixBeginThread)), job, 0, nullptr);
     if (thread == nullptr) {
         const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
         dbgLogError("PIX timing capture: CreateThread failed (HRESULT 0x%08lX)",
@@ -456,7 +456,7 @@ int stopPixTimingCapture() {
     if (gPixTimingEnd == nullptr) {
         return 0;
     }
-    HANDLE thread = CreateThread(nullptr, 0, &pixEndThread, nullptr, 0, nullptr);
+    HANDLE thread = CreateThread(nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<void*>(&pixEndThread)), nullptr, 0, nullptr);
     if (thread == nullptr) {
         const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
         dbgLogError("PIX timing capture: CreateThread failed (HRESULT 0x%08lX)",

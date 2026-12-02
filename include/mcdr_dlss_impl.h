@@ -56,8 +56,8 @@ void mcdr_reflex_set_frame_limit(uint32_t micros);
 int32_t mcdr_dlss_set_constants(const mcdr_dlss_constants* constants);
 void mcdr_dlss_clear_camera_constants(void);
 
-using DlssTransitionFn = void (*)(void* ctx, void* resource, int32_t toState);
-using DlssQueryStateFn = int32_t (*)(void* ctx, void* resource);
+using DlssTransitionFn = void (*)(void* ctx, void* resource, int32_t toState) noexcept;
+using DlssQueryStateFn = int32_t (*)(void* ctx, void* resource) noexcept;
 int32_t mcdr_dlss_submit_display_frame(void* commandList, const mcdr_dlss_input* input,
     const mcdr_dlss_constants* camera, int32_t colorState, int32_t depthState,
     int32_t motionState, void* ui, int32_t uiState, uint64_t realFrameId, uint32_t guidesDilated,
