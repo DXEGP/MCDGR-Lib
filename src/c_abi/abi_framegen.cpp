@@ -14,6 +14,10 @@ import mcdr.error;
 using namespace d3d12_mc;
 
 extern "C" {
+int32_t MCDR_CALL mcdr_dx12BeginIndependentDisplayFrame(mcdr_command_ctx* context) {
+    return context ? beginDisplayFrameRecording(context, DisplayFrameRecording::Independent) : -1;
+}
+
 int32_t MCDR_CALL mcdr_dx12BeginDisplayFrame(mcdr_command_ctx* context) {
     return context ? beginDisplayFrameRecording(context) : -1;
 }

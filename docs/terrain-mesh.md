@@ -1,8 +1,11 @@
 # 地形 Work Graph 与 meshlet 驻留
 
 不透明、镂空和 OIT 地形的生产路径是 `prepareTerrainWorkGraph` → `drawTerrainWorkGraph`。
-JVM 从原版 MDI 批次生成 section 范围，GPU 五节点图执行 section/meshlet 剔除、展开与可见记录压缩，
-compute 终结器生成间接参数，`ExecuteIndirect` 调用 visible MS。普通有序混合管线保持 indexed indirect 顺序。
+JVM 按压缩顶点页生成 section 范围。Resource Binding Tier 3 通过页表把同一地形层的候选页交给一次
+`DispatchGraph`。候选和 atlas 共用 SRV 表，可见列表使用独立 UAV 表。低于 Tier 3 时，按根签名可用槽位分组，每组最多四页。
+`SectionEntry` 筛区段，`MeshletRange` 按 wave 汇总可见 meshlet。
+每页独立生成间接参数并按页顺序调用 `ExecuteIndirect` 绘制 visible MS。普通有序混合管线保持 indexed indirect 顺序。
+visible MS 通过 t14 的 root SRV 直接读取页顶点。提交前只需声明这段 shader 读取。
 
 ## 资源布局
 
@@ -10,8 +13,10 @@ compute 终结器生成间接参数，`ExecuteIndirect` 调用 visible MS。普�
 不可变几何，全部拷贝录制成功后才发布新 atlas 与偏移。每个静态描述符为 16 B：量化最小边界/quad 数、
 量化最大边界/方向位、局部顶点偏移和保留 uint；不包含临时 section 下标。
 
+输出缓冲从当前程序的空闲批次中选择可容纳请求的最小可见表，只有在预算不足时释放闲置缓冲。
+
 每批候选为 40 B/section，GPU 输出为 32 B 表头 + 32 B/section + 8 B/可见 meshlet。
-mesh root bindings 是 t14 顶点流、t15 GPU 可见表、t16 静态 atlas、b8 globals 和 b9 可见切片起点。source/tile route 还保存完整 graphics binding 的 type/register 顺序；两侧布局、push constants、附件格式和 contract generation 不一致时拒绝登记。
+mesh root bindings 是 t14 顶点流、t15 GPU 可见表、t16 静态 atlas、b8 globals 和 b9 可见切片起点。外部根签名的 binding type/register 顺序与 push constants 大小必须匹配管线。
 每个间接切片至多 `2^22` 个 meshlet，以最多 256 列派发；尾组在 MS 中检查 GPU 可见数。
 零可见的间接参数 X=0，不产生几何；GPU 容量错误将本批间接计数置零。
 native 在计算切片数量前拒绝会使 `uint32_t` 向上取整加法回绕的容量，避免生成零长度间接参数。
@@ -19,7 +24,8 @@ native 在计算切片数量前拒绝会使 `uint32_t` 向上取整加法回绕�
 ## 录制与寿命
 
 prepare/draw 在 native 内通过 `beginDeclaredPass`/`finishDeclaredPass` 导入资源，继承实际附件的父 token。
-prepare 声明 uniform/globals、候选范围、atlas 及 visible/arguments 输出；draw 同时导入几何读取和
+prepare 一次声明公共 uniform 及组内各页的 globals、候选范围、atlas、visible 和 arguments。组内共享一次图完成 UAV barrier。
+draw 同时导入几何读取和
 当前 mesh pipeline 实际绑定的材质 CBV/SRV，纹理保留真实 subresource 范围。mesh descriptor 与
 root signature 必须传递同一组常规 binding 类型与顺序；JVM Prepared.draw 只调用一次 native 绘制。
 
@@ -39,8 +45,14 @@ UPLOAD 保持 `GENERIC_READ`；私有输出创建于 `COMMON`，基准初态仍�
 列表结束回到 `COMMON`，batch 不保存跨列表状态。prepare 只接受有效 Recording 帧的冻结版本，
 draw 还校验 batch 的资源版本、context fence 和录制序号；祖先附件与子输入重叠时终止录制。
 
-`TerrainRecordingLease` 把 program、batch 和输入 COM 引用保留在当前 context slot，
-声明入口保留 wrapper/raw resource；draw 另保留 vertex、PSO、root signature 和 command signature。
+OIT 三道可以复用透明地形的可见列表和间接参数。复用前检查同一录制、页序列、剔除参数、相机输入及活动深度的遮挡版本，
+各道仍绑定自己的图形管线。反向 Z 下，只能写入更近深度的绘制保留原有遮挡。清除、覆盖式复制及可能写入更远深度的绘制使旧版本失效。
+
+Hi-Z 从当前 D32 深度附件复制第 0 级，后续各级按 2×2 取反向 Z 最小值。页表 ABI 的 `ReduceTerrainDepthMips` 每次派发归约最多四级，
+线程组之间的层级依赖用 UAV 屏障同步。根描述符分组 ABI 使用 `ReduceTerrainDepth` 逐级派发。两种入口生成相同字节布局。
+
+`TerrainRecordingLease` 把 program 和 batch 保留到当前 context slot 的 fence 完成，program 同时持有间接命令签名。
+声明入口为整个录制列表保活地形输入和 vertex，设置图形管线时为同一列表保活 PSO 和 root signature。
 JVM 关闭 Prepared 仅释放外部 batch 句柄，frame reset 不撤销 context 中尚未完成的录制租约。
 
 atlas 替换和上传失败的 buffer 先登记到当前 encoder 的提交退休队列，只有对应 fence 完成后才释放；

@@ -5,7 +5,6 @@ module;
 #include <memory>
 #include <vector>
 #include <string>
-#include "mcdr_graphics_recording.h"
 #include "mcdr_abi.h"
 
 export module mcdr.render.vanilla;
@@ -48,53 +47,6 @@ struct FrameInput {
     uint64_t resourceVersion = 0;
 };
 
-enum class WorldDepthSeedStatus : uint32_t {
-    Ready, NotArmed, InvalidRequest, StaleRecording, LateArm, Busy, Cancelled,
-    Incomplete, BudgetExceeded, RecordingFailed
-};
-
-enum class WorldDepthSeedEventKind : uint8_t { Clear, Draw };
-
-struct WorldDepthSeedEventV1 {
-    WorldDepthSeedEventKind kind = WorldDepthSeedEventKind::Clear;
-    uint64_t sequence = 0;
-    void* depthTarget = nullptr;
-    uintptr_t pipelineIdentity = 0;
-    ComPtr<ID3D12PipelineState> pso;
-    uint64_t shaderGeneration = 0;
-    uint64_t programGeneration = 0;
-    uint32_t subresource = 0;
-    uint32_t subresourceCount = 1;
-    uint32_t commandFamily = 0;
-    uint64_t commandOrdinal = 0;
-    double clearDepth = 0.0;
-    D3D12_RECT clearRect{};
-    bool hasClearRect = false;
-    D3D12_CPU_DESCRIPTOR_HANDLE sourceDsv{};
-    D3D12_DEPTH_STENCIL_VIEW_DESC dsv{};
-    std::shared_ptr<const void> packet;
-};
-
-struct WorldDepthSeedJournalV1 {
-    uint32_t schemaVersion = 1;
-    void* context = nullptr;
-    FrameInput frame;
-    std::shared_ptr<const void> recordingIdentity;
-    ComPtr<ID3D12Fence> fence;
-    uint64_t submission = 0;
-    void* worldDepth = nullptr;
-    std::shared_ptr<void> depthOwner;
-    uint64_t programGeneration = 0;
-    ComPtr<ID3D12DescriptorHeap> depthDescriptors;
-    D3D12_CPU_DESCRIPTOR_HANDLE retainedDsv{};
-    std::vector<WorldDepthSeedEventV1> events;
-};
-
-WorldDepthSeedStatus armWorldDepthSeedCaptureV1(void* context, uint32_t maxEvents, uint64_t totalBudgetBytes);
-WorldDepthSeedStatus sealWorldDepthSeedCaptureV1(void* context, std::shared_ptr<const WorldDepthSeedJournalV1>* journal);
-WorldDepthSeedStatus readWorldDepthSeedCaptureV1(void* context, std::shared_ptr<const WorldDepthSeedJournalV1>* journal);
-WorldDepthSeedStatus cancelWorldDepthSeedCaptureV1(void* context);
-
 struct PassInput {
     uint32_t schemaVersion = kFrameSchemaVersion;
     uint32_t pass = 0;
@@ -135,8 +87,6 @@ struct PassResourceUse {
 struct DeclaredPassToken;
 
 int beginFrame(void* context, const void* input, uint32_t byteCount);
-int registerWorldDepthV1(void* context, void* depth);
-bool matchesWorldDepthRegistrationV1(const void* context, const void* depth);
 int markWorldReady(void* context, const void* identity, uint32_t byteCount);
 int markGuiReady(void* context, const void* identity, uint32_t byteCount);
 int publishPreparedFrame(void* context, const void* input, uint32_t byteCount);

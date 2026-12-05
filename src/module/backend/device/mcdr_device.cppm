@@ -1,8 +1,6 @@
 module;
 
 #include "_d3d12_module_prelude.h"
-#include "mcdr_graphics_recording.h"
-#include "mcdr_oit_budget.h"
 #include <span>
 
 #include "mcdr_rtx_support.h"
@@ -213,24 +211,6 @@ struct DeviceContext {
     UINT64 taaAppliedFrames = 0;
 };
 
-struct TextureWriteRecording {
-    std::shared_ptr<const void> identity;
-    std::shared_ptr<std::atomic<bool>> discarded;
-    ComPtr<ID3D12Fence> fence;
-    uint64_t submission = 0;
-    uint32_t firstSubresource = 0;
-    uint32_t subresourceCount = 0;
-};
-struct TextureWriteRecordingEntry {
-    TextureWriteRecordingEntry() = default;
-    TextureWriteRecordingEntry(const TextureWriteRecordingEntry&) = delete;
-    TextureWriteRecordingEntry& operator=(const TextureWriteRecordingEntry&) = delete;
-    TextureWriteRecordingEntry(TextureWriteRecordingEntry&&) = default;
-    TextureWriteRecordingEntry& operator=(TextureWriteRecordingEntry&&) = default;
-    std::shared_ptr<void> budget;
-    TextureWriteRecording recording;
-    std::unique_ptr<TextureWriteRecordingEntry> next;
-};
 struct Dx12Object {
     Dx12Object() = default;
     Dx12Object(const Dx12Object&) = delete;
@@ -242,12 +222,6 @@ struct Dx12Object {
     Kind kind = Kind::Buffer;
     std::atomic<uint32_t> recordingReferences{0};
     std::atomic<bool> closeRequested{false};
-    std::weak_ptr<void> packetContentOwner;
-    std::mutex sampledContentMutex;
-    uint32_t sampledSubresourceCount = 0;
-    TextureWriteRecording textureWriteRecording;
-    std::unique_ptr<TextureWriteRecordingEntry> additionalTextureWriteRecordings;
-    std::atomic<std::shared_ptr<void>> sampledContentOwner;
     ComPtr<ID3D12Resource> resource;
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle{};
     D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle{};
@@ -263,7 +237,6 @@ struct Dx12Object {
     uint32_t texturePlanes = 0;
     ComPtr<ID3D12RootSignature> computeRootSignature;
     ComPtr<ID3D12PipelineState> computePipelineState;
-    bool terrainTileBinning = false;
 };
 
 mcdr::Result<void> ensureDevice();
@@ -287,12 +260,9 @@ void probeDxc(DeviceContext::Capabilities& caps);
 
 mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::string& entry,
                                     const std::string& profile, std::vector<uint8_t>& outDxil);
-mcdr::Result<void> validateCapturePixelShader(const void* bytecode, uint32_t bytes);
-mcdr::Result<void> requireCaptureBarycentrics();
 
 mcdr::Result<void*> createComputePipeline(const void* dxil, int32_t dxilSize);
 
-mcdr::Result<void*> createTerrainTileBinningPipeline(const void* dxil, int32_t dxilSize);
 
 mcdr::Result<void*> createComputePipelineShadingRate(const void* dxil, int32_t dxilSize);
 int dispatchComputeShadingRate(CommandContext* ctx, Dx12Object* pipeline, Dx12Object* srvDepth,
@@ -322,7 +292,8 @@ void destroyHiddenWindow(uintptr_t hwnd);
 
 mcdr::Result<void*> createTexture(int usage, int format, int width, int height, int depthOrLayers,
                                   int mipLevels);
-mcdr::Result<void*> createBuffer(int usage, long long size);
+enum class BufferPlacement { ByUsage, CpuInitializedVertex };
+mcdr::Result<void*> createBuffer(int usage, long long size, BufferPlacement placement = BufferPlacement::ByUsage);
 mcdr::Result<void*> createSampler(int addressU, int addressV, int minFilter, int magFilter,
                                   int maxAnisotropy, float maxLod);
 mcdr::Result<void*> createSamplerWithMipBias(int addressU, int addressV, int minFilter, int magFilter,
@@ -333,40 +304,12 @@ void destroyObject(Dx12Object* obj);
 mcdr::Result<void*> mapBuffer(Dx12Object* buffer, long long offset, long long length, bool read, bool write);
 void unmapBuffer(Dx12Object* buffer);
 
-struct OitLaneOperationProvenance {
-    uint32_t kind = 0;
-    uint32_t projectionBinding = UINT32_MAX;
-    uint64_t programGeneration = 0;
-};
-
 struct Dx12Pipeline {
     Dx12Pipeline() = default;
     Dx12Pipeline(const Dx12Pipeline&) = delete;
     Dx12Pipeline& operator=(const Dx12Pipeline&) = delete;
     Dx12Pipeline(Dx12Pipeline&&) = delete;
     Dx12Pipeline& operator=(Dx12Pipeline&&) = delete;
-    struct TileRoute {
-        TileRoute() = default;
-        TileRoute(const TileRoute&) = delete;
-        TileRoute& operator=(const TileRoute&) = delete;
-        TileRoute(TileRoute&&) = delete;
-        TileRoute& operator=(TileRoute&&) = delete;
-        ComPtr<ID3D12RootSignature> root;
-        ComPtr<ID3D12PipelineState> pso;
-        uint64_t programGeneration = 0;
-        UINT drawParam = UINT_MAX;
-        UINT batchParam = UINT_MAX;
-        UINT pushConstantParam = UINT_MAX;
-        uint32_t bindingCount = 0;
-        uint32_t tileStage = UINT32_MAX;
-        UINT laneDescriptorParam = UINT_MAX;
-        std::array<uint32_t, 5> laneRegisters{};
-        std::array<uint32_t, 5> laneBindingSlots{};
-        ComPtr<ID3D12DescriptorHeap> lanePlaceholderHeap;
-        Dx12Object lanePlaceholder;
-        std::array<UINT, 16> vertexStepRates{};
-        bool instanceTileBatch = false;
-    };
     std::atomic<uint32_t> lifetimeReferences{1};
     ComPtr<ID3D12RootSignature> rootSignature;
     ComPtr<ID3D12PipelineState> withDepth;
@@ -379,24 +322,16 @@ struct Dx12Pipeline {
     UINT colorTargetCount = UINT_MAX;
     std::vector<DXGI_FORMAT> colorTargetFormats;
     DXGI_FORMAT depthTargetFormat = DXGI_FORMAT_UNKNOWN;
-    bool depthWrite = false;
+    bool depthWriteCanRemoveOcclusion = true;
     UINT segmentParam = 0;
     UINT geometryParam = 0;
     bool meshVisibleWork = false;
     UINT pushConstantBytes = 0;
     UINT pushConstantParam = UINT_MAX;
-    UINT captureParam = UINT_MAX;
-    uint64_t captureHash = 0;
-    uint64_t captureGeneration = 0;
     uint64_t shaderGeneration = 0;
-    std::shared_ptr<void> captureBudget;
-    std::shared_ptr<const void> normalizationProvenance;
-    OitLaneOperationProvenance oitLaneOperation{};
-    std::shared_ptr<TileRoute> tileRoute;
     std::vector<uint8_t> graphicsBindingTypes;
     std::vector<uint8_t> graphicsBindingRegisters;
     bool graphicsBindingLayoutKnown = false;
-    std::shared_ptr<void> terrainTileRoute;
 };
 
 struct DrawBinding {
@@ -415,17 +350,6 @@ struct GraphicsResourceRange {
     uint32_t state = 0;
     uint32_t access = 1;
     std::shared_ptr<void> owner;
-    bool sampledWritePrepared = false;
-};
-
-struct GraphicsCaptureBinding {
-    uint64_t contractHash = 0;
-    uint64_t generation = 0;
-    uint32_t remainingDraws = 1;
-    D3D12_GPU_VIRTUAL_ADDRESS constants = 0;
-    D3D12_CPU_DESCRIPTOR_HANDLE descriptors{};
-    std::vector<GraphicsResourceRange> resources;
-    std::shared_ptr<void> lease;
 };
 
 struct GraphicsDrawState {
@@ -438,132 +362,6 @@ struct GraphicsDrawState {
     ID3D12RootSignature* pushRoot = nullptr;
     bool pushConstantsValid = false;
 };
-int bindGraphicsCommandObserver(void* context, const mcdr::graphics_recording::Observer& observer);
-void unbindGraphicsCommandObserver(void* context);
-int prepareGraphicsCommandCapture(void* context, const mcdr::graphics_recording::Command& command,
-    std::shared_ptr<const void>* output);
-int prepareGraphicsCommandCaptureWithInputs(void* context, const mcdr::graphics_recording::Command& command,
-    const DrawBinding* bindings, uint32_t bindingCount, D3D12_GPU_DESCRIPTOR_HANDLE geometry,
-    D3D12_GPU_VIRTUAL_ADDRESS globals, const mcdr::graphics_recording::AdapterFacts& adapter,
-    std::shared_ptr<const void>* output);
-int confirmGraphicsCommandCapture(void* context, const std::shared_ptr<const void>& packet);
-bool graphicsCommandPacketMatchesObserver(void* context, const std::shared_ptr<const void>& packet,
-    const mcdr::graphics_recording::Observer& observer, uint32_t commandFamily);
-int completeGraphicsCommandRecording(void* context, mcdr::graphics_recording::Completion completion);
-
-enum class PacketContentStatus : uint32_t {
-    Unfrozen, Frozen, UnsupportedContent, StaleRecording
-};
-struct PacketContentRange {
-    ComPtr<ID3D12Resource> resource;
-    uint32_t firstSubresource = 0, subresourceCount = 1;
-    uint64_t byteOffset = 0, byteLength = 0;
-    bool cpuWritable = false;
-    uint32_t initialState = D3D12_RESOURCE_STATE_COMMON;
-    Dx12Object* object = nullptr;
-    std::shared_ptr<void> immutableOwner;
-    ComPtr<ID3D12Resource> sourceResource;
-    uint64_t sourceByteOffset = 0;
-    Dx12Object* view = nullptr;
-};
-struct PacketContentTextureView {
-    Dx12Object* source = nullptr;
-    Dx12Object* frozen = nullptr;
-};
-struct PacketContentLease {
-    PacketContentStatus status = PacketContentStatus::Unfrozen;
-    std::shared_ptr<mcdr::oit_budget::Reservation> budget;
-    std::shared_ptr<const void> recordingIdentity;
-    ComPtr<ID3D12Fence> fence;
-    uint64_t submission = 0;
-    std::vector<PacketContentRange> reads;
-    std::vector<PacketContentRange> frozenReads;
-    std::shared_ptr<void> frozenOwner;
-    std::vector<PacketContentTextureView> frozenViews;
-};
-std::shared_ptr<const void> retainPacketContent(void* context, void* ranges, uint32_t count,
-    uint64_t budgetLimit = UINT64_MAX);
-PacketContentStatus packetContentStatus(void* context, const std::shared_ptr<const void>& content);
-struct GraphicsCommandContentView {
-    PacketContentStatus status = PacketContentStatus::Unfrozen;
-    const DrawBinding* bindings = nullptr;
-    uint32_t bindingCount = 0;
-};
-mcdr::Result<GraphicsCommandContentView> resolveGraphicsCommandContent(
-    void* context, const std::shared_ptr<const void>& packet);
-
-enum class GraphicsPacketInspectionStatus : uint32_t {
-    Ready, StaleRecording, Unsupported, RecordingFailed
-};
-struct GraphicsPacketInspection {
-    GraphicsPacketInspectionStatus status = GraphicsPacketInspectionStatus::Unsupported;
-    mcdr::graphics_recording::ContentState content = mcdr::graphics_recording::ContentState::Unfrozen;
-    mcdr::graphics_recording::AdapterFacts adapter;
-    bool confirmed = false;
-    bool depthWrite = false;
-    bool depthTargetBound = false;
-    bool routeBound = false;
-    uint64_t opaqueSeedProgramGeneration = 0;
-    uint32_t tileStage = UINT32_MAX;
-    void* depthObject = nullptr;
-    uintptr_t pipelineIdentity = 0;
-    uint64_t shaderGeneration = 0;
-    uint32_t commandFamily = 0;
-    OitLaneOperationProvenance oitLaneOperation{};
-    D3D12_VIEWPORT viewport{};
-    D3D12_RECT scissor{};
-    bool fullScreenTriangle = false;
-    std::shared_ptr<const void> laneProjection;
-    D3D12_CPU_DESCRIPTOR_HANDLE depthTarget{};
-    ComPtr<ID3D12PipelineState> pso;
-};
-GraphicsPacketInspection inspectGraphicsCommandPacket(void* context,
-    const std::shared_ptr<const void>& packet);
-void cancelOpaqueSeedPacketCapture(const std::shared_ptr<const void>& packet);
-mcdr::Result<void> recordTileGraphicsPacket(void* context, const std::shared_ptr<const void>& packet,
-    std::span<const D3D12_VIEWPORT> viewports, std::span<const D3D12_RECT> scissors,
-    D3D12_GPU_VIRTUAL_ADDRESS batchConstants, std::span<Dx12Object* const> laneReads = {});
-enum class GraphicsCommandTextureBinding { Sampled, ColorTarget, DepthTarget, DepthAttachment };
-bool matchesGraphicsCommandTexture(const std::shared_ptr<const void>& packet, const void* texture,
-    uint32_t subresource, GraphicsCommandTextureBinding binding, uint32_t colorIndex = UINT32_MAX);
-
-enum class SampledTextureContentStatus : uint32_t {
-    Ready, UnsupportedView, OrderingUnavailable, BudgetExceeded, StaleRecording, RecordingFailed
-};
-struct SampledTextureContentCapture {
-    SampledTextureContentStatus status = SampledTextureContentStatus::UnsupportedView;
-    std::shared_ptr<const void> lease;
-    std::shared_ptr<const void> ownerIdentity;
-    uint64_t ownerGeneration = 0;
-    uint64_t contentVersion = 0;
-    uint32_t firstMip = 0, mipCount = 0, firstLayer = 0, layerCount = 0;
-};
-int captureSampledTextureContentV1(void* context, void* view, uint64_t totalBudgetBytes,
-    uint64_t* ownerIdentity, uint64_t* ownerGeneration, uint64_t* contentVersion,
-    uint32_t* firstMip, uint32_t* mipCount, uint32_t* firstLayer, uint32_t* layerCount);
-struct SampledTextureContentResolution {
-    SampledTextureContentStatus status = SampledTextureContentStatus::StaleRecording;
-    void* view = nullptr;
-};
-SampledTextureContentCapture captureSampledTextureContent(void* context, void* view, uint64_t totalBudgetBytes);
-void cancelSampledTextureContent(const std::shared_ptr<const void>& lease);
-SampledTextureContentResolution resolveSampledTextureContent(void* context, const std::shared_ptr<const void>& lease);
-SampledTextureContentStatus prepareSampledTextureWrite(void* context, void* texture, uint32_t firstSubresource, uint32_t subresourceCount);
-SampledTextureContentStatus prepareSampledRenderPassWrites(void* context);
-struct SampledTextureCpuWrite {
-    SampledTextureContentStatus status = SampledTextureContentStatus::UnsupportedView;
-    std::shared_ptr<void> lease;
-};
-SampledTextureCpuWrite prepareSampledTextureCpuWrite(void* texture, uint32_t firstSubresource, uint32_t subresourceCount);
-
-struct GraphicsCaptureShadingRate {
-    ComPtr<ID3D12GraphicsCommandList5> commandList;
-    ID3D12GraphicsCommandList* recording = nullptr;
-    Dx12Object* image = nullptr;
-    D3D12_SHADING_RATE rate = D3D12_SHADING_RATE_1X1;
-    D3D12_SHADING_RATE_COMBINER combiners[2]{};
-};
-
 struct RtvDsvKey {
     ID3D12Resource* resource;
     UINT mip;
@@ -620,6 +418,7 @@ struct CommandContext {
     int inRenderPass = 0;
 
     UINT currentListSlot = 0;
+    UINT resetAllocatorSlot = UINT_MAX;
     UINT64 slotFence[3] = {0, 0, 0};
     std::atomic<bool> submissionFailed{false};
     std::atomic<bool> recordingFailed{false};
@@ -633,16 +432,17 @@ struct CommandContext {
     std::shared_ptr<void> frameprepState;
     std::shared_ptr<void> displayFrameState;
     DisplayPresentResult displayPresentResult;
-    std::shared_ptr<void> oitFrameState;
-    std::shared_ptr<void> oitHistoryState;
-    std::shared_ptr<void> oitPrograms;
-    GraphicsCaptureBinding graphicsCapture;
+    DisplayPresentResult priorDisplayPresentResult;
     D3D12_SHADING_RATE recordedShadingRate = D3D12_SHADING_RATE_1X1;
     D3D12_SHADING_RATE_COMBINER recordedShadingCombiners[2]{};
     Dx12Object* shadingRateImageBound = nullptr;
-    GraphicsCaptureShadingRate captureShadingRate;
     std::shared_ptr<void> controlIdentity;
     bool graphicsHasDepth = false;
+    struct DescriptorHeapSlot {
+        ComPtr<ID3D12DescriptorHeap> draw;
+        ComPtr<ID3D12DescriptorHeap> compute;
+    };
+    DescriptorHeapSlot descriptorHeaps[3];
     ComPtr<ID3D12DescriptorHeap> resourceDrawHeap;
     UINT resourceDrawCapacity = 0;
     ComPtr<ID3D12DescriptorHeap> resourceComputeHeap;
@@ -656,6 +456,9 @@ struct CommandContext {
     std::vector<bool> activeColorTargetsTouched;
     bool colorTargetsWritten = false;
     Dx12Object* activeDepthTarget = nullptr;
+    // The active recording retains this resource after the pass closes.
+    ID3D12Resource* occlusionEpochResource = nullptr;
+    uint64_t occlusionEpoch = 0;
     std::vector<GraphicsResourceRange> graphicsInputRanges;
     std::vector<GraphicsResourceRange> activeAttachmentRanges;
     std::vector<GraphicsResourceRange> graphicsBindingReadScratch;
@@ -664,7 +467,6 @@ struct CommandContext {
     std::vector<GraphicsResourceRange> graphicsBindingPendingScratch;
     std::vector<GraphicsResourceRange> graphicsCollectScratch;
     GraphicsDrawState graphicsDrawState;
-    mcdr::graphics_recording::Observer graphicsCommandObserver;
     std::vector<DrawBinding> graphicsBindings;
     bool graphicsBindingsValid = false;
     ID3D12RootSignature* graphicsBindingRoot = nullptr;
@@ -687,12 +489,6 @@ struct CommandContext {
     bool rasterMotionSelected = false;
     UINT activePassBoundColorCount = UINT_MAX;
 
-    void* vanillaDepthSeedState = nullptr;
-    void (*vanillaDepthSeedClear)(void*, CommandContext*, Dx12Object*, UINT, double,
-                                  const D3D12_RECT*, D3D12_CPU_DESCRIPTOR_HANDLE) = nullptr;
-    void (*vanillaDepthSeedDraw)(void*, CommandContext*, Dx12Object*, Dx12Pipeline*, uint32_t,
-                                 uint64_t, const std::shared_ptr<const void>&) = nullptr;
-    uint64_t vanillaDepthSeedOrdinal = 0;
 
     UINT drawHeapSlotBase = 0;
     UINT nextDrawSlot = 0;
@@ -736,6 +532,10 @@ int validateCommandContextControl(void* context) noexcept;
 mcdr::Result<void> beginCommandList(CommandContext* ctx);
 mcdr::Result<void> beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue);
 mcdr::Result<void> endCommandList(CommandContext* ctx);
+uint64_t terrainOcclusionEpoch(CommandContext* context) noexcept;
+void invalidateTerrainOcclusion(CommandContext* context, ID3D12Resource* resource) noexcept;
+void recordDepthAttachmentDraw(CommandContext* context) noexcept;
+bool depthWriteCanRemoveOcclusion(D3D12_DEPTH_WRITE_MASK writes, D3D12_COMPARISON_FUNC comparison) noexcept;
 
 void restoreDrawHeap(CommandContext* ctx);
 mcdr::Result<UINT64> submitCommandList(CommandContext* ctx);
@@ -743,9 +543,9 @@ int submitCommandListV1(CommandContext* ctx, uint64_t* submittedFence);
 int settleCommandSubmissionV1(CommandContext* ctx, uint64_t timeoutMs, uint64_t* submittedFence);
 int submitDisplayGuidesAndResume(void* opaqueContext, uint64_t* guideFence);
 mcdr::Result<void> abortDisplayFrame(void* opaqueContext);
-mcdr::Result<void> waitForFenceValue(CommandContext* ctx, UINT64 value, UINT64 timeoutNs);
+mcdr::Result<UINT64> waitForFenceValue(CommandContext* ctx, UINT64 value, UINT64 timeoutNs);
 UINT64 currentFenceValue(CommandContext* ctx);
-mcdr::Result<void> waitForContextFenceValue(CommandContext* ctx, UINT64 value, UINT64 timeoutNs);
+mcdr::Result<UINT64> waitForContextFenceValue(CommandContext* ctx, UINT64 value, UINT64 timeoutNs);
 
 bool initAsyncRenderer(UINT workerCount);
 bool destroyAsyncRenderer();
@@ -829,17 +629,7 @@ DXGI_FORMAT toDxgiFormat(int gpuFormat);
 DXGI_FORMAT toDxgiVertexFormat(int gpuFormat);
 
 struct PipelineDesc {
-    struct OpaqueSeedShaders {
-        std::string_view vertex;
-        std::string_view fragment;
-        uint64_t programGeneration = 0;
-        uint32_t tileStage = UINT32_MAX;
-        std::array<uint32_t, 5> laneRegisters{};
-    } opaqueSeed;
     uint32_t pushConstantBytes = 0;
-    uint64_t captureHash = 0;
-    uint64_t captureGeneration = 0;
-    std::shared_ptr<const void> normalizationProvenance;
     bool rasterMotion = false;
     struct ColorTarget {
         int format = 0;
@@ -1062,9 +852,10 @@ int32_t fgSetMode(const mcdr_fg_dispatch& desc);
 int32_t fgPrepareMode(const mcdr_fg_dispatch& description, uint64_t* token);
 int32_t fgCommitPreparedConfiguration(uint64_t token, uint64_t srToken, int32_t antiAliasing);
 int32_t fgAbortPreparedMode(uint64_t token);
-int beginDisplayFrameRecording(void* context);
+enum class DisplayFrameRecording { Sequential, Independent };
+int beginDisplayFrameRecording(void* context, DisplayFrameRecording mode = DisplayFrameRecording::Sequential);
 mcdr::Result<int32_t> settleDisplayFrame(void* context, uint64_t timeoutMs, void* receipt, uint32_t byteCount);
-mcdr::Result<void> beginDisplayPresentReceipt(const FgPresentTicket& ticket);
+mcdr::Result<void> beginDisplayPresentReceipt(const FgPresentTicket& ticket, DisplayFrameRecording mode);
 void attachDisplayPresentIdentity(void* context, const mcdr_frame_identity& identity, uint64_t historyGeneration);
 void queueDisplayPresentReceipt(const FgPresentTicket& ticket, uint32_t submissionState);
 void failDisplayPresentSubmission(void* context);
@@ -1149,8 +940,6 @@ mcdr::Result<DrawDescriptorRange> allocateDrawDescriptors(CommandContext* contex
 mcdr::Result<void> collectGraphicsInputs(void* context, bool indexed, void* indirectCommands);
 mcdr::Result<void> appendGraphicsInputBindings(void* context, const void* bindings, uint32_t bindingCount);
 mcdr::Result<void> applyGraphicsInputReads(void* context);
-mcdr::Result<void> applyGraphicsCapture(void* context);
-void restoreGraphicsCaptureRate(void* context);
 void invalidateGraphicsInputBindings(void* context, bool invalidateIa);
 void restoreGraphicsInputAssembly(void* context);
 

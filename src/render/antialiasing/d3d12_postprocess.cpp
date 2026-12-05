@@ -1507,10 +1507,6 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
 
     transitionTo(ctx, deviceContext().smaaWorldResult.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
                  D3D12_RESOURCE_STATE_COPY_SOURCE);
-    const auto targetDescription = tex->resource->GetDesc();
-    if (prepareSampledTextureWrite(ctx, tex, 0,
-            uint32_t(targetDescription.MipLevels) * targetDescription.DepthOrArraySize) != SampledTextureContentStatus::Ready)
-        return fail("copyBack", "Sampled texture contents could not be preserved before writing");
     transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_COPY_DEST);
     cmd->CopyResource(tex->resource.Get(), deviceContext().smaaWorldResult.Get());
     transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_RENDER_TARGET);

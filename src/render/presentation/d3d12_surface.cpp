@@ -1098,7 +1098,11 @@ mcdr::Result<void> acquireSurface(Dx12Surface* s) {
         DeviceContext& ctx = deviceContext();
         if (needed > 0 && ctx.queueFence) {
             UINT64 cv = ctx.queueFence->GetCompletedValue();
-            if (cv < needed) {
+            if (cv == UINT64_MAX) {
+                s->currentImageIndex = -1;
+                return mcdr::err("acquireSurface", "Device removed while acquiring back buffer");
+            }
+            if (cv < needed && fgChainOwnerFast() != MCDR_FG_CHAIN_APP_NATIVE) {
                 dbgLogDebug("acquireSurface: wait fence idx=%d needed=%llu cv=%llu", s->currentImageIndex,
                        static_cast<unsigned long long>(needed), static_cast<unsigned long long>(cv));
                 auto fenceRes = waitForQueueFenceValue(needed, 5000000000ULL);
@@ -1283,8 +1287,6 @@ mcdr::Result<void> blitTextureToTexture(CommandContext* ctx, Dx12Object* src, Dx
         return mcdr::err("blitTextureToTexture", "blitTextureToTexture: blit pipeline unavailable");
     }
 
-    if (prepareSampledTextureWrite(ctx, dst, 0, 1) != SampledTextureContentStatus::Ready)
-        return mcdr::err("blitTextureToTexture", "Sampled texture contents could not be preserved before writing");
     D3D12_CPU_DESCRIPTOR_HANDLE dstRtv = rtv.value();
     invalidateGraphicsInputBindings(ctx, false);
     cmd->OMSetRenderTargets(1, &dstRtv, FALSE, nullptr);
@@ -1332,8 +1334,6 @@ mcdr::Result<void> sharpenTextureToTexture(CommandContext* ctx, Dx12Object* src,
                          "sharpenTextureToTexture: dst is not a single-sampled 2D texture");
     }
 
-    if (prepareSampledTextureWrite(ctx, dst, 0, 1) != SampledTextureContentStatus::Ready)
-        return mcdr::err("sharpenTextureToTexture", "Sampled texture contents could not be preserved before writing");
     auto rtv = acquireTextureRtv(ctx, dst);
     if (!rtv) {
         return mcdr::err("sharpenTextureToTexture", "sharpenTextureToTexture: " + rtv.error().message);

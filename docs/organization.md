@@ -6,8 +6,8 @@
 | --- | --- |
 | backend/device | `d3d12_device.cpp` 持有 DeviceContext、资源退休、设备与命令协作 |
 | backend/memory、backend/command | 描述符分配、async fence；executor/bundle 状态在镜像模块接口 |
-| backend/shader | `d3d12_shader.cpp` 持有 DXC 单例与 DXIL 缓存逻辑 |
-| diagnostics | `d3d12_diagnostics.cpp` 持有日志 sink、级别、崩溃符号状态；`d3d12_pix.cpp` 持有 PIX runtime/捕获状态 |
+| backend/shader | `d3d12_shader.cpp` 从 `MCDR.dll` 同目录加载随包部署的 `dxcompiler.dll` 和 `dxil.dll`，供能力探测、编译和反射复用 |
+| diagnostics | 日志、崩溃、PIX、RTX 能力探测与 ImGui 诊断面板 |
 | platform | DllMain 与窗口宿主 |
 | render/reconstruction | SR registry、DLSS/FSR/XeSS adapter |
 | render/presentation | swapchain、HDR、framegen 与 provider |
@@ -17,6 +17,8 @@
 `src/module/` 镜像业务目录。设备模块中现有 GPU 资源仍由 DeviceContext 保存；本次组织不增加新的 ABI 或 SDK 类型公共契约。
 `mcdr_device.cppm` 尾部非 export 协作声明供同模块实现单元使用，业务私有缓存不跨 TU 公开。
 日志与崩溃/PIX 初始化顺序保持；崩溃处理调用设备的 pending-delete 诊断函数读取原有状态。
+
+`mcdr_debugPanelRenderV1` 用 Dear ImGui 排版 UTF-8 诊断文本，在 CPU 上把字体和图形绘入调用方提供的 RGBA8 缓冲区。游戏通过已有 GUI 合成路径显示面板。原生入口接受最多 4096 字节文本和 1024×512 的像素尺寸，失败返回 `-1`，用 `mcdrLastError()` 读取原因。
 
 构建使用 Release/x64 与现有 SDK 版本。`MCDRDependencyRoot` 默认工程目录，允许显式复用同版本 external/lib/vcpkg 依赖；工程源码和对象仍来自当前工作树。
 

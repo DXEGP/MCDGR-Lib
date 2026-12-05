@@ -1,7 +1,6 @@
 module;
 
 #include "_d3d12_module_prelude.h"
-#include "mcdr_graphics_recording.h"
 #include <limits>
 
 module mcdr.abi.common;
@@ -45,16 +44,13 @@ public:
 
     void fail() {
         d3d12_mc::vanilla::failRasterInputPass(context);
-        d3d12_mc::completeGraphicsCommandRecording(context, mcdr::graphics_recording::Completion::Failed);
         token = nullptr;
     }
 
     int finish() {
         const int result = d3d12_mc::vanilla::finishRasterInputPass(context, token);
         token = nullptr;
-        const int completion = d3d12_mc::completeGraphicsCommandRecording(context,
-            result == 1 ? mcdr::graphics_recording::Completion::Succeeded : mcdr::graphics_recording::Completion::Failed);
-        return result == 1 && completion == 1 ? 1 : -1;
+        return result;
     }
 
 private:

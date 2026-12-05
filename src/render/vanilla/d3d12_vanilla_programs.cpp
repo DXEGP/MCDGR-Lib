@@ -1,6 +1,5 @@
 module;
 
-#include "_d3d12_module_prelude.h"
 #include "mcdr_abi.h"
 #include <memory>
 #include <string>
@@ -9,7 +8,6 @@ module mcdr.render.vanilla;
 
 import mcdr.render.frameprep;
 import mcdr.render.display;
-import mcdr.render.oit;
 
 namespace d3d12_mc::vanilla {
 namespace {
@@ -25,12 +23,10 @@ struct PreparedFramePrograms {
     uint64_t generation = 0;
     void* frameprep = nullptr;
     void* display = nullptr;
-    void* oit = nullptr;
 
     ~PreparedFramePrograms() {
         frameprep::destroyPreparedPrograms(frameprep);
         display::destroyPreparedPrograms(display);
-        oit::destroyPreparedPrograms(oit);
     }
 };
 
@@ -96,8 +92,6 @@ int prepareFramePrograms(void* opaqueContext, uint64_t generation, uint32_t flag
     if (frameprep != MCDR_FRAME_PROGRAMS_SUCCESS) return recordProgramsFailure(frameprep);
     const auto display = display::preparePrograms(opaqueContext, generation, &prepared->display);
     if (display != MCDR_FRAME_PROGRAMS_SUCCESS) return recordProgramsFailure(display);
-    const auto oit = oit::preparePrograms(opaqueContext, generation, &prepared->oit);
-    if (oit != MCDR_FRAME_PROGRAMS_SUCCESS) return recordProgramsFailure(oit);
     *candidate = prepared.release();
     return recordProgramsFailure(MCDR_FRAME_PROGRAMS_SUCCESS);
 }
@@ -116,12 +110,9 @@ int commitFramePrograms(void* opaqueContext, void* opaqueCandidate) {
     if (frameprep != MCDR_FRAME_PROGRAMS_SUCCESS) return recordProgramsFailure(frameprep);
     const auto display = display::validatePreparedPrograms(opaqueContext, candidate->display);
     if (display != MCDR_FRAME_PROGRAMS_SUCCESS) return recordProgramsFailure(display);
-    const auto oit = oit::validatePreparedPrograms(opaqueContext, candidate->oit);
-    if (oit != MCDR_FRAME_PROGRAMS_SUCCESS) return recordProgramsFailure(oit);
     programsFailure.clear();
     frameprep::exchangePreparedPrograms(opaqueContext, candidate->frameprep);
     display::exchangePreparedPrograms(opaqueContext, candidate->display);
-    oit::exchangePreparedPrograms(opaqueContext, candidate->oit);
     context->frameProgramGeneration = candidate->generation;
     abortFramePrograms(opaqueCandidate);
     return MCDR_FRAME_PROGRAMS_SUCCESS;

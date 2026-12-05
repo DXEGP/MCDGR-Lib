@@ -29,7 +29,7 @@ extern "C" {
 // Bumped whenever ANY struct layout or signature below changes; the Java side asserts equality at load
 // time and aborts backend creation on mismatch. Any new aggregate or signature must update the matching
 // Kotlin mirrors and native metadata; the loader rejects a partial update before device creation.
-#define MCDR_ABI_VERSION 34u
+#define MCDR_ABI_VERSION 36u
 
 // The same value at runtime, so a stale Java-side constant cannot be optimised away and a mismatched
 // pair fails at load time rather than at first draw.
@@ -153,19 +153,6 @@ typedef struct mcdr_pipeline_desc {
     const mcdr_pipeline_binding_desc* bindings;
 } mcdr_pipeline_desc;
 
-#define MCDR_OIT_LANE_DEPTH_COPY 1u
-#define MCDR_OIT_LANE_BOUNDS_COPY 2u
-#define MCDR_OIT_LANE_BOUNDS_CULL 3u
-MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateOitLaneOperationPipelineV1(
-    const mcdr_pipeline_desc* descriptor, uint32_t kind, uint64_t programGeneration, uint32_t projectionBinding);
-MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateOpaqueSeedPipelineV1(
-    const mcdr_pipeline_desc* descriptor, int32_t pushConstantBytes, const void* tileVertex, int32_t tileVertexBytes,
-    const void* tileFragment, int32_t tileFragmentBytes, uint64_t programGeneration);
-MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateOitTileIAPipelineV1(
-    const mcdr_pipeline_desc* descriptor, int32_t pushConstantBytes, const void* tileVertex, int32_t tileVertexBytes,
-    const void* tileFragment, int32_t tileFragmentBytes, uint64_t programGeneration,
-    const uint32_t* laneRegisters, uint32_t stage);
-MCDR_API int32_t MCDR_CALL mcdr_dx12AttachOitTileIARouteV1(mcdr_pipeline* source, mcdr_pipeline* base);
 
 // Mesh-shader (amplification / mesh) pipeline description. `asData`/`msData`/`psData` point at DXIL
 // bytecode produced by DXC (as_6_x / ms_6_x / ps_6_x) — NOT HLSL and NOT DXBC (mesh shaders cannot be
@@ -212,6 +199,9 @@ MCDR_API int32_t MCDR_CALL mcdrLastError(char* buf, int32_t cap);
 
 // Verbosity for the native log, mirroring DX12_LOG_VERBOSE.
 MCDR_API void MCDR_CALL mcdrSetLogVerbose(int32_t enabled);
+// Renders a diagnostics panel into width * height * 4 caller-owned bytes in top-down RGBA8 order.
+// Accepts up to 4096 UTF-8 bytes, width 1..1024 and height 1..512. Returns 1 or -1 with mcdrLastError().
+MCDR_API int32_t MCDR_CALL mcdr_debugPanelRenderV1(const char* utf8, void* rgba, uint32_t width, uint32_t height);
 
 // Native log level: 0=error, 1=warning, 2=info, 3=debug.
 MCDR_API void MCDR_CALL mcdrSetLogLevel(int32_t level);
@@ -731,6 +721,7 @@ MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateTexture(int32_t usage, int32_t fo
                                                        int32_t mipLevels);
 
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateBuffer(int32_t usage, int64_t size);
+MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateCpuInitializedVertexPage(int64_t size);
 
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateSampler(int32_t addressU, int32_t addressV, int32_t minFilter,
                                                        int32_t magFilter, int32_t maxAnisotropy,
@@ -923,11 +914,6 @@ MCDR_API void MCDR_CALL mcdr_dx12DestroyPipeline(mcdr_pipeline* pipeline);
 // 失败返回 NULL，原因见 mcdrLastError()。
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipeline(const void* dxil, int32_t dxilSize);
 
-// Terrain tile binning compute PSO. Root parameters are fixed to space3: b0 draw constants,
-// b1 batch constants, b2 binning constants, t8 envelopes, u0..u3 masks/prefixes/commands/control.
-MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateTerrainTileBinningPipeline(const void* dxil,
-                                                                          int32_t dxilSize);
-
 // 在已打开的命令列表上派发一次。内部把目标纹理 COMMON → UNORDERED_ACCESS、Dispatch、再转回 COMMON
 // （跨列表的后续拷贝因此仍按 COMMON 处理）。
 // 返回 1=已派发 0=参数或资源状态不对（会写一条 ERROR 说明是哪一条） -2=没有打开的命令列表。
@@ -936,7 +922,7 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchCompute(mcdr_command_ctx* ctx, mcdr_
                                                      int32_t constantCount, int32_t x, int32_t y, int32_t z);
 
 // Mesh shaders (amplification/mesh pipeline + HLSL->DXIL compilation)。mesh 走不到 D3DCompile
-// （SM 5.1 上限），native 侧用 DXC 编译，dxcompiler.dll 从库旁或已安装的 Windows SDK 动态加载。
+// （SM 5.1 上限），native 侧从 MCDR.dll 同目录加载随包部署的 DXC。
 
 // Compiles one HLSL entry point to DXIL. `profile` is e.g. "as_6_6" / "ms_6_6" / "ps_6_0"; an empty
 // `entry` means "main". Returns the bytecode size in bytes, or 0 on failure (reason via
@@ -1037,10 +1023,6 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12ReadbackTexturePixels(mcdr_object* texture, 
  * UNORDERED_ACCESS（FG 开），必须走这一条。读回结束后纹理被恢复成 fromState。 */
 MCDR_API int32_t MCDR_CALL mcdr_dx12ReadbackTexturePixelsIn(mcdr_object* texture, int32_t fromState,
                                                             int32_t* out);
-MCDR_API int32_t MCDR_CALL mcdr_dx12CaptureSampledTextureContentV1(
-    mcdr_command_ctx* context, mcdr_object* view, uint64_t totalBudgetBytes,
-    uint64_t* ownerIdentity, uint64_t* ownerGeneration, uint64_t* contentVersion,
-    uint32_t* firstMip, uint32_t* mipCount, uint32_t* firstLayer, uint32_t* layerCount);
 
 /* DLSS 输出纹理上一帧结束时停在哪个状态（D3D12_RESOURCE_STATES 数值）。
  * 0 (COMMON) = 这一帧没有输出纹理/未知 —— 调用方不要据此采样。 */
@@ -1242,7 +1224,6 @@ typedef struct mcdr_prepared_binding {
     uint32_t subresourceCount;
 } mcdr_prepared_binding;
 
-#include "mcdr_terrain_tile_adapter.h"
 
 #define MCDR_PRESENT_RECEIPT_SCHEMA_VERSION 1u
 enum {
@@ -1276,7 +1257,6 @@ enum {
     MCDR_PRESENT_RETIREMENT_UNKNOWN = 3
 };
 enum {
-    MCDR_PRESENT_OIT_HISTORY_PUBLISHED = 1u,
     MCDR_PRESENT_FG_CAMERA_PUBLISHED = 2u,
     MCDR_PRESENT_DXGI_STATUS_VALID = 4u
 };
@@ -1349,161 +1329,6 @@ typedef struct mcdr_vanilla_frame_input {
     mcdr_raster_camera current;
     mcdr_raster_camera previous;
 } mcdr_vanilla_frame_input;
-#define MCDR_OIT_SCHEMA_VERSION 1u
-#define MCDR_OIT_CAPTURE_CERTIFIED_RGB_V1 1u
-#define MCDR_OIT_CURRENT_MATERIAL_VALID 1u
-#define MCDR_OIT_GEOMETRY_PREVIOUS_VALID 2u
-#define MCDR_OIT_MATERIAL_PREVIOUS_VALID 4u
-#define MCDR_OIT_COVERAGE_VALID 8u
-#define MCDR_OIT_STATUS_OVERFLOW 1u
-#define MCDR_OIT_STATUS_UNKNOWN_RANGE 2u
-#define MCDR_OIT_STATUS_INVALID_MATERIAL 4u
-#define MCDR_OIT_STATUS_CORRUPT_CHAIN 8u
-#define MCDR_OIT_STATUS_INVALID_CURRENT 16u
-#define MCDR_OIT_STATUS_EMPTY 32u
-#define MCDR_OIT_STATUS_NO_PREVIOUS 64u
-#define MCDR_OIT_STATUS_HISTORY_REJECTED 128u
-#define MCDR_OIT_STATUS_HISTORY_USED 256u
-#define MCDR_OIT_MAX_RECORDS_PER_PIXEL 32u
-#define MCDR_OIT_RESULT_METADATA_CAPACITY_EXCEEDED -7
-#define MCDR_OIT_TOTAL_BUDGET_LIMIT 536870912ull
-#define MCDR_OIT_SOURCE_TERRAIN 0u
-#define MCDR_OIT_SOURCE_FEATURE 1u
-#define MCDR_OIT_SOURCE_BORDER 2u
-#define MCDR_OIT_SOURCE_WEATHER 3u
-#define MCDR_OIT_SOURCE_CLOUD 4u
-#define MCDR_OIT_SOURCE_CUSTOM_WEATHER 5u
-#define MCDR_OIT_SOURCE_CUSTOM_CLOUD 6u
-#define MCDR_OIT_SOURCE_CUSTOM_TRANSLUCENT 7u
-#define MCDR_OIT_RESULT_SUCCESS 1
-#define MCDR_OIT_RESULT_INVALID_REQUEST (-1)
-#define MCDR_OIT_RESULT_UNSUPPORTED (-2)
-#define MCDR_OIT_RESULT_BUDGET_EXCEEDED (-3)
-#define MCDR_OIT_RESULT_BUSY (-4)
-#define MCDR_OIT_RESULT_STALE (-5)
-#define MCDR_OIT_RESULT_SUBMISSION_UNKNOWN (-6)
-typedef struct mcdr_oit_capture_pipeline_v1 {
-    uint32_t schemaVersion, structSize, shaderAbiVersion, flags;
-    uint64_t shaderContractHash, programGeneration;
-} mcdr_oit_capture_pipeline_v1;
-typedef struct mcdr_oit_begin_v1 {
-    uint32_t schemaVersion, structSize;
-    mcdr_frame_identity identity;
-    uint64_t historyGeneration, previousRealFrameId, programGeneration;
-    uint64_t totalBudgetBytes;
-    uint32_t maxRecords, maxRecordsPerPixel;
-    uint32_t width, height, colorEncoding, flags;
-    float preExposure;
-    uint32_t reserved;
-    uint32_t maxSourceRows, maxPrimitiveRows, maxPreviousRows, reservedMetadata;
-    mcdr_prepared_binding opaqueColor, opaqueDepth, opaqueMotion;
-} mcdr_oit_begin_v1;
-typedef struct mcdr_oit_begin_v2 {
-    mcdr_oit_begin_v1 base;
-    uint32_t maxTerrainSectionRows, maxTerrainPrimitives;
-    float previousViewProjection[16];
-    double previousOrigin[3];
-    uint32_t previousCameraValid, reserved;
-} mcdr_oit_begin_v2;
-typedef struct mcdr_oit_source_v1 {
-    uint64_t producerId, producerGeneration, shaderGeneration;
-    uint32_t producerKind, validity;
-} mcdr_oit_source_v1;
-typedef struct mcdr_oit_primitive_v1 {
-    uint64_t surfaceId, geometryGeneration, materialId, materialGeneration, textureGeneration;
-    uint32_t sourceIndex, previousIndex, flags, reserved;
-} mcdr_oit_primitive_v1;
-typedef struct mcdr_oit_previous_triangle_v1 {
-    float clip[12], materialUv[6];
-    uint32_t flags, reserved;
-} mcdr_oit_previous_triangle_v1;
-typedef struct mcdr_oit_metadata_v1 {
-    uint32_t schemaVersion, structSize;
-    uint32_t sourceCount, primitiveCount, previousCount, sectionCount;
-    const mcdr_oit_source_v1* sources;
-    const mcdr_oit_primitive_v1* primitives;
-    const mcdr_oit_previous_triangle_v1* previous;
-    const uint32_t* sectionPrimitiveBases;
-} mcdr_oit_metadata_v1;
-typedef struct mcdr_oit_draw_v1 {
-    uint32_t schemaVersion, structSize;
-    uint32_t sourceIndex, primitiveBase, primitiveCount, flags;
-    uint64_t producerScopeSerial;
-    uint32_t primitivesPerInstance, instanceCount, firstInstance, reserved;
-} mcdr_oit_draw_v1;
-typedef struct mcdr_oit_terrain_section_v2 {
-    uint64_t surfaceId, geometryGeneration;
-    uint64_t materialId, materialGeneration, textureGeneration;
-    uint32_t primitiveBase, primitiveCount;
-    int32_t sectionX, sectionY, sectionZ;
-    uint32_t flags;
-    uint32_t vertexBase, vertexCount;
-} mcdr_oit_terrain_section_v2;
-typedef struct mcdr_oit_terrain_metadata_v2 {
-    uint32_t schemaVersion, structSize;
-    mcdr_oit_source_v1 source;
-    uint32_t sectionCount, primitiveCount;
-    const mcdr_oit_terrain_section_v2* sections;
-    mcdr_object* vertexBuffer;
-    uint64_t vertexOffset, vertexBytes;
-} mcdr_oit_terrain_metadata_v2;
-typedef struct mcdr_oit_terrain_draw_v2 {
-    uint32_t schemaVersion, structSize;
-    uint64_t producerScopeSerial;
-} mcdr_oit_terrain_draw_v2;
-#define MCDR_OIT_RESOLVE_UNRECORDED_COVERAGE_UNAVAILABLE 1u
-typedef struct mcdr_oit_resolve_v3 {
-    uint32_t schemaVersion, structSize;
-    mcdr_frame_identity identity;
-    void* frame;
-    mcdr_prepared_binding currentTransparency, unrecordedCoverage, correctedTransparency, statusOutput;
-    uint32_t flags, reserved;
-} mcdr_oit_resolve_v3;
-// Resolve V4 adds the sealed terrain tile packets. `terrainBatches` points to a contiguous array of
-// mcdr::terrain_tile::BatchV3 payloads owned by the caller for the duration of this call; native copies
-// and validates every payload before recording GPU work and never retains this pointer.
-typedef struct mcdr_oit_resolve_v4 {
-    mcdr_oit_resolve_v3 base;
-    const void* terrainBatches;
-    uint32_t terrainBatchCount;
-    uint32_t reservedV4;
-} mcdr_oit_resolve_v4;
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitShaderPreludeV1(char* destination, uint32_t capacity, uint32_t* required, uint32_t* shaderAbiVersion, uint64_t* contractHash);
-MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateGraphicsCapturePipelineV1(const mcdr_pipeline_desc* descriptor, uint32_t pushBytes, const mcdr_oit_capture_pipeline_v1* capture);
-MCDR_API uint64_t MCDR_CALL mcdr_dx12CreateMeshCaptureRootV1(const mcdr_pipeline_binding_desc* bindings, int32_t count, uint32_t meshLayout, uint32_t pushBytes, const mcdr_oit_capture_pipeline_v1* capture);
-MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateMeshCapturePipelineV1(const mcdr_mesh_pipeline_desc* descriptor, uint64_t root, uint32_t pushBytes, const mcdr_oit_capture_pipeline_v1* capture);
-// Terrain tile route (schema 1): creates a mesh-visible root extension in register space 3 and its
-// DispatchMesh indirect signature. The route is attached to the capture pipeline separately so the
-// vanilla draw pipeline remains unchanged. It is only valid for the matching capture hash and
-// generation; all handles are opaque and must be destroyed explicitly.
-MCDR_API uint64_t MCDR_CALL mcdr_dx12CreateTerrainTileRootV1(
-    const mcdr_pipeline_binding_desc* bindings, int32_t count, uint32_t pushBytes,
-    const mcdr_oit_capture_pipeline_v1* capture);
-MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainTileRouteV1(
-    uint64_t rootSignature, const mcdr_oit_capture_pipeline_v1* capture);
-MCDR_API int32_t MCDR_CALL mcdr_dx12BindTerrainTileRouteV1(
-    mcdr_pipeline* capturePipeline, void* route);
-MCDR_API int32_t MCDR_CALL mcdr_dx12BindTerrainTilePipelineV1(
-    void* route, mcdr_pipeline* tilePipeline);
-MCDR_API int32_t MCDR_CALL mcdr_dx12BindTerrainTileEnvelopeV1(
-    void* route, const void* dxil, uint32_t bytes);
-MCDR_API int32_t MCDR_CALL mcdr_dx12BindTerrainTileStageV2(
-    mcdr_pipeline* source, void* route, const mcdr_terrain_tile_stage_v2* contract);
-MCDR_API int32_t MCDR_CALL mcdr_dx12BindTerrainTileStageV3(
-    mcdr_pipeline* source, void* route, const mcdr_terrain_tile_stage_v2* contract, const uint32_t laneRegisters[5]);
-MCDR_API int32_t MCDR_CALL mcdr_dx12BindTerrainOpaqueSeedV1(
-    mcdr_pipeline* source, void* route, uint64_t programGeneration, uint32_t quadsPerMeshlet);
-MCDR_API void MCDR_CALL mcdr_dx12DestroyTerrainTileRouteV1(void* route);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitBeginFrameV1(mcdr_command_ctx* context, const mcdr_oit_begin_v1* input, void** frame);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitBeginFrameV2(mcdr_command_ctx* context, const mcdr_oit_begin_v2* input, void** frame);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitPublishMetadataV1(mcdr_command_ctx* context, void* frame, const mcdr_oit_metadata_v1* input, void** metadata);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitPublishTerrainMetadataV2(mcdr_command_ctx* context, void* frame, const mcdr_oit_terrain_metadata_v2* input, void** metadata);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitBindDrawV1(mcdr_command_ctx* context, void* frame, void* metadata, const mcdr_oit_draw_v1* input);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitBindTerrainDrawV2(mcdr_command_ctx* context, void* frame, void* metadata, const mcdr_oit_terrain_draw_v2* input);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitUnbindDrawV1(mcdr_command_ctx* context, void* frame);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitSealFrameV1(mcdr_command_ctx* context, void* frame);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitAbortFrameV1(mcdr_command_ctx* context, void* frame);
-MCDR_API int32_t MCDR_CALL mcdr_dx12OitResolveRecordsV3(mcdr_command_ctx* context, const mcdr_oit_resolve_v3* input);
 #define MCDR_DISPLAY_FRAME_SCHEMA_VERSION 2u
 typedef struct mcdr_display_layer_input {
     uint32_t structSize;
@@ -1564,10 +1389,6 @@ typedef struct mcdr_vanilla_resource_use {
     uint32_t externalState;
 } mcdr_vanilla_resource_use;
 MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaBeginFrame(mcdr_command_ctx* context, const mcdr_vanilla_frame_input* input);
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaRegisterWorldDepthV1(mcdr_command_ctx* context, mcdr_object* depth);
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaArmWorldDepthSeedV1(
-    mcdr_command_ctx* context, uint32_t maxEvents, uint64_t totalBudgetBytes);
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaSealWorldDepthSeedV1(mcdr_command_ctx* context);
 MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaWorldReady(mcdr_command_ctx* context, const mcdr_frame_identity* input);
 MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaGuiReady(mcdr_command_ctx* context, const mcdr_frame_identity* input);
 #define MCDR_PREPARED_FRAME_SCHEMA_VERSION 2u
@@ -1601,6 +1422,7 @@ typedef struct mcdr_reconstruction_request {
 MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaPublishPreparedFrame(mcdr_command_ctx* context, const mcdr_prepared_frame* input);
 MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaEvaluateReconstruction(mcdr_command_ctx* context, const mcdr_reconstruction_request* input);
 MCDR_API int32_t MCDR_CALL mcdr_dx12BeginDisplayFrame(mcdr_command_ctx* context);
+MCDR_API int32_t MCDR_CALL mcdr_dx12BeginIndependentDisplayFrame(mcdr_command_ctx* context);
 MCDR_API int32_t MCDR_CALL mcdr_dx12AbortDisplayFrame(mcdr_command_ctx* context);
 MCDR_API int32_t MCDR_CALL mcdr_dx12PrepareDisplayFrame(mcdr_command_ctx* context,
     const mcdr_display_frame_input* input);
@@ -1703,6 +1525,31 @@ MCDR_API void MCDR_CALL mcdr_dx12ResetFrameprep(mcdr_command_ctx* context);
 MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraph(const void* nodes, int32_t nodesBytes,
     const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
     const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget);
+MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV2(const void* nodes, int32_t nodesBytes,
+    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
+    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes);
+MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV3(const void* nodes, int32_t nodesBytes,
+    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
+    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes);
+MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV4(const void* nodes, int32_t nodesBytes,
+    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
+    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes);
+MCDR_API void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphV2(void* context, void* program,
+    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths,
+    int32_t bindingCount, uint32_t sectionCount, uint32_t meshletCapacity, uint64_t layerScope);
+// Binding arrays contain bindingCount entries per page. Pages share the same uniform slices and cull mode.
+// On success outBatches has one owned handle per page, in input order.
+MCDR_API int32_t MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphBatches(void* context, void* program,
+    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths, uint32_t bindingCount,
+    const uint32_t* sectionCounts, const uint32_t* meshletCapacities, uint32_t batchCount,
+    uint64_t layerScope, void** outBatches);
+// V4 uses one dispatch for 1 to 65535 pages on Resource Binding Tier 3.
+MCDR_API int32_t MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayer(void* context, void* program,
+    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths, uint32_t bindingCount,
+    const uint32_t* sectionCounts, const uint32_t* meshletCapacities, uint32_t batchCount,
+    uint64_t layerScope, void** outBatches);
+// Nonzero values identify still-valid reverse-Z terrain occlusion in the active recording.
+MCDR_API uint64_t MCDR_CALL mcdr_dx12TerrainOcclusionEpoch(void* context);
 MCDR_API void MCDR_CALL mcdr_dx12DestroyTerrainWorkGraph(void* program);
 MCDR_API void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraph(void* context, void* program,
     void* const* buffers, const uint64_t* offsets, const uint64_t* lengths,
@@ -1711,6 +1558,7 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraph(void* context, void* ba
     void* vertexBuffer, uint64_t vertexOffset);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraphV2(void* context, void* batch,
     void* vertexBuffer, uint64_t vertexOffset, uint64_t vertexBytes);
+MCDR_API int32_t MCDR_CALL mcdr_dx12CopyTerrainVisibilityCounts(mcdr_command_ctx* context, void* batch, mcdr_object* readback, uint64_t offset);
 MCDR_API void MCDR_CALL mcdr_dx12DestroyTerrainBatch(void* batch);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchWorkGraph(
     mcdr_command_ctx* ctx, void* program, const void* records, uint32_t recordCount,

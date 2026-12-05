@@ -100,7 +100,7 @@ mcdr::Result<std::shared_ptr<Instance>> retainInstanceForRecording(Handle& handl
 
 }
 
-mcdr::Result<void*> createProgram(const ProgramDescription& description) {
+Result<void*> createProgram(const ProgramDescription& description) {
     auto& device = d3d12_mc::deviceContext();
     if (!device.device || device.caps.workGraphsTier < D3D12_WORK_GRAPHS_TIER_1_0) {
         return mcdr::err("workgraph.create", "Work Graph Tier 1.0 is required");
@@ -120,9 +120,11 @@ mcdr::Result<void*> createProgram(const ProgramDescription& description) {
         if (binding.kind > 4) return mcdr::err("workgraph.create", "Unsupported root binding kind");
         auto& parameter = parameters[index];
         if (binding.kind >= 3) {
+            if (binding.descriptorCount == 0)
+                return mcdr::err("workgraph.create", "Empty root descriptor range");
             auto& range = ranges[index];
             range.RangeType = binding.kind == 3 ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-            range.NumDescriptors = 1;
+            range.NumDescriptors = binding.descriptorCount;
             range.BaseShaderRegister = binding.shaderRegister;
             range.RegisterSpace = binding.registerSpace;
             range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
@@ -407,7 +409,7 @@ mcdr::Result<void> dispatchGpuBuffers(void* opaqueContext, void* opaqueProgram, 
         handle->program->device.Get() != deviceContext().device.Get() ||
         bindingCount != handle->program->bindings.size() ||
         (bindingCount != 0 && (!buffers || !offsets || !lengths))) {
-        return mcdr::err("workgraph.dispatchGpuBuffers", "Invalid context, generation, input schema or bindings");
+        return err("workgraph.dispatchGpuBuffers", "Invalid context, generation, input schema or bindings");
     }
     const auto deviceMatches = [&](Dx12Object* object) {
         ComPtr<ID3D12Device> owner;
@@ -418,7 +420,7 @@ mcdr::Result<void> dispatchGpuBuffers(void* opaqueContext, void* opaqueProgram, 
         input->size < 0 || !deviceMatches(input) || inputOffset % 8 != 0 ||
         inputOffset > static_cast<uint64_t>(input->size) || inputBytes < sizeof(D3D12_NODE_GPU_INPUT) ||
         inputBytes > static_cast<uint64_t>(input->size) - inputOffset) {
-        return mcdr::err("workgraph.dispatchGpuBuffers", "Invalid GPU input buffer span or alignment");
+        return err("workgraph.dispatchGpuBuffers", "Invalid GPU input buffer span or alignment");
     }
     std::array<uint64_t, 32> addresses{};
     for (uint32_t index = 0; index < bindingCount; ++index) {
@@ -431,11 +433,11 @@ mcdr::Result<void> dispatchGpuBuffers(void* opaqueContext, void* opaqueProgram, 
             (kind == 2 && (buffer->heapType != D3D12_HEAP_TYPE_DEFAULT ||
                 !(buffer->resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
                 buffer->resource.Get() == input->resource.Get()))) {
-            return mcdr::err("workgraph.dispatchGpuBuffers", "Invalid GPU consumer buffer binding or input/UAV alias");
+            return err("workgraph.dispatchGpuBuffers", "Invalid GPU consumer buffer binding or input/UAV alias");
         }
         addresses[index] = buffer->resource->GetGPUVirtualAddress() + offsets[index];
         if (addresses[index] % (kind == 0 ? 256 : 4) != 0) {
-            return mcdr::err("workgraph.dispatchGpuBuffers", "Misaligned GPU consumer buffer binding");
+            return err("workgraph.dispatchGpuBuffers", "Misaligned GPU consumer buffer binding");
         }
     }
     retainObjectForRecording(context, input);

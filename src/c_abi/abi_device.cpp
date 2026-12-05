@@ -52,6 +52,13 @@ mcdr_object* MCDR_CALL mcdr_dx12CreateBuffer(int32_t usage, int64_t size) {
     return static_cast<d3d12_mc::Dx12Object*>(*r);
 }
 
+mcdr_object* MCDR_CALL mcdr_dx12CreateCpuInitializedVertexPage(int64_t size) {
+    constexpr int vertexCopySourceDestination = 32 | 8 | 16;
+    const auto page = d3d12_mc::createBuffer(vertexCopySourceDestination, size, d3d12_mc::BufferPlacement::CpuInitializedVertex);
+    if (!page) return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateCpuInitializedVertexPage", page.error().message);
+    return static_cast<d3d12_mc::Dx12Object*>(*page);
+}
+
 mcdr_object* MCDR_CALL mcdr_dx12CreateSampler(int32_t addressU, int32_t addressV, int32_t minFilter,
                                               int32_t magFilter, int32_t maxAnisotropy, float maxLod) {
     const auto r = d3d12_mc::createSampler(addressU, addressV, minFilter, magFilter, maxAnisotropy, maxLod);
@@ -88,15 +95,6 @@ mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipeline(const void* dxil, int32_t 
     const auto r = d3d12_mc::createComputePipeline(dxil, dxilSize);
     if (!r) {
         return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateComputePipeline",
-                                                            r.error().message);
-    }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
-}
-
-mcdr_object* MCDR_CALL mcdr_dx12CreateTerrainTileBinningPipeline(const void* dxil, int32_t dxilSize) {
-    const auto r = d3d12_mc::createTerrainTileBinningPipeline(dxil, dxilSize);
-    if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateTerrainTileBinningPipeline",
                                                             r.error().message);
     }
     return static_cast<d3d12_mc::Dx12Object*>(*r);

@@ -9,8 +9,6 @@ module;
 
 module mcdr.d3d12.device;
 
-import mcdr.render.oit;
-
 namespace d3d12_mc {
 
 namespace {
@@ -71,6 +69,7 @@ struct FgRegistry {
     uint64_t cameraGeneration = 1;
     uint64_t frameSerial = 0;
     FgPresentTicket activeFrame;
+    FgPresentTicket independentPresent;
     mcdr_frame_identity activeIdentity{};
     mcdr_frame_settings activeSettings{};
     uint64_t activeHistoryGeneration = 0;
@@ -713,12 +712,24 @@ bool fgAbortWrapAfterFailure(const char* reason) {
     return true;
 }
 
-int beginDisplayFrameRecording(void* context) {
+int beginDisplayFrameRecording(void* context, DisplayFrameRecording recordingMode) {
     auto* recording = static_cast<CommandContext*>(context);
     if (recording && (!recording->listOpen || !recording->commandList || recording->submissionFailed.load()))
         return -1;
-    if (!waitForPendingPresents(2000)) return -1;
     auto& s = registry();
+    bool overlap = false;
+    if (recording && recordingMode == DisplayFrameRecording::Independent) {
+        std::lock_guard lock(s.mutex);
+        overlap = !s.provider && !s.providerStarted && !s.pendingCamera.valid && !s.resetPending &&
+            !s.rebuildPending && s.desiredMode == 0 && !s.independentPresent.serial &&
+            (!s.frameStarted || (s.activeFrame.context == recording && s.activeFrame.fenceValue));
+        if (overlap && s.frameStarted) {
+            s.independentPresent = s.activeFrame;
+            s.frameStarted = false;
+            s.activeFrame = {};
+        }
+    }
+    if (!overlap && !waitForPendingPresents(2000)) return -1;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         std::erase_if(s.recordings, recordingComplete);
@@ -730,7 +741,6 @@ int beginDisplayFrameRecording(void* context) {
         }
         if (s.provider && !s.provider->waitForPreviousFrame()) return -1;
         if (s.frameStarted || s.pendingCamera.valid || s.resetPending) invalidateCameraLocked(s);
-        oit::discardResolved(s.activeFrame.context, s.activeFrame.realFrameId, s.activeFrame.fenceValue);
         s.resetPending = false;
         s.frameStarted = false;
         s.providerStarted = false;
@@ -757,7 +767,7 @@ int beginDisplayFrameRecording(void* context) {
     }
     std::lock_guard<std::mutex> lock(s.mutex);
     s.activeFrame = {++s.frameSerial, 0, s.cameraGeneration, context, 0};
-    if (auto receipt = beginDisplayPresentReceipt(s.activeFrame); !receipt) {
+    if (auto receipt = beginDisplayPresentReceipt(s.activeFrame, recordingMode); !receipt) {
         s.activeFrame = {};
         return -1;
     }
@@ -815,7 +825,8 @@ int fgMarkGuiReady(void* context, const mcdr_frame_identity& identity) {
 bool fgDisplayFrameQueued(void* context) {
     auto& state = registry();
     std::lock_guard<std::mutex> lock(state.mutex);
-    return state.frameStarted && state.activeFrame.context == context && state.activeFrame.fenceValue != 0;
+    return (state.independentPresent.serial && state.independentPresent.context == context) ||
+        (state.frameStarted && state.activeFrame.context == context && state.activeFrame.fenceValue != 0);
 }
 
 FgPresentTicket fgCurrentDisplayFrameTicket() {
@@ -833,7 +844,7 @@ FgPresentTicket fgDisplayFrameTicket(void* context) {
 bool fgDisplayFrameCurrent(const FgPresentTicket& ticket) {
     auto& state = registry();
     std::lock_guard<std::mutex> lock(state.mutex);
-    return ticket.serial != 0 && state.frameStarted && state.activeFrame == ticket;
+    return ticket.serial != 0 && (state.independentPresent == ticket || (state.frameStarted && state.activeFrame == ticket));
 }
 
 FgPresentTicket fgDisplayGuideTicket(void* context) {
@@ -872,8 +883,6 @@ mcdr::Result<FgPresentTicket> fgQueueDisplayFrame(CommandContext* context, UINT6
             receipt.state = FgRegistry::TicketState::Queued;
         }
     }
-    if (ticket.realFrameId != 0 && oit::queuePresented(context, ticket.realFrameId, ticket.fenceValue) < 0)
-        return mcdr::err("display.history", "OIT history does not match the submitted display frame");
     state.activeFrame = ticket;
     queueDisplayPresentReceipt(ticket, MCDR_SUBMISSION_SUBMITTED);
     return ticket;
@@ -884,8 +893,6 @@ void fgAbortDisplayFrame(void* context) {
     std::lock_guard<std::mutex> lock(state.mutex);
     if ((!state.frameStarted || state.activeFrame.context != context) &&
         (!state.pendingCamera.valid || state.pendingCamera.context != context)) return;
-    if (state.activeFrame.context == context)
-        oit::discardResolved(context, state.activeFrame.realFrameId, state.activeFrame.fenceValue);
     invalidateCameraLocked(state);
     state.frameStarted = false;
     state.providerStarted = false;
@@ -897,8 +904,11 @@ void fgAbortDisplayFrame(void* context) {
 void fgAbortDisplayFrame(const FgPresentTicket& ticket) {
     auto& state = registry();
     std::lock_guard<std::mutex> lock(state.mutex);
+    if (ticket.serial && state.independentPresent == ticket) {
+        state.independentPresent = {};
+        return;
+    }
     if (ticket.serial == 0 || !state.frameStarted || state.activeFrame != ticket) return;
-    oit::discardResolved(ticket.context, ticket.realFrameId, ticket.fenceValue);
     invalidateCameraLocked(state);
     state.frameStarted = false;
     state.providerStarted = false;
@@ -920,20 +930,12 @@ DisplayHistoryPublication fgAfterPresent(const FgPresentTicket& ticket, int32_t 
     FgRegistry& s = registry();
     std::lock_guard<std::mutex> lk(s.mutex);
     ++s.presentId;
-    if (!s.frameStarted || ticket != s.activeFrame) {
-        oit::discardResolved(ticket.context, ticket.realFrameId, ticket.fenceValue);
+    if (ticket.serial && s.independentPresent == ticket) {
+        publication.outputFrameCount = presentSucceeded ? 1u : 0u;
+        s.independentPresent = {};
         return publication;
     }
-    if (presentSucceeded != 0 && ticket.realFrameId != 0) {
-        const int committed = oit::commitPresented(ticket.context, ticket.realFrameId, ticket.fenceValue);
-        if (committed == 1) publication.flags |= MCDR_PRESENT_OIT_HISTORY_PUBLISHED;
-        if (committed < 0) {
-            oit::discardResolved(ticket.context, ticket.realFrameId, ticket.fenceValue);
-            dbgLogError("OIT history: Present publication failed (%d)", committed);
-        }
-    } else {
-        oit::discardResolved(ticket.context, ticket.realFrameId, ticket.fenceValue);
-    }
+    if (!s.frameStarted || ticket != s.activeFrame) return publication;
     if (s.provider != nullptr && s.providerStarted) {
         s.provider->afterPresent();
     }

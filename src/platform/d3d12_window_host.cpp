@@ -1,7 +1,6 @@
 #include <windows.h>
 
 #include <atomic>
-#include <cstdint>
 
 #include "mcdr_window_host.h"
 
@@ -46,14 +45,14 @@ struct GlApi {
 // cast as C4191. Round-tripping through void* keeps the same value without the diagnostic.
 template <typename Fn>
 Fn procAddress(HMODULE module, const char* name) {
-    return reinterpret_cast<Fn>(reinterpret_cast<void*>(::GetProcAddress(module, name)));
+    return reinterpret_cast<Fn>(::GetProcAddress(module, name));
 }
 
 // Win32 wndproc slots store a function pointer as an integer; /Wall reports passing a
 // function pointer into the extern "C" setters as C5039 unless the value goes through
 // void*/ULONG_PTR first.
 LONG_PTR windowProcValue(WNDPROC proc) {
-    return static_cast<LONG_PTR>(reinterpret_cast<ULONG_PTR>(reinterpret_cast<void*>(proc)));
+    return static_cast<LONG_PTR>(reinterpret_cast<ULONG_PTR>(proc));
 }
 
 const GlApi& glApi() {
@@ -130,7 +129,7 @@ LRESULT CALLBACK hostParentProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             host->minimized.store(1, std::memory_order_relaxed);
         } else {
             host->minimized.store(0, std::memory_order_relaxed);
-            resizeChild(host, static_cast<int>(LOWORD(lParam)), static_cast<int>(HIWORD(lParam)));
+            resizeChild(host, LOWORD(lParam), HIWORD(lParam));
         }
         break;
     case WM_SHOWWINDOW:
@@ -141,10 +140,8 @@ LRESULT CALLBACK hostParentProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         ::RemovePropW(hwnd, kHostProp);
         host->parentProc = nullptr;
         host->parent = nullptr;
-        if (prev != nullptr) {
-            return ::CallWindowProcW(reinterpret_cast<WNDPROC>(reinterpret_cast<void*>(prev)), hwnd,
-                                     msg, wParam, lParam);
-        }
+        if (prev != nullptr) return ::CallWindowProcW(reinterpret_cast<WNDPROC>(reinterpret_cast<void*>(prev)),
+                                                     hwnd, msg, wParam, lParam);
         break;
     }
     default:
@@ -190,7 +187,7 @@ void teardownHost(MCDR_WindowHost* host) {
 extern "C" {
 
 MCDR_WindowHost* mcdr_host_create(void* parentHwnd, int32_t width, int32_t height) {
-    HWND parent = reinterpret_cast<HWND>(parentHwnd);
+    const auto parent = static_cast<HWND>(parentHwnd);
     if (parent == nullptr || ::IsWindow(parent) == 0) return nullptr;
     if (gHost != nullptr) {
         if (gHost->parent == parent && gHost->child != nullptr) {

@@ -147,22 +147,24 @@ public:
     bool waitForPreviousFrame() override {
         std::lock_guard<std::mutex> lock(lock_);
         if (retirementFailed_) return false;
-        if (!inputFence_ || inputFenceValue_ == 0) return true;
+        if (inputReads_.empty()) return true;
+        if (!inputFence_) return false;
+        const UINT64 needed = inputReads_.back().value;
         const UINT64 completed = inputFence_->GetCompletedValue();
         if (completed == UINT64_MAX) return false;
-        if (completed < inputFenceValue_) {
+        if (completed < needed) {
             if (!inputFenceEvent_) inputFenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             if (!inputFenceEvent_) return false;
-            const HRESULT registration = inputFence_->SetEventOnCompletion(inputFenceValue_, inputFenceEvent_);
+            const HRESULT registration = inputFence_->SetEventOnCompletion(needed, inputFenceEvent_);
             const DWORD waited = SUCCEEDED(registration) ? WaitForSingleObject(inputFenceEvent_, 5000) : WAIT_FAILED;
             if (waited != WAIT_OBJECT_0) {
                 dbgLogError("fsr-fg: previous source reads did not finish; frame recording rejected");
                 return false;
             }
             const UINT64 retired = inputFence_->GetCompletedValue();
-            if (retired == UINT64_MAX || retired < inputFenceValue_) return false;
+            if (retired == UINT64_MAX || retired < needed) return false;
         }
-        collectInputReadsLocked();
+        inputReads_.clear();
         return true;
     }
 
@@ -726,7 +728,7 @@ private:
     }
 
     void collectInputReadsLocked() {
-        if (!inputFence_ || retirementFailed_) return;
+        if (inputReads_.empty() || !inputFence_ || retirementFailed_) return;
         const UINT64 completed = inputFence_->GetCompletedValue();
         if (completed == UINT64_MAX) return;
         std::erase_if(inputReads_, [completed](const InputRead& read) { return read.value <= completed; });

@@ -43,6 +43,12 @@ SceneDatabase 和 MaterialSystem 分别是本域唯一写者；世界/材质更�
 业务错误保留模块、操作、输入版本和原因，统一向上报告；禁止吞错后偷偷更换 provider。
 
 图运行时管理物理分配、预算、fence 和 HistoryController；业务模块管理逻辑资源与失效语义，SDK adapter 管内部 context。
+
+命令列表选择上一次提交 fence 最小的 allocator 槽，等该槽及调用方指定的 fence 完成后重置。
+`mcdr_dx12WaitForFence` 返回 `1` 表示目标已完成，`0`
+表示目标尚未完成或等待出错，错误走 ABI 诊断。FSR-FG 有未完成的输入读取时，下一帧等最后一次读取完成再释放租约。
+显示回执的 `commandFenceValue` 对应此显示序号实际关联的提交。取消显示帧时，`mcdr_dx12AbortDisplayFrame` 可能提交尚未关闭的命令列表并等待其完成。
+这会推进 `mcdr_dx12GetFenceValue` 返回的 context 序号。正常呈现用提交时保存的 fence 核对回执，取消路径只结算回执结果。
 共用 Streamline 会话由 pipeline 专属服务管理，重建和呈现只取得各自功能句柄；不分别创建相互争用的全局会话。
 
 ### 1.2 目标布局

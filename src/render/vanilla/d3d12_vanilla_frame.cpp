@@ -5,14 +5,10 @@ module;
 #include <memory>
 #include <string>
 #include <cstdio>
-#include <cmath>
 #include <numbers>
 #include <array>
-#include <cstring>
 #include <optional>
 #include "mcdr_abi.h"
-#include "mcdr_graphics_recording.h"
-#include "mcdr_oit_budget.h"
 #include "vanilla_pass_scheduler.h"
 
 module mcdr.render.vanilla;
@@ -23,65 +19,6 @@ import mcdr.render.frameprep;
 namespace d3d12_mc::vanilla {
 struct DeclaredPassToken;
 namespace {
-
-struct WorldDepthSeedJournal : WorldDepthSeedJournalV1 {
-    enum class DrawState { Idle, Prepared, PreparedEmpty, Confirmed, ConfirmedEmpty };
-    uint64_t totalBudgetBytes = 0;
-    uint32_t maxEvents = 0;
-    uint64_t sequence = 0;
-    bool closed = false;
-    bool incomplete = false;
-    WorldDepthSeedStatus status = WorldDepthSeedStatus::Ready;
-    mcdr::graphics_recording::Observer observer;
-    DrawState drawState = DrawState::Idle;
-    std::shared_ptr<const void> pendingDraw;
-    std::shared_ptr<mcdr::oit_budget::Reservation> budget;
-    std::shared_ptr<mcdr::oit_budget::Reservation> eventBudget;
-
-    bool append(WorldDepthSeedEventV1 event) {
-        if (events.size() >= maxEvents) {
-            incomplete = true;
-            status = WorldDepthSeedStatus::BudgetExceeded;
-            return false;
-        }
-        if (events.size() == events.capacity()) {
-            const auto capacity = (std::min)(static_cast<size_t>(maxEvents),
-                (std::max)(size_t{8}, events.capacity() * 2));
-            auto allocation = mcdr::oit_budget::reserve(capacity * sizeof(WorldDepthSeedEventV1), totalBudgetBytes);
-            if (!allocation) {
-                status = WorldDepthSeedStatus::BudgetExceeded;
-                return false;
-            }
-            events.reserve(capacity);
-            eventBudget = std::move(allocation);
-        }
-        event.sequence = ++sequence;
-        events.push_back(std::move(event));
-        return true;
-    }
-};
-
-struct WorldDepthSeedRecording {
-    void* context = nullptr;
-    Dx12Object* worldDepth = nullptr;
-    std::shared_ptr<void> depthOwner;
-    std::shared_ptr<const void> recordingIdentity;
-    ComPtr<ID3D12Fence> fence;
-    uint64_t submission = 0;
-    bool depthCommandSeen = false;
-    uint64_t clearCount = 0;
-    uint64_t writeCount = 0;
-    bool missedRegistration = false;
-    bool closed = false;
-    std::shared_ptr<WorldDepthSeedJournal> capture;
-};
-
-void depthSeedClear(void* opaqueState, CommandContext* context, Dx12Object* target,
-                    uint32_t subresource, double depth, const D3D12_RECT* rect,
-                    D3D12_CPU_DESCRIPTOR_HANDLE dsv);
-void depthSeedDraw(void* opaqueState, CommandContext* context, Dx12Object* target,
-                   Dx12Pipeline* pipeline, uint32_t commandFamily, uint64_t commandOrdinal,
-                   const std::shared_ptr<const void>& packet);
 
 struct FrameState {
     struct ResourceLayout {
@@ -108,7 +45,6 @@ struct FrameState {
     std::vector<scheduler::ResourceUse> rasterDeclarations;
     std::vector<PassResourceUse> rasterAttachmentUses;
     std::unordered_map<ID3D12Resource*, ResourceLayout> resourceLayouts;
-    WorldDepthSeedRecording depthSeed;
 };
 
 static_assert(sizeof(FrameState) > 0);
@@ -119,228 +55,6 @@ static_assert(sizeof(mcdr_vanilla_frame_input) == 696);
 static_assert(sizeof(mcdr_prepared_binding) == 16);
 static_assert(sizeof(mcdr_prepared_frame) == 184);
 static_assert(sizeof(mcdr_reconstruction_request) == 64);
-
-void detachDepthSeedJournal(CommandContext* context) {
-    if (!context) return;
-    context->vanillaDepthSeedState = nullptr;
-    context->vanillaDepthSeedClear = nullptr;
-    context->vanillaDepthSeedDraw = nullptr;
-}
-
-bool matchesDepthSeedRecordingIdentity(const WorldDepthSeedJournal& journal, const CommandContext* context) {
-    if (!context || journal.context != context || !context->vanillaFrameState ||
-        journal.recordingIdentity != context->recordingIdentity ||
-        journal.fence.Get() != context->fence.Get() || journal.submission != context->fenceValue + 1) return false;
-    const auto& state = *static_cast<const FrameState*>(context->vanillaFrameState.get());
-    return journal.frame.schemaVersion == state.frame.schemaVersion &&
-        journal.frame.width == state.frame.width && journal.frame.height == state.frame.height &&
-        journal.frame.worldEpoch == state.inputs.identity.worldEpoch &&
-        journal.frame.realFrameId == state.inputs.identity.realFrameId &&
-        journal.frame.configVersion == state.inputs.identity.configVersion &&
-        journal.frame.resourceVersion == state.inputs.identity.resourceVersion;
-}
-
-bool ownsDepthSeedObserver(const WorldDepthSeedJournal& journal, const CommandContext* context) {
-    const auto& bound = context->graphicsCommandObserver;
-    auto owner = journal.observer.owner.lock();
-    return owner && owner == bound.owner.lock() && journal.observer.prepare == bound.prepare &&
-        journal.observer.confirm == bound.confirm && journal.observer.complete == bound.complete &&
-        journal.observer.totalBudgetBytes == bound.totalBudgetBytes &&
-        journal.observer.contentPolicy == bound.contentPolicy &&
-        journal.observer.depthWriteTarget == bound.depthWriteTarget &&
-        journal.observer.budgetExceeded == bound.budgetExceeded;
-}
-
-bool validDepthSeedRecording(const WorldDepthSeedJournal& journal, const CommandContext* context) {
-    return matchesDepthSeedRecordingIdentity(journal, context) && !journal.closed &&
-        !context->submissionFailed.load(std::memory_order_acquire) &&
-        !context->recordingFailed.load(std::memory_order_acquire) && ownsDepthSeedObserver(journal, context);
-}
-
-int prepareDepthSeedDraw(void* owner, void* opaqueContext, const mcdr::graphics_recording::PacketFacts& facts,
-                         std::shared_ptr<const void> packet) {
-    auto& journal = *static_cast<WorldDepthSeedJournal*>(owner);
-    const auto* context = static_cast<const CommandContext*>(opaqueContext);
-    if (!validDepthSeedRecording(journal, context) || journal.drawState != WorldDepthSeedJournal::DrawState::Idle ||
-        !packet || !facts.packetIdentity || !facts.readSetIdentity ||
-        context->activeDepthTarget != journal.worldDepth || !context->currentPipeline ||
-        facts.pipelineIdentity != reinterpret_cast<uintptr_t>(context->currentPipeline))
-        return -1;
-    journal.pendingDraw = std::move(packet);
-    journal.drawState = facts.empty ? WorldDepthSeedJournal::DrawState::PreparedEmpty : WorldDepthSeedJournal::DrawState::Prepared;
-    return 1;
-}
-
-int confirmDepthSeedDraw(void* owner, void* opaqueContext, const void* packet) {
-    auto& journal = *static_cast<WorldDepthSeedJournal*>(owner);
-    const auto* context = static_cast<const CommandContext*>(opaqueContext);
-    using DrawState = WorldDepthSeedJournal::DrawState;
-    if (!validDepthSeedRecording(journal, context) || journal.pendingDraw.get() != packet ||
-        (journal.drawState != DrawState::Prepared && journal.drawState != DrawState::PreparedEmpty)) return -1;
-    journal.drawState = journal.drawState == DrawState::PreparedEmpty ? DrawState::ConfirmedEmpty : DrawState::Confirmed;
-    return 1;
-}
-
-int completeDepthSeedDraws(void* owner, void* opaqueContext, mcdr::graphics_recording::Completion completion) {
-    auto& journal = *static_cast<WorldDepthSeedJournal*>(owner);
-    const auto* context = static_cast<const CommandContext*>(opaqueContext);
-    if (completion == mcdr::graphics_recording::Completion::Failed) {
-        journal.pendingDraw.reset();
-        journal.drawState = WorldDepthSeedJournal::DrawState::Idle;
-        journal.incomplete = true;
-        journal.status = WorldDepthSeedStatus::RecordingFailed;
-        return 1;
-    }
-    return validDepthSeedRecording(journal, context) &&
-        (journal.drawState == WorldDepthSeedJournal::DrawState::Idle ||
-            journal.drawState == WorldDepthSeedJournal::DrawState::Confirmed ||
-            journal.drawState == WorldDepthSeedJournal::DrawState::ConfirmedEmpty) ? 1 : -1;
-}
-
-void failDepthSeedRecording(CommandContext* context, WorldDepthSeedJournal& journal) {
-    journal.incomplete = true;
-    journal.status = WorldDepthSeedStatus::RecordingFailed;
-    if (context) context->recordingFailed.store(true, std::memory_order_release);
-}
-
-void retireDepthSeedCapture(CommandContext* context, WorldDepthSeedJournal& journal,
-                            WorldDepthSeedStatus status) noexcept {
-    if (!matchesDepthSeedRecordingIdentity(journal, context) ||
-        context->submissionFailed.load(std::memory_order_acquire) ||
-        context->recordingFailed.load(std::memory_order_acquire) || !ownsDepthSeedObserver(journal, context)) {
-        failDepthSeedRecording(context, journal);
-        return;
-    }
-    if (ownsDepthSeedObserver(journal, context)) unbindGraphicsCommandObserver(context);
-    cancelOpaqueSeedPacketCapture(journal.pendingDraw);
-    for (const auto& event : journal.events) cancelOpaqueSeedPacketCapture(event.packet);
-    journal.pendingDraw.reset();
-    journal.drawState = WorldDepthSeedJournal::DrawState::Idle;
-    journal.incomplete = true;
-    journal.closed = true;
-    journal.status = status;
-    auto& recording = static_cast<FrameState*>(context->vanillaFrameState.get())->depthSeed;
-    recording.closed = true;
-    detachDepthSeedJournal(context);
-}
-
-void retireDepthSeedBudget(void* owner, void* opaqueContext) noexcept {
-    retireDepthSeedCapture(static_cast<CommandContext*>(opaqueContext),
-        *static_cast<WorldDepthSeedJournal*>(owner), WorldDepthSeedStatus::BudgetExceeded);
-}
-
-WorldDepthSeedStatus retireUnconsumedDepthSeedCapture(CommandContext* context, WorldDepthSeedJournal& journal) {
-    if (journal.observer.contentPolicy == mcdr::graphics_recording::ContentPolicy::FactsOnly && !journal.pendingDraw) {
-        retireDepthSeedCapture(context, journal, WorldDepthSeedStatus::Incomplete);
-        return journal.status;
-    }
-    return cancelWorldDepthSeedCaptureV1(context);
-}
-
-void depthSeedClear(void* opaqueState, CommandContext* context, Dx12Object* target,
-                    uint32_t subresource, double depth, const D3D12_RECT* rect,
-                    D3D12_CPU_DESCRIPTOR_HANDLE dsv) {
-    if (!opaqueState || !target) return;
-    auto& recording = *static_cast<WorldDepthSeedRecording*>(opaqueState);
-    if (recording.closed || (recording.worldDepth && recording.worldDepth != target)) return;
-    recording.depthCommandSeen = true;
-    if (recording.clearCount != UINT64_MAX) ++recording.clearCount;
-    if (!recording.worldDepth) recording.missedRegistration = true;
-    if (!recording.capture) return;
-    auto& journal = *recording.capture;
-    if (!validDepthSeedRecording(journal, context)) {
-        failDepthSeedRecording(context, journal);
-        return;
-    }
-    if (journal.worldDepth != target || subresource != 0 || dsv.ptr == 0) {
-        failDepthSeedRecording(context, journal);
-        return;
-    }
-    WorldDepthSeedEventV1 event;
-    event.kind = WorldDepthSeedEventKind::Clear;
-    event.depthTarget = target;
-    event.subresource = subresource;
-    event.clearDepth = depth;
-    event.programGeneration = journal.programGeneration;
-    event.sourceDsv = dsv;
-    event.dsv.Format = target->dxgiFormat;
-    event.dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-    event.dsv.Texture2D.MipSlice = subresource;
-    if (rect) {
-        event.clearRect = *rect;
-        event.hasClearRect = true;
-    }
-    try {
-        if (!journal.append(std::move(event)))
-            retireDepthSeedCapture(context, journal, WorldDepthSeedStatus::BudgetExceeded);
-    } catch (const std::bad_alloc&) {
-        retireDepthSeedCapture(context, journal, WorldDepthSeedStatus::BudgetExceeded);
-    }
-}
-
-void depthSeedDraw(void* opaqueState, CommandContext* context, Dx12Object* target,
-                   Dx12Pipeline* pipeline, uint32_t commandFamily, uint64_t commandOrdinal,
-                   const std::shared_ptr<const void>& packet) {
-    if (!opaqueState || !target) return;
-    auto& recording = *static_cast<WorldDepthSeedRecording*>(opaqueState);
-    if (recording.closed || (recording.worldDepth && recording.worldDepth != target)) return;
-    if (pipeline && (!pipeline->depthWrite || !context->graphicsHasDepth)) return;
-    recording.depthCommandSeen = true;
-    if (recording.writeCount != UINT64_MAX) ++recording.writeCount;
-    if (!recording.worldDepth) recording.missedRegistration = true;
-    if (!recording.capture) return;
-    auto& journal = *recording.capture;
-    if (!validDepthSeedRecording(journal, context)) {
-        failDepthSeedRecording(context, journal);
-        return;
-    }
-    using DrawState = WorldDepthSeedJournal::DrawState;
-    if (journal.pendingDraw != packet ||
-        (journal.drawState != DrawState::Confirmed && journal.drawState != DrawState::ConfirmedEmpty) ||
-        journal.worldDepth != target || !pipeline || !context->cachedPso || !packet ||
-        context->activePassDsv.ptr == 0 ||
-        !graphicsCommandPacketMatchesObserver(context, packet, journal.observer, commandFamily) ||
-        context->currentPipeline != pipeline || context->cachedPso != pipeline->withDepth.Get()) {
-        failDepthSeedRecording(context, journal);
-        return;
-    }
-    const bool empty = journal.drawState == DrawState::ConfirmedEmpty;
-    journal.pendingDraw.reset();
-    journal.drawState = DrawState::Idle;
-    if (empty) return;
-    const auto depthRange = std::find_if(context->activeAttachmentRanges.begin(),
-        context->activeAttachmentRanges.end(), [target](const auto& range) { return range.object == target; });
-    if (depthRange == context->activeAttachmentRanges.end() || depthRange->firstSubresource != 0 ||
-        depthRange->subresourceCount != 1) {
-        failDepthSeedRecording(context, journal);
-        return;
-    }
-    WorldDepthSeedEventV1 event;
-    event.kind = WorldDepthSeedEventKind::Draw;
-    event.depthTarget = target;
-    event.pipelineIdentity = reinterpret_cast<uintptr_t>(pipeline);
-    event.pso = context->cachedPso;
-    event.shaderGeneration = pipeline->shaderGeneration;
-    event.programGeneration = journal.programGeneration;
-    event.subresource = depthRange->firstSubresource;
-    event.subresourceCount = depthRange->subresourceCount;
-    event.sourceDsv = context->activePassDsv;
-    event.dsv.Format = target->dxgiFormat;
-    event.dsv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-    event.dsv.Texture2D.MipSlice = depthRange->firstSubresource;
-    event.commandFamily = commandFamily;
-    event.commandOrdinal = commandOrdinal;
-    event.packet = packet;
-    try {
-        if (!journal.append(std::move(event))) {
-            cancelOpaqueSeedPacketCapture(packet);
-            retireDepthSeedCapture(context, journal, WorldDepthSeedStatus::BudgetExceeded);
-        }
-    } catch (const std::bad_alloc&) {
-        cancelOpaqueSeedPacketCapture(packet);
-        retireDepthSeedCapture(context, journal, WorldDepthSeedStatus::BudgetExceeded);
-    }
-}
 
 FrameState& stateFor(void* rawContext) {
     auto* context = static_cast<CommandContext*>(rawContext);
@@ -578,157 +292,6 @@ bool matchesFrozenFrame(void* context, const void* opaqueIdentity, uint64_t hist
         state.inputs.historyGeneration==historyGeneration;
 }
 
-WorldDepthSeedStatus armWorldDepthSeedCaptureV1(void* opaqueContext, uint32_t maxEvents, uint64_t totalBudgetBytes) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !context->vanillaFrameState || !context->listOpen || !context->commandList ||
-        !context->recordingIdentity || !context->fence || context->inRenderPass ||
-        context->submissionFailed.load(std::memory_order_acquire) ||
-        context->recordingFailed.load(std::memory_order_acquire)) return WorldDepthSeedStatus::StaleRecording;
-    auto& state = *static_cast<FrameState*>(context->vanillaFrameState.get());
-    auto& recording = state.depthSeed;
-    if (state.context != context || state.phase != Phase::Recording || recording.context != context ||
-        recording.recordingIdentity != context->recordingIdentity || recording.fence != context->fence ||
-        recording.submission != context->fenceValue + 1) return WorldDepthSeedStatus::StaleRecording;
-    if (recording.closed || recording.depthCommandSeen || recording.missedRegistration)
-        return WorldDepthSeedStatus::LateArm;
-    if (recording.capture || context->graphicsCommandObserver.prepare) return WorldDepthSeedStatus::Busy;
-    if (!context->frameProgramGeneration || !maxEvents || !totalBudgetBytes ||
-        totalBudgetBytes > mcdr::oit_budget::limit || !deviceContext().device ||
-        !matchesWorldDepthRegistrationV1(context, recording.worldDepth))
-        return WorldDepthSeedStatus::InvalidRequest;
-    auto* depth = recording.worldDepth;
-    try {
-        auto budget = mcdr::oit_budget::reserve(sizeof(WorldDepthSeedJournal) + 65536 + 512, totalBudgetBytes);
-        if (!budget) return WorldDepthSeedStatus::BudgetExceeded;
-        auto journal = std::make_shared<WorldDepthSeedJournal>();
-        journal->context = context;
-        journal->frame = state.frame;
-        journal->recordingIdentity = context->recordingIdentity;
-        journal->fence = context->fence;
-        journal->submission = recording.submission;
-        journal->worldDepth = depth;
-        journal->depthOwner = recording.depthOwner;
-        journal->programGeneration = context->frameProgramGeneration;
-        journal->totalBudgetBytes = totalBudgetBytes;
-        journal->maxEvents = maxEvents;
-        journal->observer.owner = journal;
-        journal->observer.totalBudgetBytes = totalBudgetBytes;
-        journal->observer.depthWriteTarget = depth;
-        journal->observer.prepare = &prepareDepthSeedDraw;
-        journal->observer.confirm = &confirmDepthSeedDraw;
-        journal->observer.complete = &completeDepthSeedDraws;
-        journal->observer.budgetExceeded = &retireDepthSeedBudget;
-        journal->budget = std::move(budget);
-        D3D12_DESCRIPTOR_HEAP_DESC heap{};
-        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
-        heap.NumDescriptors = 1;
-        if (FAILED(deviceContext().device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&journal->depthDescriptors))))
-            return WorldDepthSeedStatus::RecordingFailed;
-        journal->retainedDsv = journal->depthDescriptors->GetCPUDescriptorHandleForHeapStart();
-        D3D12_DEPTH_STENCIL_VIEW_DESC view{};
-        view.Format = depth->dxgiFormat;
-        view.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
-        deviceContext().device->CreateDepthStencilView(depth->resource.Get(), &view, journal->retainedDsv);
-        auto& leases = context->recordingLeases[context->currentListSlot];
-        leases.reserve(leases.size() + 1);
-        if (bindGraphicsCommandObserver(context, journal->observer) != 1) return WorldDepthSeedStatus::Busy;
-        leases.push_back(journal);
-        recording.capture = std::move(journal);
-        return WorldDepthSeedStatus::Ready;
-    } catch (const std::bad_alloc&) {
-        return WorldDepthSeedStatus::BudgetExceeded;
-    }
-}
-
-WorldDepthSeedStatus sealWorldDepthSeedCaptureV1(void* opaqueContext,
-    std::shared_ptr<const WorldDepthSeedJournalV1>* output) {
-    if (output) output->reset();
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !context->vanillaFrameState || !context->listOpen || !context->commandList ||
-        !context->recordingIdentity || !context->fence) return WorldDepthSeedStatus::StaleRecording;
-    auto& state = *static_cast<FrameState*>(context->vanillaFrameState.get());
-    auto& recording = state.depthSeed;
-    if (recording.context != context || recording.recordingIdentity != context->recordingIdentity ||
-        recording.fence != context->fence || recording.submission != context->fenceValue + 1)
-        return WorldDepthSeedStatus::StaleRecording;
-    if (context->submissionFailed.load(std::memory_order_acquire) ||
-        context->recordingFailed.load(std::memory_order_acquire)) {
-        if (recording.capture) failDepthSeedRecording(context, *recording.capture);
-        return WorldDepthSeedStatus::RecordingFailed;
-    }
-    if (!recording.capture) {
-        recording.closed = true;
-        detachDepthSeedJournal(context);
-        return WorldDepthSeedStatus::NotArmed;
-    }
-    auto& journal = *recording.capture;
-    if (!matchesDepthSeedRecordingIdentity(journal, context)) return WorldDepthSeedStatus::StaleRecording;
-    if (!matchesWorldDepthRegistrationV1(context, journal.worldDepth) ||
-        journal.programGeneration != context->frameProgramGeneration) return WorldDepthSeedStatus::StaleRecording;
-    if (journal.closed) return readWorldDepthSeedCaptureV1(context, output);
-    if (context->inRenderPass || state.activeToken) return WorldDepthSeedStatus::Busy;
-    const bool ownsObserver = ownsDepthSeedObserver(journal, context);
-    if (!validDepthSeedRecording(journal, context) || journal.pendingDraw)
-        failDepthSeedRecording(context, journal);
-    else if (journal.events.empty()) {
-        retireDepthSeedCapture(context, journal, WorldDepthSeedStatus::Incomplete);
-        return journal.status;
-    } else if (completeGraphicsCommandRecording(context, mcdr::graphics_recording::Completion::Succeeded) != 1)
-        failDepthSeedRecording(context, journal);
-    if (ownsObserver) unbindGraphicsCommandObserver(context);
-    journal.closed = true;
-    recording.closed = true;
-    detachDepthSeedJournal(context);
-    if (journal.incomplete || journal.status != WorldDepthSeedStatus::Ready) return journal.status;
-    return readWorldDepthSeedCaptureV1(context, output);
-}
-
-WorldDepthSeedStatus readWorldDepthSeedCaptureV1(void* opaqueContext,
-    std::shared_ptr<const WorldDepthSeedJournalV1>* output) {
-    if (output) output->reset();
-    const auto* context = static_cast<const CommandContext*>(opaqueContext);
-    if (!context || !context->vanillaFrameState) return WorldDepthSeedStatus::StaleRecording;
-    const auto& recording = static_cast<const FrameState*>(context->vanillaFrameState.get())->depthSeed;
-    if (!recording.capture) return WorldDepthSeedStatus::NotArmed;
-    const auto& journal = *recording.capture;
-    if (!matchesDepthSeedRecordingIdentity(journal, context) ||
-        !matchesWorldDepthRegistrationV1(context, journal.worldDepth) ||
-        journal.programGeneration != context->frameProgramGeneration) return WorldDepthSeedStatus::StaleRecording;
-    if (context->submissionFailed.load(std::memory_order_acquire) ||
-        context->recordingFailed.load(std::memory_order_acquire)) return WorldDepthSeedStatus::RecordingFailed;
-    if (!recording.closed || !journal.closed) return WorldDepthSeedStatus::Busy;
-    if (journal.status != WorldDepthSeedStatus::Ready) return journal.status;
-    if (journal.incomplete || journal.events.empty()) return WorldDepthSeedStatus::Incomplete;
-    if (output) *output = recording.capture;
-    return WorldDepthSeedStatus::Ready;
-}
-
-WorldDepthSeedStatus cancelWorldDepthSeedCaptureV1(void* opaqueContext) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !context->vanillaFrameState) return WorldDepthSeedStatus::StaleRecording;
-    auto& state = *static_cast<FrameState*>(context->vanillaFrameState.get());
-    auto& recording = state.depthSeed;
-    if (recording.capture && !recording.capture->closed) {
-        auto& journal = *recording.capture;
-        if (journal.observer.contentPolicy == mcdr::graphics_recording::ContentPolicy::FactsOnly &&
-            !journal.pendingDraw) {
-            retireDepthSeedCapture(context, journal, WorldDepthSeedStatus::Cancelled);
-            return journal.status;
-        }
-        if (ownsDepthSeedObserver(journal, context)) {
-            completeGraphicsCommandRecording(context, mcdr::graphics_recording::Completion::Failed);
-            unbindGraphicsCommandObserver(context);
-        }
-        context->recordingFailed.store(true, std::memory_order_release);
-        journal.incomplete = true;
-        journal.closed = true;
-        journal.status = WorldDepthSeedStatus::Cancelled;
-    }
-    recording.closed = true;
-    detachDepthSeedJournal(context);
-    return recording.capture ? recording.capture->status : WorldDepthSeedStatus::NotArmed;
-}
-
 int beginFrame(void* context, const void* rawInput, uint32_t byteCount) {
     if (context == nullptr || rawInput == nullptr || byteCount != sizeof(mcdr_vanilla_frame_input)) {
         return reject("invalid context or frame input");
@@ -759,73 +322,8 @@ int beginFrame(void* context, const void* rawInput, uint32_t byteCount) {
     state.resources.reset();
     state.resourceLayouts.clear();
     state.resourceLeases.clear();
-    detachDepthSeedJournal(recording);
-    state.depthSeed = {};
-    state.depthSeed.context = context;
-    state.depthSeed.recordingIdentity = recording->recordingIdentity;
-    state.depthSeed.fence = recording->fence;
-    state.depthSeed.submission = recording->fenceValue + 1;
-    recording->vanillaDepthSeedState = &state.depthSeed;
-    recording->vanillaDepthSeedClear = &depthSeedClear;
-    recording->vanillaDepthSeedDraw = &depthSeedDraw;
-    recording->vanillaDepthSeedOrdinal = 0;
     postFailure.clear();
     return 1;
-}
-
-int registerWorldDepthV1(void* opaqueContext, void* opaqueDepth) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    auto* depth = static_cast<Dx12Object*>(opaqueDepth);
-    if (!context || !context->vanillaFrameState || !context->listOpen || !context->commandList ||
-        !context->recordingIdentity || !context->fence || context->fenceValue == UINT64_MAX || context->inRenderPass ||
-        context->submissionFailed.load(std::memory_order_acquire) ||
-        context->recordingFailed.load(std::memory_order_acquire))
-        return reject("world depth registration has no live recording");
-    auto& state = *static_cast<FrameState*>(context->vanillaFrameState.get());
-    auto& recording = state.depthSeed;
-    if (state.context != context || state.phase != Phase::Recording || recording.context != context ||
-        recording.recordingIdentity != context->recordingIdentity || recording.fence != context->fence ||
-        recording.submission != context->fenceValue + 1)
-        return reject("world depth registration belongs to another recording");
-    if (recording.closed || recording.depthCommandSeen || recording.missedRegistration)
-        return reject("world depth registration follows depth commands");
-    if (!depth || depth->kind != Dx12Object::Kind::Texture || !depth->resource ||
-        depth->closeRequested.load(std::memory_order_acquire) || !(depth->usage & 8) ||
-        depth->dxgiFormat != DXGI_FORMAT_D32_FLOAT)
-        return reject("world depth registration requires a live D32 texture");
-    const auto description = depth->resource->GetDesc();
-    if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        description.Width != state.frame.width || description.Height != state.frame.height ||
-        description.MipLevels != 1 || description.DepthOrArraySize != 1 || description.SampleDesc.Count != 1 ||
-        !(description.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) ||
-        (description.Format != DXGI_FORMAT_R32_TYPELESS && description.Format != DXGI_FORMAT_D32_FLOAT))
-        return reject("world depth dimensions or format are incompatible");
-    if (recording.worldDepth) {
-        if (recording.worldDepth != depth)
-            return reject("world depth registration changed its target");
-        return 1;
-    }
-    try {
-        auto owner = retainObjectLease(depth);
-        if (!owner) return reject("world depth registration could not retain its target");
-        context->recordingLeases[context->currentListSlot].push_back(owner);
-        recording.depthOwner = std::move(owner);
-        recording.worldDepth = depth;
-        return 1;
-    } catch (const std::bad_alloc&) {
-        return reject("world depth registration could not retain its target");
-    }
-}
-
-bool matchesWorldDepthRegistrationV1(const void* opaqueContext, const void* depth) {
-    const auto* context = static_cast<const CommandContext*>(opaqueContext);
-    if (!context || !depth || !context->vanillaFrameState || !context->listOpen || !context->commandList ||
-        !context->recordingIdentity || !context->fence) return false;
-    const auto& state = *static_cast<const FrameState*>(context->vanillaFrameState.get());
-    const auto& recording = state.depthSeed;
-    return state.context == context && recording.context == context && recording.worldDepth == depth &&
-        recording.depthOwner && recording.submission && recording.recordingIdentity == context->recordingIdentity &&
-        recording.fence == context->fence && recording.submission == context->fenceValue + 1;
 }
 
 int markWorldReady(void* context, const void* rawInput, uint32_t byteCount) {
@@ -847,15 +345,6 @@ int markWorldReady(void* context, const void* rawInput, uint32_t byteCount) {
     } else {
         state.phase = Phase::WorldReady;
     }
-    if (state.depthSeed.capture && !state.depthSeed.closed) {
-        if (retireUnconsumedDepthSeedCapture(static_cast<CommandContext*>(context),
-                *state.depthSeed.capture) != WorldDepthSeedStatus::Incomplete) {
-            state.phase = Phase::Failed;
-            return reject("world depth seed capture missed OIT begin");
-        }
-    }
-    state.depthSeed.closed = true;
-    detachDepthSeedJournal(static_cast<CommandContext*>(context));
     return 1;
 }
 
@@ -1108,11 +597,6 @@ int prepareWorldOutput(void* context, const void* rawInput, uint32_t byteCount) 
     const uint32_t consumer = previous && motion && (!provider || (frame.current.flags & 1u) != 0)
         ? provider ? 2u : frame.settings.antiAliasing == 2 ? 1u : 0u : 0u;
     if (input.sourceStage == MCDR_WORLD_SOURCE_OPAQUE_BEFORE_COMPOSITE) {
-        if (state.depthSeed.capture && !state.depthSeed.closed) {
-            if (retireUnconsumedDepthSeedCapture(static_cast<CommandContext*>(context),
-                    *state.depthSeed.capture) != WorldDepthSeedStatus::Incomplete)
-                return failed("world depth seed capture missed OIT begin");
-        }
         state.phase = Phase::OpaqueReady;
     }
     if (frame.settings.antiAliasing == 1) {
@@ -1767,12 +1251,8 @@ void reset(void* context) {
             state.activeToken->finished = true;
             state.activeToken = nullptr;
         }
-        if (!state.depthSeed.closed) cancelWorldDepthSeedCaptureV1(context);
-        if (const auto& capture = state.depthSeed.capture)
-            for (const auto& event : capture->events) cancelOpaqueSeedPacketCapture(event.packet);
     }
     if (!completed || !fgDisplayFrameQueued(context)) fgAbortDisplayFrame(context);
-    detachDepthSeedJournal(nativeContext);
     nativeContext->vanillaFrameState.reset();
     postFailure.clear();
 }

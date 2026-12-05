@@ -2,9 +2,6 @@ module;
 
 #include <initguid.h>
 #include "_d3d12_module_prelude.h"
-#include "mcdr_graphics_capture.h"
-#include "mcdr_graphics_recording.h"
-#include "mcdr_oit_budget.h"
 #include <span>
 #include "mcdr_rt_state.h"
 
@@ -13,6 +10,7 @@ module;
 #include "mcdr_dlss_impl.h"
 #include <cstdio>
 #include <cwchar>
+#include <map>
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
 #if __has_include(<sl.h>)
@@ -39,7 +37,6 @@ namespace d3d12_mc {
 Dx12Surface* gActiveSurface = nullptr;
 
 namespace {
-std::atomic<uint64_t> nextSampledTextureOwnerGeneration{1};
 
 void invalidateGraphicsBindingReadCache(CommandContext* context) {
     if (!context) return;
@@ -76,10 +73,8 @@ std::mutex gPendingMutex;
 std::mutex gFreeSlotMutex;
 std::mutex gDeviceInitMutex;
 
-struct PooledBuffer {
-    Dx12Object* obj;
-};
-std::vector<PooledBuffer> gFreeBuffers;
+using BufferPoolKey = std::pair<D3D12_HEAP_TYPE, UINT64>;
+std::multimap<BufferPoolKey, Dx12Object*> gFreeBuffers;
 size_t gFreeBufferBytes = 0;
 std::mutex gFreeBufferMutex;
 constexpr size_t kMaxFreeBufferBytes = 96ull * 1024 * 1024;
@@ -93,23 +88,11 @@ UINT64 bufferCapacity(const Dx12Object* o) {
 
 Dx12Object* takePooledBuffer(D3D12_HEAP_TYPE heapType, UINT64 capacity) {
     std::lock_guard<std::mutex> lk(gFreeBufferMutex);
-    size_t best = SIZE_MAX;
-    UINT64 bestCap = 0;
-    for (size_t i = 0; i < gFreeBuffers.size(); ++i) {
-        PooledBuffer& pb = gFreeBuffers[i];
-        if (pb.obj->heapType != heapType) continue;
-        UINT64 cap = bufferCapacity(pb.obj);
-        if (cap < capacity) continue;
-        if (best == SIZE_MAX || cap < bestCap) {
-            best = i;
-            bestCap = cap;
-        }
-    }
-    if (best == SIZE_MAX) return nullptr;
-    Dx12Object* obj = gFreeBuffers[best].obj;
-    gFreeBufferBytes -= static_cast<size_t>(bestCap);
-    gFreeBuffers[best] = gFreeBuffers.back();
-    gFreeBuffers.pop_back();
+    const auto best = gFreeBuffers.lower_bound(BufferPoolKey{heapType, capacity});
+    if (best == gFreeBuffers.end() || best->first.first != heapType) return nullptr;
+    Dx12Object* obj = best->second;
+    gFreeBufferBytes -= static_cast<size_t>(best->first.second);
+    gFreeBuffers.erase(best);
     return obj;
 }
 
@@ -122,7 +105,7 @@ void recyclePooledBuffer(Dx12Object* obj) {
     if (poolable) {
         std::lock_guard<std::mutex> lk(gFreeBufferMutex);
         if (gFreeBufferBytes + static_cast<size_t>(capacity) <= kMaxFreeBufferBytes) {
-            gFreeBuffers.push_back(PooledBuffer{obj});
+            gFreeBuffers.emplace(BufferPoolKey{obj->heapType, capacity}, obj);
             gFreeBufferBytes += static_cast<size_t>(capacity);
             return;
         }
@@ -159,7 +142,7 @@ std::atomic<long long> gLiveUploadBytes{0};
 std::atomic<long long> gLiveDefaultBytes{0};
 std::atomic<long long> gLiveReadbackBytes{0};
 void accountLiveBuffer(D3D12_HEAP_TYPE heapType, long long bytes) {
-    if (heapType == D3D12_HEAP_TYPE_UPLOAD) gLiveUploadBytes += bytes;
+    if (heapType == D3D12_HEAP_TYPE_UPLOAD || heapType == D3D12_HEAP_TYPE_CUSTOM) gLiveUploadBytes += bytes;
     else if (heapType == D3D12_HEAP_TYPE_READBACK) gLiveReadbackBytes += bytes;
     else gLiveDefaultBytes += bytes;
 }
@@ -752,11 +735,6 @@ void queryDeviceCapabilities(ID3D12Device* device, DeviceContext::Capabilities& 
     probeDxc(caps);
 }
 
-mcdr::Result<void> requireCaptureBarycentrics() {
-    if (!gCtx.caps.barycentricsSupported)
-        return mcdr::err("capture.barycentrics", "OIT capture shader ABI 2 requires D3D12 BarycentricsSupported");
-    return {};
-}
 
 std::string capabilitiesText(const DeviceContext::Capabilities& caps) {
     char buf[512] = {};
@@ -1471,13 +1449,13 @@ mcdr::Result<void*> createTexture(int usage, int format, int width, int height, 
     return static_cast<void*>(obj.release());
 }
 
-mcdr::Result<void*> createBuffer(int usage, long long size) {
+mcdr::Result<void*> createBuffer(int usage, long long size, BufferPlacement placement) {
     if (auto d = ensureDevice(); !d) return mcdr::err("createBuffer", errorMessage(d.error()));
     if (size <= 0) {
         return mcdr::err("createBuffer", "createBuffer: buffer size must be positive");
     }
 
-    D3D12_HEAP_TYPE heapType = pickBufferHeapType(usage);
+    const auto heapType = placement == BufferPlacement::CpuInitializedVertex ? D3D12_HEAP_TYPE_CUSTOM : pickBufferHeapType(usage);
 
     const bool uavBuffer = (usage & 1024) != 0;
 
@@ -1493,7 +1471,8 @@ mcdr::Result<void*> createBuffer(int usage, long long size) {
     }
 
     D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = heapType;
+    if (heapType == D3D12_HEAP_TYPE_CUSTOM) heap = gCtx.device->GetCustomHeapProperties(0, D3D12_HEAP_TYPE_UPLOAD);
+    else heap.Type = heapType;
 
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -1640,11 +1619,10 @@ mcdr::Result<void*> createTextureView(Dx12Object* texture, int baseMipLevel, int
 std::shared_ptr<void> retainObjectLease(void* opaqueObject) {
     auto* object = static_cast<Dx12Object*>(opaqueObject);
     if (!object) return {};
-    auto packetOwner = object->packetContentOwner.lock();
     auto sourceLease = object->sourceTexture ? retainObjectLease(object->sourceTexture) : std::shared_ptr<void>{};
     object->recordingReferences.fetch_add(1, std::memory_order_relaxed);
     return std::shared_ptr<void>(object,
-        [packetOwner = std::move(packetOwner), sourceLease = std::move(sourceLease)](void* retained) {
+        [sourceLease = std::move(sourceLease)](void* retained) {
         static_cast<Dx12Object*>(retained)->recordingReferences.fetch_sub(1, std::memory_order_release);
     });
 }
@@ -1665,14 +1643,10 @@ void* recordingContextForCommandList(void* commandList) {
     return context->listOpen && context->commandList == commandList ? context : nullptr;
 }
 
-namespace {
-void closeSampledTextureOwner(Dx12Object* object);
-}
 
 void destroyObject(Dx12Object* obj) {
     if (!obj) return;
     obj->closeRequested.store(true, std::memory_order_release);
-    closeSampledTextureOwner(obj);
     if (obj->mappedPtr) {
         if (obj->resource) obj->resource->Unmap(0, nullptr);
         obj->mappedPtr = nullptr;
@@ -1685,1070 +1659,7 @@ void destroyObject(Dx12Object* obj) {
     }
 }
 
-namespace {
-mcdr::Result<uint32_t> resourceSubresourceCount(ID3D12Resource* resource);
-bool isDepthStencilFormat(DXGI_FORMAT format);
-mcdr::Result<uint32_t> sampledTextureSubresourceCount(Dx12Object& texture) {
-    if (texture.sampledSubresourceCount) return texture.sampledSubresourceCount;
-    const auto total = resourceSubresourceCount(texture.resource.Get());
-    if (total) texture.sampledSubresourceCount = *total;
-    return total;
-}
-struct SampledTextureVersion {
-    // Owned through shared_ptr only; Dx12Object is neither copyable nor movable, so the
-    // deleted set is stated here instead of being implied.
-    SampledTextureVersion() = default;
-    SampledTextureVersion(const SampledTextureVersion&) = delete;
-    SampledTextureVersion& operator=(const SampledTextureVersion&) = delete;
-    SampledTextureVersion(SampledTextureVersion&&) = delete;
-    SampledTextureVersion& operator=(SampledTextureVersion&&) = delete;
-    std::shared_ptr<const void> recording;
-    std::shared_ptr<std::atomic<bool>> discarded;
-    ComPtr<ID3D12Fence> fence;
-    uint64_t submission = 0;
-    uint64_t number = 0;
-    uint64_t budgetLimit = 0;
-    std::shared_ptr<void> budget;
-    std::shared_ptr<void> sourceLease;
-    ComPtr<ID3D12Resource> source;
-    std::vector<uint32_t> coverage;
-    std::vector<uint8_t> initialized;
-    std::shared_ptr<void> savedBudget;
-    Dx12Object saved;
-    bool savedReady = false;
-    bool failed = false;
-};
-template<class Element>
-struct SampledVersionAllocator {
-    using value_type = Element;
-    const uint64_t* budgetLimit;
-    explicit SampledVersionAllocator(const uint64_t* limit) noexcept : budgetLimit(limit) {}
-    template<class Other>
-    SampledVersionAllocator(const SampledVersionAllocator<Other>& other) noexcept : budgetLimit(other.budgetLimit) {}
-    struct alignas(Element) Allocation {
-        std::shared_ptr<void> budget;
-    };
-    Element* allocate(size_t count) {
-        constexpr auto budgetBytesPerElement = sizeof(Element) + sizeof(SampledTextureVersion) +
-            2 * sizeof(std::shared_ptr<void>);
-        if (count > (SIZE_MAX - sizeof(Allocation)) / budgetBytesPerElement) throw std::bad_alloc();
-        const auto bytes = sizeof(Allocation) + count * sizeof(Element);
-        auto budget = mcdr::oit_budget::reserve(sizeof(Allocation) + uint64_t(count) * budgetBytesPerElement, *budgetLimit);
-        if (!budget) throw std::bad_alloc();
-        auto* allocation = static_cast<Allocation*>(::operator new(bytes));
-        new (allocation) Allocation{std::move(budget)};
-        return reinterpret_cast<Element*>(allocation + 1);
-    }
-    void deallocate(Element* elements, size_t) noexcept {
-        auto* allocation = reinterpret_cast<Allocation*>(elements) - 1;
-        auto budget = std::move(allocation->budget);
-        allocation->~Allocation();
-        ::operator delete(allocation);
-    }
-    template<class Other>
-    bool operator==(const SampledVersionAllocator<Other>& other) const noexcept {
-        return budgetLimit == other.budgetLimit;
-    }
-};
-struct SampledTextureOwner {
-    uint64_t generation = 0;
-    uint64_t number = 1;
-    bool closed = false;
-    uint64_t budgetLimit;
-    std::shared_ptr<void> budget;
-    std::vector<std::weak_ptr<SampledTextureVersion>,
-        SampledVersionAllocator<std::weak_ptr<SampledTextureVersion>>> versions;
-    explicit SampledTextureOwner(uint64_t totalBudgetBytes)
-        : generation(nextSampledTextureOwnerGeneration.fetch_add(1, std::memory_order_relaxed)),
-          budgetLimit(totalBudgetBytes),
-          versions(SampledVersionAllocator<std::weak_ptr<SampledTextureVersion>>{&budgetLimit}) {}
-};
-struct SampledTextureRead {
-    SampledTextureRead() = default;
-    SampledTextureRead(const SampledTextureRead&) = delete;
-    SampledTextureRead& operator=(const SampledTextureRead&) = delete;
-    SampledTextureRead(SampledTextureRead&&) = delete;
-    SampledTextureRead& operator=(SampledTextureRead&&) = delete;
-    std::shared_ptr<SampledTextureOwner> owner;
-    std::shared_ptr<SampledTextureVersion> version;
-    std::shared_ptr<void> sourceViewLease;
-    std::shared_ptr<void> budget;
-    mutable std::shared_ptr<void> descriptorBudget;
-    Dx12Object* sourceView = nullptr;
-    D3D12_SHADER_RESOURCE_VIEW_DESC description{};
-    uint32_t firstMip = 0, mipCount = 0, layerCount = 0;
-    mutable bool registered = false;
-    mutable ComPtr<ID3D12DescriptorHeap> descriptors;
-    mutable Dx12Object savedView;
-};
-struct SampledWriteRecording {
-    CommandContext* context;
-    bool completed = false;
-    ~SampledWriteRecording() {
-        if (!completed) context->recordingFailed.store(true, std::memory_order_release);
-    }
-};
-void closeSampledTextureOwner(Dx12Object* object) {
-    std::lock_guard lock(object->sampledContentMutex);
-    auto owner = std::static_pointer_cast<SampledTextureOwner>(object->sampledContentOwner.load(std::memory_order_acquire));
-    if (!owner) return;
-    owner->closed = true;
-}
-bool textureWriteRecordingCompleted(const TextureWriteRecording& recording) {
-    if (!recording.identity || (recording.discarded && recording.discarded->load(std::memory_order_acquire))) return true;
-    if (!recording.fence) return false;
-    const auto completed = recording.fence->GetCompletedValue();
-    return completed != UINT64_MAX && completed >= recording.submission;
-}
-void retireTextureWriteRecordings(Dx12Object& texture, const std::shared_ptr<const void>& activeRecording) {
-    if (activeRecording && texture.textureWriteRecording.identity == activeRecording &&
-        !texture.additionalTextureWriteRecordings) return;
-    if (textureWriteRecordingCompleted(texture.textureWriteRecording)) texture.textureWriteRecording = {};
-    auto* entry = &texture.additionalTextureWriteRecordings;
-    while (*entry) {
-        if (textureWriteRecordingCompleted((*entry)->recording)) {
-            auto retired = std::move(*entry);
-            *entry = std::move(retired->next);
-        } else {
-            entry = &(*entry)->next;
-        }
-    }
-}
-bool hasPriorTextureSubmission(const CommandContext& context, const ID3D12Fence* fence, uint64_t submission) {
-    return fence == context.fence.Get() && submission && submission <= context.fenceValue;
-}
-bool textureWriteOrderingAvailable(const Dx12Object& texture, const CommandContext* context) {
-    const auto hasOrdering = [context](const TextureWriteRecording& recording) {
-        return !recording.identity || (context && (recording.identity == context->recordingIdentity ||
-            hasPriorTextureSubmission(*context, recording.fence.Get(), recording.submission)));
-    };
-    if (!hasOrdering(texture.textureWriteRecording)) return false;
-    for (auto* entry = texture.additionalTextureWriteRecordings.get(); entry; entry = entry->next.get()) {
-        if (!hasOrdering(entry->recording)) return false;
-    }
-    return true;
-}
-SampledTextureContentStatus recordTextureWrite(Dx12Object& texture, CommandContext& context,
-    uint32_t firstSubresource, uint32_t subresourceCount) {
-    auto* recording = &texture.textureWriteRecording;
-    if (recording->identity && recording->identity != context.recordingIdentity) {
-        recording = nullptr;
-        for (auto* entry = texture.additionalTextureWriteRecordings.get(); entry; entry = entry->next.get()) {
-            if (entry->recording.identity == context.recordingIdentity) {
-                recording = &entry->recording;
-                break;
-            }
-        }
-        if (!recording) {
-            auto budget = mcdr::oit_budget::reserve(sizeof(TextureWriteRecordingEntry));
-            if (!budget) return SampledTextureContentStatus::BudgetExceeded;
-            auto entry = std::make_unique<TextureWriteRecordingEntry>();
-            entry->budget = std::move(budget);
-            entry->next = std::move(texture.additionalTextureWriteRecordings);
-            recording = &entry->recording;
-            texture.additionalTextureWriteRecordings = std::move(entry);
-        }
-    }
-    if (recording->identity) {
-        const auto end = std::max(uint64_t(recording->firstSubresource) + recording->subresourceCount,
-            uint64_t(firstSubresource) + subresourceCount);
-        recording->firstSubresource = std::min(recording->firstSubresource, firstSubresource);
-        recording->subresourceCount = static_cast<uint32_t>(end - recording->firstSubresource);
-    } else {
-        recording->identity = context.recordingIdentity;
-        recording->discarded = context.recordingDiscarded;
-        recording->fence = context.fence;
-        recording->submission = context.fenceValue + 1;
-        recording->firstSubresource = firstSubresource;
-        recording->subresourceCount = subresourceCount;
-    }
-    return SampledTextureContentStatus::Ready;
-}
-struct SampledTextureCpuWriteLease {
-    SampledTextureCpuWriteLease() = default;
-    SampledTextureCpuWriteLease(const SampledTextureCpuWriteLease&) = delete;
-    SampledTextureCpuWriteLease& operator=(const SampledTextureCpuWriteLease&) = delete;
-    SampledTextureCpuWriteLease(SampledTextureCpuWriteLease&&) = default;
-    SampledTextureCpuWriteLease& operator=(SampledTextureCpuWriteLease&&) = default;
-    std::shared_ptr<void> budget;
-    std::shared_ptr<void> sourceLease;
-    std::unique_lock<std::mutex> lock;
-};
-bool sampledVersionCompleted(const SampledTextureVersion& version) {
-    if (version.discarded && version.discarded->load(std::memory_order_acquire)) return true;
-    if (!version.fence) return false;
-    const auto completed = version.fence->GetCompletedValue();
-    return completed != UINT64_MAX && completed >= version.submission;
-}
-bool sampledCoverageOverlaps(const SampledTextureVersion& version, uint32_t first, uint32_t count) {
-    const auto end = std::min<uint64_t>(uint64_t(first) + count, version.coverage.size());
-    for (uint64_t subresource = first; subresource < end; ++subresource) {
-        if (version.coverage[static_cast<size_t>(subresource)]) return true;
-    }
-    return false;
-}
-struct PacketContentObjects {
-    ComPtr<ID3D12Fence> fence;
-    uint64_t submission = 0;
-    std::shared_ptr<mcdr::oit_budget::Reservation> budget;
-    std::shared_ptr<mcdr::oit_budget::Reservation> descriptorBudget;
-    std::vector<std::shared_ptr<mcdr::oit_budget::Reservation>> resourceBudgets;
-    ComPtr<ID3D12DescriptorHeap> descriptors;
-    std::vector<std::unique_ptr<Dx12Object>> objects;
-};
-bool addPacketContentBudget(uint64_t& total, uint64_t bytes) {
-    if (bytes > UINT64_MAX - total) return false;
-    total += bytes;
-    return true;
-}
-}
-
-SampledTextureContentCapture captureSampledTextureContent(void* opaqueContext, void* opaqueView,
-                                                         uint64_t totalBudgetBytes) {
-    SampledTextureContentCapture result;
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    auto* view = static_cast<Dx12Object*>(opaqueView);
-    if (context && context->recordingFailed.load(std::memory_order_acquire)) {
-        result.status = SampledTextureContentStatus::RecordingFailed;
-        return result;
-    }
-    if (!context || !context->listOpen || !context->commandList || !context->recordingIdentity || !context->fence ||
-        context->fenceValue == UINT64_MAX ||
-        context->submissionFailed.load() || context->recordingFailed.load()) {
-        result.status = SampledTextureContentStatus::StaleRecording;
-        return result;
-    }
-    if (!view || view->closeRequested.load(std::memory_order_acquire) ||
-        view->kind != Dx12Object::Kind::TextureView || !view->hasSrvDesc ||
-        !view->cpuHandle.ptr || !view->sourceTexture) return result;
-    auto* texture = view->sourceTexture;
-    if (texture->closeRequested.load(std::memory_order_acquire) ||
-        texture->kind != Dx12Object::Kind::Texture || !texture->resource ||
-        texture->heapType != D3D12_HEAP_TYPE_DEFAULT) return result;
-    std::lock_guard lock(texture->sampledContentMutex);
-    const auto description = texture->resource->GetDesc();
-    const auto total = sampledTextureSubresourceCount(*texture);
-    if (!total || description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        description.SampleDesc.Count != 1 || description.SampleDesc.Quality != 0 ||
-        *total != uint32_t(description.MipLevels) * description.DepthOrArraySize ||
-        (description.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
-        isDepthStencilFormat(view->srvDesc.Format)) return result;
-    const auto& srv = view->srvDesc;
-    if ((description.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-        isDepthStencilFormat(texture->dxgiFormat)) {
-        if (texture->dxgiFormat != DXGI_FORMAT_D32_FLOAT || description.Format != DXGI_FORMAT_R32_TYPELESS ||
-            (description.Flags != D3D12_RESOURCE_FLAG_NONE &&
-                description.Flags != D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || description.DepthOrArraySize != 1 ||
-            srv.Format != DXGI_FORMAT_R32_FLOAT || srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
-            srv.Texture2D.PlaneSlice != 0) return result;
-        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{DXGI_FORMAT_R32_FLOAT};
-        constexpr auto requiredSupport = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
-            D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
-        if (FAILED(gCtx.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
-            (support.Support1 & requiredSupport) != requiredSupport) return result;
-    }
-    const bool cube = srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE;
-    if (!cube && srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D) return result;
-    const auto firstMip = cube ? srv.TextureCube.MostDetailedMip : srv.Texture2D.MostDetailedMip;
-    const auto declaredMips = cube ? srv.TextureCube.MipLevels : srv.Texture2D.MipLevels;
-    if (firstMip >= description.MipLevels) return result;
-    const uint32_t mipCount = declaredMips == UINT32_MAX ? description.MipLevels - firstMip : declaredMips;
-    const uint32_t layerCount = cube ? 6u : 1u;
-    if (!mipCount || mipCount > description.MipLevels - firstMip ||
-        layerCount > description.DepthOrArraySize || (!cube && srv.Texture2D.PlaneSlice != 0)) return result;
-    for (const auto& attachment : context->activeAttachmentRanges) {
-        if (!attachment.object || attachment.object->resource != texture->resource) continue;
-        for (uint32_t layer = 0; layer < layerCount; ++layer) {
-            const auto first = firstMip + layer * description.MipLevels;
-            if (first < uint64_t(attachment.firstSubresource) + attachment.subresourceCount &&
-                attachment.firstSubresource < uint64_t(first) + mipCount) return result;
-        }
-    }
-    bool changed = false;
-    try {
-        if (texture->closeRequested.load(std::memory_order_acquire)) return result;
-        retireTextureWriteRecordings(*texture, context->recordingIdentity);
-        if (!textureWriteOrderingAvailable(*texture, context)) {
-            result.status = SampledTextureContentStatus::OrderingUnavailable;
-            return result;
-        }
-        auto opaqueOwner = texture->sampledContentOwner.load(std::memory_order_acquire);
-        if (!opaqueOwner) {
-            auto owner = std::make_shared<SampledTextureOwner>(totalBudgetBytes);
-            owner->budget = mcdr::oit_budget::reserve(sizeof(SampledTextureOwner), totalBudgetBytes);
-            if (!owner->budget) {
-                result.status = SampledTextureContentStatus::BudgetExceeded;
-                return result;
-            }
-            opaqueOwner = owner;
-            texture->sampledContentOwner.store(opaqueOwner, std::memory_order_release);
-        }
-        auto owner = std::static_pointer_cast<SampledTextureOwner>(opaqueOwner);
-        if (owner->closed || owner->number == UINT64_MAX) return result;
-        owner->budgetLimit = totalBudgetBytes;
-        std::shared_ptr<SampledTextureVersion> version;
-        for (auto iterator = owner->versions.begin(); iterator != owner->versions.end();) {
-            auto existing = iterator->lock();
-            if (!existing || sampledVersionCompleted(*existing)) {
-                iterator = owner->versions.erase(iterator);
-                continue;
-            }
-            if (existing->number == owner->number) {
-                if (existing->recording != context->recordingIdentity) {
-                    if (!hasPriorTextureSubmission(*context, existing->fence.Get(), existing->submission)) {
-                        result.status = SampledTextureContentStatus::OrderingUnavailable;
-                        return result;
-                    }
-                } else {
-                    version = std::move(existing);
-                }
-            }
-            ++iterator;
-        }
-        if (!version) {
-            version = std::make_shared<SampledTextureVersion>();
-            version->budget = mcdr::oit_budget::reserve(sizeof(SampledTextureVersion) +
-                uint64_t(*total) * (sizeof(uint32_t) + sizeof(uint8_t)), totalBudgetBytes);
-            if (!version->budget) {
-                result.status = SampledTextureContentStatus::BudgetExceeded;
-                return result;
-            }
-            version->number = owner->number;
-            version->budgetLimit = totalBudgetBytes;
-            version->recording = context->recordingIdentity;
-            version->discarded = context->recordingDiscarded;
-            version->fence = context->fence;
-            version->submission = context->fenceValue + 1;
-            version->source = texture->resource;
-            version->sourceLease = retainObjectLease(texture);
-            version->coverage.resize(*total);
-            version->initialized.resize(*total);
-            owner->versions.push_back(version);
-        }
-        for (uint32_t layer = 0; layer < layerCount; ++layer) {
-            for (uint32_t mip = firstMip; mip < firstMip + mipCount; ++mip) {
-                if (version->coverage[mip + layer * description.MipLevels] == UINT32_MAX) {
-                    result.status = SampledTextureContentStatus::BudgetExceeded;
-                    return result;
-                }
-            }
-        }
-        auto read = std::make_shared<SampledTextureRead>();
-        read->budget = mcdr::oit_budget::reserve(sizeof(SampledTextureRead), totalBudgetBytes);
-        if (!read->budget) {
-            result.status = SampledTextureContentStatus::BudgetExceeded;
-            return result;
-        }
-        read->owner = owner;
-        read->version = version;
-        read->sourceView = view;
-        read->sourceViewLease = retainObjectLease(view);
-        read->description = srv;
-        read->firstMip = firstMip;
-        read->mipCount = mipCount;
-        read->layerCount = layerCount;
-        read->savedView.kind = Dx12Object::Kind::TextureView;
-        read->savedView.sourceTexture = &version->saved;
-        read->savedView.srvDesc = srv;
-        read->savedView.hasSrvDesc = true;
-        read->savedView.packetContentOwner = read;
-        context->recordingLeases[context->currentListSlot].push_back(read);
-        changed = true;
-        for (uint32_t layer = 0; layer < layerCount; ++layer) {
-            for (uint32_t mip = firstMip; mip < firstMip + mipCount; ++mip) {
-                ++version->coverage[mip + layer * description.MipLevels];
-            }
-        }
-        read->registered = true;
-        version->budgetLimit = std::min(version->budgetLimit, totalBudgetBytes);
-        result.status = SampledTextureContentStatus::Ready;
-        result.lease = read;
-        result.ownerIdentity = owner;
-        result.ownerGeneration = owner->generation;
-        result.contentVersion = version->number;
-        result.firstMip = firstMip;
-        result.mipCount = mipCount;
-        result.layerCount = layerCount;
-        return result;
-    } catch (...) {
-        if (changed) context->recordingFailed.store(true, std::memory_order_release);
-        result.status = changed ? SampledTextureContentStatus::RecordingFailed : SampledTextureContentStatus::BudgetExceeded;
-        return result;
-    }
-}
-
-void cancelSampledTextureContent(const std::shared_ptr<const void>& opaqueRead) {
-    const auto read = std::static_pointer_cast<const SampledTextureRead>(opaqueRead);
-    if (!read) return;
-    std::lock_guard lock(read->sourceView->sourceTexture->sampledContentMutex);
-    if (!read->registered) return;
-    const auto description = read->version->source->GetDesc();
-    for (uint32_t layer = 0; layer < read->layerCount; ++layer) {
-        for (uint32_t mip = read->firstMip; mip < read->firstMip + read->mipCount; ++mip) {
-            --read->version->coverage[mip + layer * description.MipLevels];
-        }
-    }
-    read->registered = false;
-}
-
-SampledTextureContentResolution resolveSampledTextureContent(void* opaqueContext,
-    const std::shared_ptr<const void>& opaqueRead) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    const auto read = std::static_pointer_cast<const SampledTextureRead>(opaqueRead);
-    if (!context || !read || !context->listOpen || !context->commandList ||
-        context->recordingIdentity != read->version->recording || context->submissionFailed.load() ||
-        context->recordingFailed.load() || context->fence.Get() != read->version->fence.Get() ||
-        context->fenceValue + 1 != read->version->submission) return {};
-    std::lock_guard lock(read->sourceView->sourceTexture->sampledContentMutex);
-    if (!read->registered) return {};
-    auto& version = *read->version;
-    if (version.failed) return {SampledTextureContentStatus::RecordingFailed};
-    if (!version.savedReady) return {SampledTextureContentStatus::Ready, read->sourceView};
-    const auto description = version.source->GetDesc();
-    for (uint32_t layer = 0; layer < read->layerCount; ++layer) {
-        for (uint32_t mip = read->firstMip; mip < read->firstMip + read->mipCount; ++mip) {
-            if (!version.initialized[mip + layer * description.MipLevels])
-                return {SampledTextureContentStatus::UnsupportedView};
-        }
-    }
-    if (!read->descriptors) {
-        try {
-            auto budget = mcdr::oit_budget::reserve(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, version.budgetLimit);
-            if (!budget) return {SampledTextureContentStatus::BudgetExceeded};
-            D3D12_DESCRIPTOR_HEAP_DESC heapDescription{};
-            heapDescription.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            heapDescription.NumDescriptors = 1;
-            ComPtr<ID3D12DescriptorHeap> descriptors;
-            if (FAILED(gCtx.device->CreateDescriptorHeap(&heapDescription, IID_PPV_ARGS(&descriptors))))
-                return {SampledTextureContentStatus::BudgetExceeded};
-            const auto descriptor = descriptors->GetCPUDescriptorHandleForHeapStart();
-            gCtx.device->CreateShaderResourceView(version.saved.resource.Get(), &read->description, descriptor);
-            read->savedView.cpuHandle = descriptor;
-            read->descriptorBudget = std::move(budget);
-            read->descriptors = std::move(descriptors);
-        } catch (const std::bad_alloc&) {
-            return {SampledTextureContentStatus::BudgetExceeded};
-        }
-    }
-    return {SampledTextureContentStatus::Ready, &read->savedView};
-}
-
-int captureSampledTextureContentV1(void* context, void* view, uint64_t totalBudgetBytes,
-    uint64_t* ownerIdentity, uint64_t* ownerGeneration, uint64_t* contentVersion,
-    uint32_t* firstMip, uint32_t* mipCount, uint32_t* firstLayer, uint32_t* layerCount) {
-    if (!ownerIdentity || !ownerGeneration || !contentVersion || !firstMip || !mipCount || !firstLayer || !layerCount)
-        return -1;
-    *ownerIdentity = *ownerGeneration = *contentVersion = 0;
-    *firstMip = *mipCount = *firstLayer = *layerCount = 0;
-    const auto capture = captureSampledTextureContent(context, view, totalBudgetBytes);
-    if (capture.status != SampledTextureContentStatus::Ready || !capture.lease || !capture.ownerIdentity ||
-        capture.contentVersion == 0) return static_cast<int>(capture.status) + 1;
-    *ownerIdentity = reinterpret_cast<uint64_t>(capture.ownerIdentity.get());
-    *ownerGeneration = capture.ownerGeneration;
-    *contentVersion = capture.contentVersion;
-    *firstMip = capture.firstMip;
-    *mipCount = capture.mipCount;
-    *firstLayer = capture.firstLayer;
-    *layerCount = capture.layerCount;
-    return 1;
-}
-
-SampledTextureContentStatus prepareSampledTextureWrite(void* opaqueContext, void* opaqueTexture,
-    uint32_t firstSubresource, uint32_t subresourceCount) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    auto* texture = static_cast<Dx12Object*>(opaqueTexture);
-    if (!context || !context->listOpen || !context->commandList || !context->recordingIdentity ||
-        !context->recordingDiscarded || !context->fence || context->fenceValue == UINT64_MAX ||
-        context->submissionFailed.load() || context->recordingFailed.load())
-        return SampledTextureContentStatus::StaleRecording;
-    if (!texture || texture->closeRequested.load(std::memory_order_acquire) ||
-        texture->kind != Dx12Object::Kind::Texture || !texture->resource)
-        return SampledTextureContentStatus::UnsupportedView;
-    std::lock_guard lock(texture->sampledContentMutex);
-    bool changed = false;
-    const auto fail = [&](SampledTextureContentStatus status) {
-        context->recordingFailed.store(true, std::memory_order_release);
-        return changed ? SampledTextureContentStatus::RecordingFailed : status;
-    };
-    if (texture->closeRequested.load(std::memory_order_acquire)) return fail(SampledTextureContentStatus::StaleRecording);
-    const auto total = sampledTextureSubresourceCount(*texture);
-    if (!total || !subresourceCount || firstSubresource >= *total ||
-        subresourceCount > *total - firstSubresource) return fail(SampledTextureContentStatus::UnsupportedView);
-    try {
-        retireTextureWriteRecordings(*texture, context->recordingIdentity);
-        auto owner = std::static_pointer_cast<SampledTextureOwner>(texture->sampledContentOwner.load(std::memory_order_acquire));
-        if (!owner) {
-            const auto status = recordTextureWrite(*texture, *context, firstSubresource, subresourceCount);
-            return status == SampledTextureContentStatus::Ready ? status : fail(status);
-        }
-        if (owner->closed || owner->number == UINT64_MAX) return fail(SampledTextureContentStatus::StaleRecording);
-        uint64_t temporaryLimit = mcdr::oit_budget::limit;
-        size_t conflictCount = 0;
-        for (auto iterator = owner->versions.begin(); iterator != owner->versions.end();) {
-            auto version = iterator->lock();
-            if (!version || sampledVersionCompleted(*version) ||
-                hasPriorTextureSubmission(*context, version->fence.Get(), version->submission)) {
-                iterator = owner->versions.erase(iterator);
-                continue;
-            }
-            ++iterator;
-            if (version->failed) return fail(SampledTextureContentStatus::RecordingFailed);
-            if (!sampledCoverageOverlaps(*version, firstSubresource, subresourceCount)) continue;
-            if (version->recording != context->recordingIdentity)
-                return fail(SampledTextureContentStatus::OrderingUnavailable);
-            if (version->savedReady) continue;
-            ++conflictCount;
-            temporaryLimit = std::min(temporaryLimit, version->budgetLimit);
-        }
-        auto temporaryBudget = conflictCount == 0 ? std::shared_ptr<mcdr::oit_budget::Reservation>{}
-            : mcdr::oit_budget::reserve(uint64_t(conflictCount) * sizeof(std::shared_ptr<SampledTextureVersion>), temporaryLimit);
-        if (conflictCount != 0 && !temporaryBudget) return fail(SampledTextureContentStatus::BudgetExceeded);
-        std::vector<std::shared_ptr<SampledTextureVersion>> conflicts;
-        conflicts.reserve(conflictCount);
-        for (const auto& weak : owner->versions) {
-            auto version = weak.lock();
-            if (version && !version->savedReady && !sampledVersionCompleted(*version) &&
-                !hasPriorTextureSubmission(*context, version->fence.Get(), version->submission) &&
-                sampledCoverageOverlaps(*version, firstSubresource, subresourceCount))
-                conflicts.push_back(std::move(version));
-        }
-        for (const auto& version : conflicts) {
-            auto description = version->source->GetDesc();
-            description.Alignment = 0;
-            description.Flags = version->source->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-            description.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            const auto allocation = gCtx.device->GetResourceAllocationInfo(0, 1, &description);
-            if (!allocation.SizeInBytes || allocation.SizeInBytes == UINT64_MAX)
-                return fail(SampledTextureContentStatus::UnsupportedView);
-            version->savedBudget = mcdr::oit_budget::reserve(allocation.SizeInBytes, version->budgetLimit);
-            if (!version->savedBudget) return fail(SampledTextureContentStatus::BudgetExceeded);
-            D3D12_HEAP_PROPERTIES heap{};
-            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-            if (FAILED(gCtx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&version->saved.resource))))
-                return fail(SampledTextureContentStatus::BudgetExceeded);
-            version->saved.kind = Dx12Object::Kind::Texture;
-            version->saved.dxgiFormat = texture->dxgiFormat;
-            version->saved.usage = texture->usage;
-            version->saved.texturePlanes = 1;
-            version->saved.packetContentOwner = version;
-        }
-        for (const auto& version : conflicts) {
-            changed = true;
-            for (uint32_t subresource = 0; subresource < version->coverage.size(); ++subresource) {
-                if (!version->coverage[subresource]) continue;
-                const auto sourceState = resourceSubresourceState(context, version->source.Get(),
-                    subresource, D3D12_RESOURCE_STATE_COMMON);
-                if (!transitionResourceRange(context, version->source.Get(), subresource, 1,
-                        sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
-                    version->failed = true;
-                    return fail(SampledTextureContentStatus::RecordingFailed);
-                }
-                D3D12_TEXTURE_COPY_LOCATION source{};
-                source.pResource = version->source.Get();
-                source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                source.SubresourceIndex = subresource;
-                D3D12_TEXTURE_COPY_LOCATION destination{};
-                destination.pResource = version->saved.resource.Get();
-                destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                destination.SubresourceIndex = subresource;
-                context->commandList->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
-                if (!transitionResourceRange(context, version->source.Get(), subresource, 1,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState) ||
-                    !transitionResourceRange(context, version->saved.resource.Get(), subresource, 1,
-                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)) {
-                    version->failed = true;
-                    return fail(SampledTextureContentStatus::RecordingFailed);
-                }
-                version->initialized[subresource] = 1;
-            }
-            version->savedReady = true;
-        }
-        ++owner->number;
-        const auto status = recordTextureWrite(*texture, *context, firstSubresource, subresourceCount);
-        if (status != SampledTextureContentStatus::Ready) return fail(status);
-        return SampledTextureContentStatus::Ready;
-    } catch (...) {
-        return fail(SampledTextureContentStatus::RecordingFailed);
-    }
-}
-
-SampledTextureCpuWrite prepareSampledTextureCpuWrite(void* opaqueTexture,
-    uint32_t firstSubresource, uint32_t subresourceCount) {
-    auto* texture = static_cast<Dx12Object*>(opaqueTexture);
-    if (!texture || texture->closeRequested.load(std::memory_order_acquire) ||
-        texture->kind != Dx12Object::Kind::Texture || !texture->resource)
-        return {};
-    try {
-        std::unique_lock lock(texture->sampledContentMutex);
-        const auto total = sampledTextureSubresourceCount(*texture);
-        if (texture->closeRequested.load(std::memory_order_acquire) || !total || !subresourceCount ||
-            firstSubresource >= *total || subresourceCount > *total - firstSubresource) return {};
-        retireTextureWriteRecordings(*texture, {});
-        if (!textureWriteOrderingAvailable(*texture, nullptr)) return {SampledTextureContentStatus::OrderingUnavailable};
-        auto owner = std::static_pointer_cast<SampledTextureOwner>(texture->sampledContentOwner.load(std::memory_order_acquire));
-        if (owner) {
-            if (owner->closed || owner->number == UINT64_MAX) return {};
-            for (const auto& weak : owner->versions) {
-                if (const auto version = weak.lock(); version && !sampledVersionCompleted(*version) &&
-                    sampledCoverageOverlaps(*version, firstSubresource, subresourceCount))
-                    return {SampledTextureContentStatus::OrderingUnavailable};
-            }
-        }
-        auto budget = mcdr::oit_budget::reserve(sizeof(SampledTextureCpuWriteLease));
-        if (!budget) return {SampledTextureContentStatus::BudgetExceeded};
-        auto lease = std::make_shared<SampledTextureCpuWriteLease>();
-        lease->budget = std::move(budget);
-        lease->sourceLease = retainObjectLease(texture);
-        lease->lock = std::move(lock);
-        if (owner) ++owner->number;
-        return {SampledTextureContentStatus::Ready, std::move(lease)};
-    } catch (...) {
-        return {SampledTextureContentStatus::BudgetExceeded};
-    }
-}
-
-SampledTextureContentStatus prepareSampledRenderPassWrites(void* opaqueContext) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !context->listOpen || !context->commandList || !context->inRenderPass ||
-        context->submissionFailed.load() || context->recordingFailed.load())
-        return SampledTextureContentStatus::StaleRecording;
-    for (auto& range : context->activeAttachmentRanges) {
-        if (range.sampledWritePrepared) continue;
-        if (range.state == D3D12_RESOURCE_STATE_DEPTH_WRITE) {
-            if (range.object != context->activeDepthTarget || range.object->dxgiFormat != DXGI_FORMAT_D32_FLOAT) continue;
-        } else {
-            if (range.state != D3D12_RESOURCE_STATE_RENDER_TARGET) continue;
-            if (range.object != context->additionalColorTarget && range.object != context->activeMotionTarget &&
-                std::find(context->activeColorTargets.begin(), context->activeColorTargets.end(), range.object) ==
-                    context->activeColorTargets.end()) continue;
-            if (context->currentPipeline && context->currentPipeline->colorTargetCount == 0) continue;
-            if (range.object == context->activeMotionTarget && !context->rasterMotionSelected) continue;
-            if (range.object != context->activeMotionTarget && context->currentPipeline &&
-                !context->currentPipeline->rasterMotionWritesWorldColor && range.object != context->additionalColorTarget) continue;
-        }
-        const auto status = prepareSampledTextureWrite(context, range.object, range.firstSubresource, range.subresourceCount);
-        if (status != SampledTextureContentStatus::Ready) return status;
-        range.sampledWritePrepared = true;
-    }
-    return SampledTextureContentStatus::Ready;
-}
-
-std::shared_ptr<const void> retainPacketContent(void* opaqueContext, void* opaqueRanges, uint32_t count,
-    uint64_t budgetLimit) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !context->listOpen || !context->commandList || context->submissionFailed.load() || context->recordingFailed.load() ||
-        !context->recordingIdentity || !context->fence || context->fenceValue == UINT64_MAX || !opaqueRanges || !count) return {};
-    uint64_t contentBudgetBytes = sizeof(PacketContentLease) + sizeof(mcdr::oit_budget::Reservation);
-    if (!addPacketContentBudget(contentBudgetBytes, uint64_t(count) * sizeof(PacketContentRange)) ||
-        !addPacketContentBudget(contentBudgetBytes, uint64_t(count) * sizeof(PacketContentRange)) ||
-        !addPacketContentBudget(contentBudgetBytes, uint64_t(count) * sizeof(PacketContentTextureView))) return {};
-    auto contentBudget = mcdr::oit_budget::reserve(contentBudgetBytes, budgetLimit);
-    if (!contentBudget) return {};
-    std::shared_ptr<PacketContentLease> content;
-    try {
-        content = std::make_shared<PacketContentLease>();
-        content->budget = std::move(contentBudget);
-        content->reads.reserve(count);
-        content->frozenReads.reserve(count);
-        content->frozenViews.reserve(count);
-    } catch (...) {
-        return {};
-    }
-    const auto* ranges = static_cast<const PacketContentRange*>(opaqueRanges);
-    try {
-        content->reads.assign(ranges, ranges + count);
-    } catch (...) {
-        return {};
-    }
-    content->fence = context->fence;
-    content->submission = context->fenceValue + 1;
-    content->recordingIdentity = context->recordingIdentity;
-    for (const auto& range : content->reads) {
-        if (!range.resource || !range.subresourceCount) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        const auto subresources = resourceSubresourceCount(range.resource.Get());
-        if (!subresources || range.firstSubresource >= *subresources ||
-            range.subresourceCount > *subresources - range.firstSubresource) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        const auto description = range.resource->GetDesc();
-        if (description.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-            (range.firstSubresource != 0 || range.subresourceCount != 1 || !range.byteLength ||
-                range.byteOffset > description.Width || range.byteLength > description.Width - range.byteOffset ||
-                range.byteLength > UINT64_MAX - 255u || range.byteLength > SIZE_MAX)) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        if (std::any_of(context->activeAttachmentRanges.begin(), context->activeAttachmentRanges.end(),
-                [&](const auto& attachment) {
-                    return attachment.object && attachment.object->resource == range.resource;
-                })) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        if (description.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
-            (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || description.SampleDesc.Count != 1 ||
-                *subresources != uint32_t(description.MipLevels) * description.DepthOrArraySize ||
-                !range.object || range.object->kind != Dx12Object::Kind::Texture ||
-                range.object->resource != range.resource || range.cpuWritable || range.byteOffset ||
-                range.byteLength ||
-                (description.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-                    D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) != 0)) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        if (!range.immutableOwner) {
-            D3D12_HEAP_PROPERTIES properties{};
-            D3D12_HEAP_FLAGS flags{};
-            if (FAILED(range.resource->GetHeapProperties(&properties, &flags)) ||
-                properties.Type != (range.cpuWritable ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT)) {
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-        }
-        if (range.view) {
-            const auto* view = range.view;
-            if (view->kind != Dx12Object::Kind::TextureView || !view->hasSrvDesc ||
-                !view->sourceTexture || view->sourceTexture->resource != range.resource) {
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-            const auto& srv = view->srvDesc;
-            const bool cube = srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE;
-            if (!cube && srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D) {
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-            const uint32_t firstMip = cube ? srv.TextureCube.MostDetailedMip : srv.Texture2D.MostDetailedMip;
-            const uint32_t declaredMipCount = cube ? srv.TextureCube.MipLevels : srv.Texture2D.MipLevels;
-            const uint32_t layerCount = cube ? 6u : 1u;
-            const uint32_t mipCount = declaredMipCount == UINT32_MAX && firstMip < description.MipLevels
-                ? description.MipLevels - firstMip : declaredMipCount;
-            if (firstMip >= description.MipLevels || mipCount == 0 ||
-                mipCount > description.MipLevels - firstMip || layerCount > description.DepthOrArraySize ||
-                (!cube && srv.Texture2D.PlaneSlice != 0)) {
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-            for (uint32_t layer = 0; layer < layerCount; ++layer) {
-                for (uint32_t mip = firstMip; mip < firstMip + mipCount; ++mip) {
-                    const uint32_t subresource = mip + layer * description.MipLevels;
-                    if (std::none_of(content->reads.begin(), content->reads.end(), [&](const auto& read) {
-                            return read.resource == range.resource && read.view == view &&
-                                read.firstSubresource <= subresource &&
-                                subresource - read.firstSubresource < read.subresourceCount;
-                        })) {
-                        content->status = PacketContentStatus::UnsupportedContent;
-                        return content;
-                    }
-                }
-            }
-        }
-    }
-    uint64_t ownerBudgetBytes = sizeof(PacketContentObjects);
-    const uint64_t objectCapacity = uint64_t(count) * 2u;
-    if (objectCapacity > SIZE_MAX ||
-        !addPacketContentBudget(ownerBudgetBytes, objectCapacity * sizeof(std::unique_ptr<Dx12Object>)) ||
-        objectCapacity > UINT64_MAX / sizeof(Dx12Object) ||
-        !addPacketContentBudget(ownerBudgetBytes, objectCapacity * sizeof(Dx12Object)) ||
-        !addPacketContentBudget(ownerBudgetBytes,
-            uint64_t(count) * sizeof(std::shared_ptr<mcdr::oit_budget::Reservation>)) ||
-        !addPacketContentBudget(ownerBudgetBytes, uint64_t(count) * sizeof(Dx12Object*)) ||
-        !addPacketContentBudget(ownerBudgetBytes,
-            (uint64_t(count) + 1u) * sizeof(mcdr::oit_budget::Reservation))) {
-        content->status = PacketContentStatus::UnsupportedContent;
-        return content;
-    }
-    std::shared_ptr<PacketContentObjects> frozenOwner;
-    try {
-        frozenOwner = std::make_shared<PacketContentObjects>();
-        frozenOwner->budget = mcdr::oit_budget::reserve(ownerBudgetBytes, budgetLimit);
-        if (!frozenOwner->budget) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        frozenOwner->fence = context->fence;
-        frozenOwner->submission = content->submission;
-        frozenOwner->resourceBudgets.reserve(content->reads.size());
-        frozenOwner->objects.reserve(static_cast<size_t>(objectCapacity));
-    } catch (...) {
-        content->status = PacketContentStatus::UnsupportedContent;
-        return content;
-    }
-    content->frozenOwner = frozenOwner;
-    const auto makeFrozenObject = [&]() -> Dx12Object* {
-        try {
-            auto object = std::make_unique<Dx12Object>();
-            object->packetContentOwner = frozenOwner;
-            auto* retained = object.get();
-            frozenOwner->objects.push_back(std::move(object));
-            return retained;
-        } catch (...) {
-            return nullptr;
-        }
-    };
-    for (const auto& range : content->reads) {
-        const auto existing = std::find_if(content->frozenReads.begin(), content->frozenReads.end(),
-            [&](const auto& frozen) {
-                return frozen.sourceResource == range.resource && frozen.sourceByteOffset == range.byteOffset &&
-                    frozen.byteLength == range.byteLength && frozen.firstSubresource == range.firstSubresource &&
-                    frozen.subresourceCount == range.subresourceCount && frozen.cpuWritable == range.cpuWritable &&
-                    frozen.immutableOwner == range.immutableOwner;
-            });
-        if (existing != content->frozenReads.end()) {
-            auto frozen = *existing;
-            frozen.view = range.view;
-            content->frozenReads.push_back(std::move(frozen));
-            continue;
-        }
-        auto frozenSource = range.resource;
-        if (range.immutableOwner) {
-            auto frozen = range;
-            frozen.sourceResource = frozenSource;
-            frozen.sourceByteOffset = range.byteOffset;
-            content->frozenReads.push_back(std::move(frozen));
-            continue;
-        }
-        ComPtr<ID3D12Resource> frozenResource;
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = range.cpuWritable ? D3D12_HEAP_TYPE_UPLOAD : D3D12_HEAP_TYPE_DEFAULT;
-        const auto description = range.resource->GetDesc();
-        const bool texture = description.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
-        auto frozenDescription = description;
-        frozenDescription.Alignment = 0;
-        frozenDescription.Flags = D3D12_RESOURCE_FLAG_NONE;
-        if (texture) {
-            const auto shared = std::find_if(content->frozenReads.begin(), content->frozenReads.end(),
-                [&](const auto& frozen) {
-                    return frozen.sourceResource == range.resource && !frozen.immutableOwner;
-                });
-            if (shared != content->frozenReads.end()) {
-                auto frozen = range;
-                frozen.resource = shared->resource;
-                frozen.sourceResource = frozenSource;
-                frozen.object = shared->object;
-                frozen.initialState = D3D12_RESOURCE_STATE_COMMON;
-                content->frozenReads.push_back(std::move(frozen));
-                continue;
-            }
-            frozenDescription.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        } else {
-            frozenDescription.Width = (range.byteLength + 255ull) & ~255ull;
-        }
-        const auto allocation = gCtx.device->GetResourceAllocationInfo(0, 1, &frozenDescription);
-        if (!allocation.SizeInBytes || allocation.SizeInBytes == UINT64_MAX) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        auto resourceBudget = mcdr::oit_budget::reserve(allocation.SizeInBytes, budgetLimit);
-        if (!resourceBudget) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        const auto frozenInitial = range.cpuWritable ? D3D12_RESOURCE_STATE_GENERIC_READ
-            : D3D12_RESOURCE_STATE_COPY_DEST;
-        if (FAILED(gCtx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &frozenDescription,
-                frozenInitial, nullptr, IID_PPV_ARGS(&frozenResource)))) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        try {
-            frozenOwner->resourceBudgets.push_back(std::move(resourceBudget));
-        } catch (...) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        auto frozen = range;
-        frozen.resource = frozenResource;
-        frozen.sourceResource = frozenSource;
-        frozen.sourceByteOffset = range.byteOffset;
-        frozen.byteOffset = 0;
-        frozen.initialState = range.cpuWritable ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
-        if (range.cpuWritable) {
-            void* sourceMapped = range.object && range.object->mappedPtr ? range.object->mappedPtr : nullptr;
-            bool unmapSource = false;
-            if (!sourceMapped && SUCCEEDED(range.resource->Map(0, nullptr, &sourceMapped))) unmapSource = true;
-            if (!sourceMapped) {
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-            void* destinationMapped = nullptr;
-            const D3D12_RANGE readRange{0, 0};
-            if (FAILED(frozenResource->Map(0, &readRange, &destinationMapped))) {
-                if (unmapSource) range.resource->Unmap(0, nullptr);
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-            std::memcpy(destinationMapped, static_cast<const std::byte*>(sourceMapped) + range.byteOffset,
-                static_cast<size_t>(range.byteLength));
-            frozenResource->Unmap(0, nullptr);
-            if (unmapSource) range.resource->Unmap(0, nullptr);
-        }
-        auto object = makeFrozenObject();
-        if (!object) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        object->kind = texture ? Dx12Object::Kind::Texture : Dx12Object::Kind::Buffer;
-        object->resource = frozenResource;
-        object->heapType = heap.Type;
-        object->size = static_cast<long long>(range.byteLength);
-        if (texture) {
-            object->dxgiFormat = range.object->dxgiFormat;
-            object->usage = range.object->usage;
-            object->texturePlanes = 1;
-        }
-        frozen.object = object;
-        content->frozenReads.push_back(std::move(frozen));
-    }
-    std::vector<Dx12Object*> views;
-    try {
-        views.reserve(content->frozenReads.size());
-    } catch (...) {
-        content->status = PacketContentStatus::UnsupportedContent;
-        return content;
-    }
-    for (const auto& range : content->frozenReads) {
-        if (range.view && std::find(views.begin(), views.end(), range.view) == views.end())
-            views.push_back(range.view);
-    }
-    if (!views.empty()) {
-        const uint64_t descriptorBytes = std::max<uint64_t>(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
-            uint64_t(views.size()) * gCtx.srvInc);
-        frozenOwner->descriptorBudget = mcdr::oit_budget::reserve(descriptorBytes, budgetLimit);
-        if (!frozenOwner->descriptorBudget) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        D3D12_DESCRIPTOR_HEAP_DESC description{};
-        description.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        description.NumDescriptors = static_cast<UINT>(views.size());
-        if (FAILED(gCtx.device->CreateDescriptorHeap(&description, IID_PPV_ARGS(&frozenOwner->descriptors)))) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        auto descriptor = frozenOwner->descriptors->GetCPUDescriptorHandleForHeapStart();
-        for (auto* sourceView : views) {
-            const auto read = std::find_if(content->frozenReads.begin(), content->frozenReads.end(),
-                [&](const auto& range) { return range.view == sourceView; });
-            if (read == content->frozenReads.end() || !read->object) {
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-            auto view = makeFrozenObject();
-            if (!view) {
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-            view->kind = Dx12Object::Kind::TextureView;
-            view->sourceTexture = read->object;
-            view->srvDesc = sourceView->srvDesc;
-            if (view->srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE) {
-                if (view->srvDesc.TextureCube.MipLevels == UINT32_MAX)
-                    view->srvDesc.TextureCube.MipLevels = read->resource->GetDesc().MipLevels -
-                        view->srvDesc.TextureCube.MostDetailedMip;
-            } else if (view->srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
-                view->srvDesc.Texture2D.MipLevels == UINT32_MAX) {
-                view->srvDesc.Texture2D.MipLevels = read->resource->GetDesc().MipLevels -
-                    view->srvDesc.Texture2D.MostDetailedMip;
-            }
-            view->hasSrvDesc = true;
-            view->cpuHandle = descriptor;
-            gCtx.device->CreateShaderResourceView(read->resource.Get(), &view->srvDesc, descriptor);
-            content->frozenViews.push_back({sourceView, view});
-            descriptor.ptr += gCtx.srvInc;
-        }
-    }
-    context->recordingLeases[context->currentListSlot].push_back(content);
-    try {
-        uint64_t copiedCapacity = 0;
-        for (const auto& frozen : content->frozenReads) {
-            if (!frozen.immutableOwner && !frozen.cpuWritable &&
-                !addPacketContentBudget(copiedCapacity, frozen.subresourceCount)) {
-                content->status = PacketContentStatus::UnsupportedContent;
-                return content;
-            }
-        }
-        uint64_t copiedBudgetBytes = 0;
-        if (copiedCapacity > UINT64_MAX / sizeof(std::pair<ID3D12Resource*, uint32_t>) ||
-            !addPacketContentBudget(copiedBudgetBytes,
-                copiedCapacity * sizeof(std::pair<ID3D12Resource*, uint32_t>))) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        auto copiedBudget = mcdr::oit_budget::reserve(copiedBudgetBytes, budgetLimit);
-        if (copiedCapacity && !copiedBudget) {
-            content->status = PacketContentStatus::UnsupportedContent;
-            return content;
-        }
-        std::vector<std::pair<ID3D12Resource*, uint32_t>> copied;
-        copied.reserve(static_cast<size_t>(copiedCapacity));
-        for (const auto& frozen : content->frozenReads) {
-            if (frozen.immutableOwner || frozen.cpuWritable) continue;
-            const bool texture = frozen.resource->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER;
-            for (uint32_t subresource = frozen.firstSubresource;
-                subresource < frozen.firstSubresource + frozen.subresourceCount; ++subresource) {
-                const auto key = std::pair{frozen.resource.Get(), subresource};
-                if (std::find(copied.begin(), copied.end(), key) != copied.end()) continue;
-                copied.push_back(key);
-                const auto& source = content->reads[static_cast<size_t>(&frozen - content->frozenReads.data())];
-                const uint32_t sourceState = resourceSubresourceState(context, frozen.sourceResource.Get(),
-                    subresource, source.initialState);
-                if (!transitionResourceRange(context, frozen.sourceResource.Get(), subresource, 1,
-                        sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE)) {
-                    content->status = PacketContentStatus::StaleRecording;
-                    context->recordingFailed.store(true, std::memory_order_release);
-                    return content;
-                }
-                if (texture) {
-                    D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
-                    sourceLocation.pResource = frozen.sourceResource.Get();
-                    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                    sourceLocation.SubresourceIndex = subresource;
-                    D3D12_TEXTURE_COPY_LOCATION destinationLocation{};
-                    destinationLocation.pResource = frozen.resource.Get();
-                    destinationLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                    destinationLocation.SubresourceIndex = subresource;
-                    context->commandList->CopyTextureRegion(&destinationLocation, 0, 0, 0, &sourceLocation, nullptr);
-                } else {
-                    context->commandList->CopyBufferRegion(frozen.resource.Get(), frozen.byteOffset,
-                        frozen.sourceResource.Get(), frozen.sourceByteOffset, frozen.byteLength);
-                }
-                if (!transitionResourceRange(context, frozen.resource.Get(), subresource, 1,
-                        D3D12_RESOURCE_STATE_COPY_DEST, frozen.initialState) ||
-                    !transitionResourceRange(context, frozen.sourceResource.Get(), subresource, 1,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState) || context->submissionFailed.load()) {
-                    content->status = PacketContentStatus::StaleRecording;
-                    context->recordingFailed.store(true, std::memory_order_release);
-                    return content;
-                }
-            }
-        }
-    } catch (const std::bad_alloc&) {
-        content->status = PacketContentStatus::UnsupportedContent;
-        return content;
-    } catch (...) {
-        content->status = PacketContentStatus::StaleRecording;
-        context->recordingFailed.store(true, std::memory_order_release);
-        return content;
-    }
-    content->status = PacketContentStatus::Frozen;
-    return content;
-}
-
-PacketContentStatus packetContentStatus(void* opaqueContext, const std::shared_ptr<const void>& opaqueContent) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    auto content = std::static_pointer_cast<const PacketContentLease>(opaqueContent);
-    if (!context || !content || !context->listOpen || context->submissionFailed.load() || context->recordingFailed.load() ||
-        content->recordingIdentity != context->recordingIdentity ||
-        content->fence.Get() != context->fence.Get() || content->submission != context->fenceValue + 1)
-        return PacketContentStatus::StaleRecording;
-    return content->status;
-}
+namespace { mcdr::Result<uint32_t> resourceSubresourceCount(ID3D12Resource* resource); }
 
 mcdr::Result<void*> mapBuffer(Dx12Object* buffer, long long offset, long long length, bool read,
                               bool write) {
@@ -2758,20 +1669,22 @@ mcdr::Result<void*> mapBuffer(Dx12Object* buffer, long long offset, long long le
     if (read && !(buffer->usage & 1)) {
         return mcdr::err("mapBuffer", "mapBuffer: buffer lacks MAP_READ");
     }
-    if (write && !(buffer->usage & 2)) {
+    if (write && !(buffer->usage & 2) && buffer->heapType != D3D12_HEAP_TYPE_CUSTOM) {
         return mcdr::err("mapBuffer", "mapBuffer: buffer lacks MAP_WRITE");
     }
     if (offset < 0 || length < 0 || offset + length > buffer->size) {
         return mcdr::err("mapBuffer", "mapBuffer: range out of bounds");
     }
-    if (buffer->heapType != D3D12_HEAP_TYPE_UPLOAD && buffer->heapType != D3D12_HEAP_TYPE_READBACK) {
+    if (buffer->heapType != D3D12_HEAP_TYPE_UPLOAD && buffer->heapType != D3D12_HEAP_TYPE_READBACK &&
+        buffer->heapType != D3D12_HEAP_TYPE_CUSTOM) {
         return mcdr::err("mapBuffer",
                          "mapBuffer: buffer is not host-visible (use MAP_WRITE/MAP_READ usage)");
     }
 
     if (!buffer->mappedPtr) {
         void* base = nullptr;
-        HRESULT hr = buffer->resource->Map(0, nullptr, &base);
+        const D3D12_RANGE noRead{0, 0};
+        HRESULT hr = buffer->resource->Map(0, read ? nullptr : &noRead, &base);
         if (FAILED(hr)) {
             return mcdr::err("mapBuffer", "Map: " + formatBackendResult(hr));
         }
@@ -2998,9 +1911,57 @@ mcdr::Result<void> flushAndWait(ID3D12CommandList* list, const char* where) {
 
 }
 
+void invalidateTerrainOcclusion(CommandContext* context, ID3D12Resource* resource) noexcept {
+    if (context->occlusionEpochResource == resource) context->occlusionEpochResource = nullptr;
+}
+
+bool depthWriteCanRemoveOcclusion(D3D12_DEPTH_WRITE_MASK writes, D3D12_COMPARISON_FUNC comparison) noexcept {
+    if (writes == D3D12_DEPTH_WRITE_MASK_ZERO) return false;
+    // Reverse-Z comparisons that only retain or increase depth preserve earlier occlusion.
+    return comparison != D3D12_COMPARISON_FUNC_GREATER && comparison != D3D12_COMPARISON_FUNC_GREATER_EQUAL &&
+        comparison != D3D12_COMPARISON_FUNC_EQUAL && comparison != D3D12_COMPARISON_FUNC_NEVER;
+}
+
+void recordDepthAttachmentDraw(CommandContext* context) noexcept {
+    if (context->activeDepthTarget &&
+        (!context->currentPipeline || context->currentPipeline->depthWriteCanRemoveOcclusion)) {
+        invalidateTerrainOcclusion(context, context->activeDepthTarget->resource.Get());
+    }
+}
+
+uint64_t terrainOcclusionEpoch(CommandContext* context) noexcept {
+    if (!context || !context->listOpen || !context->inRenderPass || !context->recordingIdentity ||
+        context->recordingFailed.load(std::memory_order_acquire) ||
+        context->submissionFailed.load(std::memory_order_acquire) ||
+        !context->activeDepthTarget || context->activeDepthTarget->dxgiFormat != DXGI_FORMAT_D32_FLOAT ||
+        !context->graphicsDrawState.viewportValid) return 0;
+    auto* resource = context->activeDepthTarget->resource.Get();
+    if (!resource) return 0;
+    const auto description = resource->GetDesc();
+    const auto viewport = context->graphicsDrawState.viewport;
+    if (description.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || description.DepthOrArraySize != 1 ||
+        description.MipLevels != 1 || description.SampleDesc.Count != 1 ||
+        viewport.TopLeftX != 0 || viewport.TopLeftY != 0 || viewport.MinDepth != 0 || viewport.MaxDepth != 1 ||
+        viewport.Width != static_cast<FLOAT>(description.Width) ||
+        viewport.Height != static_cast<FLOAT>(description.Height)) return 0;
+    if (context->occlusionEpochResource != resource) {
+        if (context->occlusionEpoch == UINT64_MAX) return 0;
+        context->occlusionEpochResource = resource;
+        ++context->occlusionEpoch;
+    }
+    return context->occlusionEpoch;
+}
+
+namespace {
+// Binding a writable DSV is shared by depth-writing and depth-testing passes.
+constexpr auto possibleDepthReplacement = D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST |
+    D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+}
+
 void transitionTo(CommandContext* ctx, ID3D12Resource* res, D3D12_RESOURCE_STATES fromInitial,
                   D3D12_RESOURCE_STATES to) {
     if (!ctx || !res) return;
+    if ((to & possibleDepthReplacement) != 0) invalidateTerrainOcclusion(ctx, res);
     auto& m = ctx->resourceState;
     auto split = ctx->subresourceState.find(res);
     if (split != ctx->subresourceState.end()) {
@@ -3069,6 +2030,7 @@ mcdr::Result<void> applyResourceRange(void* rawContext, void* rawResource, uint3
     }
     const auto initial = static_cast<D3D12_RESOURCE_STATES>(initialState);
     const auto target = static_cast<D3D12_RESOURCE_STATES>(targetState);
+    if ((target & possibleDepthReplacement) != 0) invalidateTerrainOcclusion(context, resource);
     auto& uniform = context->resourceState;
     if (first == 0 && count == *total) {
         if (adopt) {
@@ -3327,16 +2289,7 @@ mcdr::Result<void> beginCommandList(CommandContext* ctx) {
         return mcdr::err("beginCommandList", "beginCommandList: command ownership remains active");
     }
     if (ctx->listOpen) return {};
-    UINT slot = static_cast<UINT>(ctx->fenceValue % 3u);
-    ctx->currentListSlot = slot;
-    ctx->commandList = ctx->commandLists[slot].Get();
-    ctx->workGraphCommandList = ctx->workGraphCommandLists[slot].Get();
-    static const bool sCmdRing = [] {
-        const char* v = getenv("DX12_CMD_RING");
-        return !(v && v[0] == '0');
-    }();
-    UINT64 waitVal = sCmdRing ? ctx->slotFence[slot] : ctx->fenceValue;
-    return beginCommandListWithWait(ctx, waitVal);
+    return beginCommandListWithWait(ctx, 0);
 }
 
 namespace {
@@ -3501,61 +2454,54 @@ mcdr::Result<void> beginCommandListWithWait(CommandContext* ctx, UINT64 waitForV
     if (gAsyncRenderCtx.load(std::memory_order_acquire) == ctx || ctx->submissionFailed) {
         return mcdr::err("beginCommandListWithWait", "beginCommandListWithWait: command ownership remains active");
     }
-    waitForValue = (std::max)(waitForValue, ctx->slotFence[ctx->currentListSlot]);
+    if (ctx->listOpen) {
+        return mcdr::err("beginCommandListWithWait", "Command list is already open");
+    }
+    const auto oldest = std::ranges::min_element(ctx->slotFence);
+    const auto slot = static_cast<UINT>(oldest - std::begin(ctx->slotFence));
+    waitForValue = (std::max)(waitForValue, *oldest);
     if (nativeLogLevel() >= 3) dumpInfoQueueMessages();
     DBG_LOG_DEBUG("beginCommandListWithWait: fenceValue=%llu waitValue=%llu",
                   (unsigned long long)ctx->fenceValue, (unsigned long long)waitForValue);
-    if (waitForValue > 0) {
-        UINT64 cv = 0ULL;
-        if (gCtx.queueFence) cv = gCtx.queueFence->GetCompletedValue();
-        dbgLogDebug("beginCommandListWithWait: checking qf=%llu cv=%llu qfVal=%llu",
-                    static_cast<unsigned long long>(waitForValue), cv,
-                    static_cast<unsigned long long>(gCtx.queueFenceValue));
+    const auto completed = waitForFenceValue(ctx, waitForValue, 5'000'000'000ULL);
+    if (!completed) {
+        dbgLogError("beginCommandListWithWait: %s", errorMessage(completed.error()).c_str());
+        return mcdr::err("beginCommandListWithWait", errorMessage(completed.error()));
     }
-    if (waitForValue > 0) {
-        auto wl = waitForFenceValue(ctx, waitForValue, 5'000'000'000ULL);
-        if (!wl) {
-            dbgLogError("beginCommandListWithWait: per-list fence wait FAILED: %s",
-                        errorMessage(wl.error()).c_str());
-            return mcdr::err("beginCommandListWithWait", errorMessage(wl.error()));
-        }
-        dbgLogDebug("beginCommandListWithWait: per-list fence wait done val=%llu",
-                    static_cast<unsigned long long>(waitForValue));
-    }
+    ctx->currentListSlot = slot;
+    ctx->commandList = ctx->commandLists[slot].Get();
+    ctx->workGraphCommandList = ctx->workGraphCommandLists[slot].Get();
     auto recordingDiscarded = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<const void> recordingIdentity = recordingDiscarded;
-    dbgLogDebug("beginCommandListWithWait: begin allocator reset");
     ctx->controlIdentity.reset();
-    HRESULT hr = ctx->currentAllocator()->Reset();
-    if (FAILED(hr)) {
-        return mcdr::err("beginCommandListWithWait", "beginCommandListWithWait: allocator Reset " + formatBackendResult(hr));
+    if (std::exchange(ctx->resetAllocatorSlot, UINT_MAX) != slot) {
+        const HRESULT reset = ctx->currentAllocator()->Reset();
+        if (FAILED(reset)) {
+            return mcdr::err("beginCommandListWithWait", "Allocator reset failed: " + formatBackendResult(reset));
+        }
     }
-    dbgLogDebug("beginCommandListWithWait: allocator reset ok");
-    dbgLogDebug("beginCommandListWithWait: begin list reset");
-    hr = ctx->commandList->Reset(ctx->currentAllocator().Get(), nullptr);
+    const HRESULT hr = ctx->commandList->Reset(ctx->currentAllocator().Get(), nullptr);
     if (FAILED(hr)) {
         return mcdr::err("beginCommandListWithWait", "beginCommandListWithWait: list Reset " + formatBackendResult(hr));
     }
-    dbgLogDebug("beginCommandListWithWait: list reset ok");
     if (ctx->recordingDiscarded) ctx->recordingDiscarded->store(true, std::memory_order_release);
-    const auto completed = ctx->fence->GetCompletedValue();
-    for (UINT slot = 0; slot < std::size(ctx->recordingLeases); ++slot) {
-        if (slot == ctx->currentListSlot ||
-            (completed != UINT64_MAX && ctx->slotFence[slot] && ctx->slotFence[slot] <= completed))
-            ctx->recordingLeases[slot].clear();
+    for (UINT leaseSlot = 0; leaseSlot < std::size(ctx->recordingLeases); ++leaseSlot) {
+        if (ctx->slotFence[leaseSlot] <= *completed)
+            ctx->recordingLeases[leaseSlot].clear();
     }
     ctx->recordingIdentity = std::move(recordingIdentity);
+    ctx->occlusionEpochResource = nullptr;
     ctx->recordingDiscarded = std::move(recordingDiscarded);
     ctx->recordingFailed.store(false, std::memory_order_release);
-    ctx->graphicsCommandObserver = {};
     ctx->retainedGraphicsPipelines.clear();
     ctx->retainedRecordingObjects.clear();
-    ctx->resourceDrawHeap.Reset();
-    ctx->resourceDrawCapacity = 0;
-    ctx->resourceComputeHeap.Reset();
-    ctx->resourceComputeCapacity = 0;
+    // The slot fence also retires every descriptor table previously written into these heaps.
+    const auto& heaps = ctx->descriptorHeaps[slot];
+    ctx->resourceDrawHeap = heaps.draw;
+    ctx->resourceDrawCapacity = heaps.draw ? heaps.draw->GetDesc().NumDescriptors : 0;
+    ctx->resourceComputeHeap = heaps.compute;
+    ctx->resourceComputeCapacity = heaps.compute ? heaps.compute->GetDesc().NumDescriptors : 0;
     ctx->resourceComputeNext = 0;
-    dbgLogDebug("beginCommandListWithWait: pre-increment ctx=%p", reinterpret_cast<void*>(ctx));
     ctx->listOpen = 1;
     ctx->inRenderPass = 0;
     ctx->activePassRtvs.clear();
@@ -3570,8 +2516,6 @@ mcdr::Result<void> beginCommandListWithWait(CommandContext* ctx, UINT64 waitForV
     ctx->rasterMotionLeases.clear();
     ctx->colorTargetsWritten = false;
     ++gOpenListCount;
-    dbgLogDebug("beginCommandListWithWait: post-increment openList=%d ctx=%p", gOpenListCount,
-                reinterpret_cast<void*>(ctx));
     ctx->resourceState.clear();
     ctx->subresourceState.clear();
     ctx->drawHeapSlotBase = static_cast<UINT>(ctx->fenceValue % kDrawHeapSections) * kDrawHeapPerFrame;
@@ -3594,9 +2538,6 @@ mcdr::Result<void> beginCommandListWithWait(CommandContext* ctx, UINT64 waitForV
     ctx->recordedShadingCombiners[0] = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH;
     ctx->recordedShadingCombiners[1] = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH;
     ctx->shadingRateImageBound = nullptr;
-    ctx->captureShadingRate = {};
-    ctx->graphicsCapture = {};
-    ctx->oitFrameState.reset();
     ctx->activeAttachmentRanges.clear();
     ID3D12DescriptorHeap* drawHeaps[] = {ctx->resourceDrawHeap ? ctx->resourceDrawHeap.Get() : gCtx.drawHeap.Get()};
     ctx->commandList->SetDescriptorHeaps(1, drawHeaps);
@@ -3840,8 +2781,16 @@ int submitDisplayGuidesAndResume(void* opaqueContext, uint64_t* guideFence) {
     return 1;
 }
 
-mcdr::Result<void> waitForFenceValue(CommandContext* ctx, UINT64 value, UINT64 timeoutNs) {
-    return waitForContextFenceValue(ctx, value, timeoutNs);
+mcdr::Result<UINT64> waitForFenceValue(CommandContext* ctx, UINT64 value, UINT64 timeoutNs) {
+    const auto completed = waitForContextFenceValue(ctx, value, timeoutNs);
+    if (!completed) {
+        return std::unexpected(completed.error());
+    }
+    if (*completed < value) {
+        return mcdr::err("waitForContextFenceValue",
+                         "waitForContextFenceValue: timed out after " + std::to_string(timeoutNs) + "ns");
+    }
+    return completed;
 }
 
 UINT64 currentFenceValue(CommandContext* ctx) { return ctx ? ctx->fenceValue : 0; }
@@ -3896,7 +2845,7 @@ mcdr::Result<void> waitForQueueFenceValue(UINT64 value, UINT64 timeoutNs) {
     }
 }
 
-mcdr::Result<void> waitForContextFenceValue(CommandContext* ctx, UINT64 value, UINT64 timeoutNs) {
+mcdr::Result<UINT64> waitForContextFenceValue(CommandContext* ctx, UINT64 value, UINT64 timeoutNs) {
     if (!ctx || !ctx->fence) {
         return mcdr::err("waitForContextFenceValue", "waitForContextFenceValue: null ctx or fence");
     }
@@ -3904,12 +2853,9 @@ mcdr::Result<void> waitForContextFenceValue(CommandContext* ctx, UINT64 value, U
     if (cv == UINT64_MAX || ctx->submissionFailed) {
         return mcdr::err("waitForContextFenceValue", "waitForContextFenceValue: submission failed or device removed");
     }
-    dbgLogDebug("waitCtxFence: value=%llu completed=%llu ctx=%p", static_cast<unsigned long long>(value),
-                static_cast<unsigned long long>(cv), reinterpret_cast<void*>(ctx));
-    if (cv >= value) return {};
-    if (timeoutNs == 0) {
-        return mcdr::err("waitForContextFenceValue", "waitForContextFenceValue: timed out after 0ns");
-    }
+    if (cv >= value || timeoutNs == 0) return cv;
+    dbgLogDebug("waitCtxFence: value=%llu completed=%llu", static_cast<unsigned long long>(value),
+                static_cast<unsigned long long>(cv));
     static thread_local HANDLE t_ctxFenceEvent = nullptr;
     if (!t_ctxFenceEvent) {
         t_ctxFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -3929,21 +2875,24 @@ mcdr::Result<void> waitForContextFenceValue(CommandContext* ctx, UINT64 value, U
         const ULONGLONG elapsed = GetTickCount64() - waitStarted;
         DWORD remaining = elapsed >= ms ? 0 : ms - static_cast<DWORD>(elapsed);
         DWORD wr = WaitForSingleObject(t_ctxFenceEvent, remaining);
+        if (wr == WAIT_FAILED) {
+            const HRESULT waitError = HRESULT_FROM_WIN32(GetLastError());
+            return mcdr::err("waitForContextFenceValue",
+                             "waitForContextFenceValue: WaitForSingleObject " + formatBackendResult(waitError));
+        }
         cv = ctx->fence->GetCompletedValue();
         if (cv == UINT64_MAX) {
             return mcdr::err("waitForContextFenceValue", "waitForContextFenceValue: device removed");
         }
         if (cv >= value) {
             DBG_LOG_DEBUG("waitCtxFence: OK value=%llu", (unsigned long long)value);
-            return {};
+            return cv;
         }
         if (wr != WAIT_OBJECT_0 || GetTickCount64() - waitStarted >= ms) {
-            dbgLogError("waitCtxFence: TIMEOUT value=%llu completed=%llu ctx=%p",
+            dbgLogError("waitCtxFence: Timeout (value=%llu, completed=%llu)",
                         static_cast<unsigned long long>(value),
-                        static_cast<unsigned long long>(ctx->fence->GetCompletedValue()),
-                        reinterpret_cast<void*>(ctx));
-            return mcdr::err("waitForContextFenceValue",
-                             "waitForContextFenceValue: timed out after " + std::to_string(timeoutNs) + "ns");
+                        static_cast<unsigned long long>(cv));
+            return cv;
         }
     }
 }
@@ -4105,17 +3054,6 @@ static D3D12_CLEAR_FLAGS depthClearFlags(DXGI_FORMAT format) {
     return D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
 }
 
-static SampledTextureContentStatus prepareDepthClearWrites(CommandContext* context, Dx12Object* texture) {
-    if (texture->dxgiFormat != DXGI_FORMAT_D32_FLOAT) return SampledTextureContentStatus::Ready;
-    const auto description = texture->resource->GetDesc();
-    if (description.MipLevels == 1)
-        return prepareSampledTextureWrite(context, texture, 0, description.DepthOrArraySize);
-    for (uint32_t layer = 0; layer < description.DepthOrArraySize; ++layer) {
-        const auto status = prepareSampledTextureWrite(context, texture, layer * description.MipLevels, 1);
-        if (status != SampledTextureContentStatus::Ready) return status;
-    }
-    return SampledTextureContentStatus::Ready;
-}
 
 static mcdr::Result<D3D12_CPU_DESCRIPTOR_HANDLE> frameRtvFor(CommandContext* ctx, Dx12Object* tex,
                                                              int mip) {
@@ -4186,11 +3124,6 @@ mcdr::Result<void> clearColorTexture(CommandContext* ctx, Dx12Object* tex, float
     auto rtvRes = frameRtvFor(ctx, tex, 0);
     if (!rtvRes) return mcdr::err("clearColorTexture", errorMessage(rtvRes.error()));
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = *rtvRes;
-    const auto description = tex->resource->GetDesc();
-    for (uint32_t layer = 0; layer < description.DepthOrArraySize; ++layer) {
-        if (prepareSampledTextureWrite(ctx, tex, layer * description.MipLevels, 1) != SampledTextureContentStatus::Ready)
-            return mcdr::err("clearColorTexture", "sampled texture write ordering failed");
-    }
     transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const float color[4] = {r, g, b, a};
     ctx->commandList->ClearRenderTargetView(cpu, color, 0, nullptr);
@@ -4207,13 +3140,10 @@ mcdr::Result<void> clearDepthTexture(CommandContext* ctx, Dx12Object* tex, doubl
     auto dsvRes = frameDsvFor(ctx, tex, 0);
     if (!dsvRes) return mcdr::err("clearDepthTexture", errorMessage(dsvRes.error()));
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = *dsvRes;
-    if (prepareDepthClearWrites(ctx, tex) != SampledTextureContentStatus::Ready)
-        return mcdr::err("clearDepthTexture", "sampled depth write ordering failed");
     transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     ctx->commandList->ClearDepthStencilView(cpu, depthClearFlags(tex->dxgiFormat),
                                             static_cast<FLOAT>(depth), 0, 0, nullptr);
-    if (ctx->vanillaDepthSeedClear)
-        ctx->vanillaDepthSeedClear(ctx->vanillaDepthSeedState, ctx, tex, 0, depth, nullptr, cpu);
+    invalidateTerrainOcclusion(ctx, tex->resource.Get());
     return {};
 }
 
@@ -4249,11 +3179,6 @@ mcdr::Result<void> clearColorTextureRegion(CommandContext* ctx, Dx12Object* tex,
     auto rtvRes = frameRtvFor(ctx, tex, 0);
     if (!rtvRes) return mcdr::err("clearColorTextureRegion", errorMessage(rtvRes.error()));
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = *rtvRes;
-    const auto description = tex->resource->GetDesc();
-    for (uint32_t layer = 0; layer < description.DepthOrArraySize; ++layer) {
-        if (prepareSampledTextureWrite(ctx, tex, layer * description.MipLevels, 1) != SampledTextureContentStatus::Ready)
-            return mcdr::err("clearColorTextureRegion", "sampled texture write ordering failed");
-    }
     transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const float color[4] = {r, g, b, a};
     D3D12_RECT rc{x, y, x + w, y + h};
@@ -4273,14 +3198,11 @@ mcdr::Result<void> clearDepthTextureRegion(CommandContext* ctx, Dx12Object* tex,
     auto dsvRes = frameDsvFor(ctx, tex, 0);
     if (!dsvRes) return mcdr::err("clearDepthTextureRegion", errorMessage(dsvRes.error()));
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = *dsvRes;
-    if (prepareDepthClearWrites(ctx, tex) != SampledTextureContentStatus::Ready)
-        return mcdr::err("clearDepthTextureRegion", "sampled depth write ordering failed");
     transitionTextureTo(ctx, tex, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     D3D12_RECT rc{x, y, x + w, y + h};
     ctx->commandList->ClearDepthStencilView(cpu, depthClearFlags(tex->dxgiFormat),
                                             static_cast<FLOAT>(depth), 0, 1, &rc);
-    if (ctx->vanillaDepthSeedClear)
-        ctx->vanillaDepthSeedClear(ctx->vanillaDepthSeedState, ctx, tex, 0, depth, &rc, cpu);
+    invalidateTerrainOcclusion(ctx, tex->resource.Get());
     return {};
 }
 
@@ -4355,9 +3277,6 @@ mcdr::Result<void> copyBufferToTexture(CommandContext* ctx, Dx12Object* srcBuf, 
         || (w == static_cast<int>(mipWidth) && footprintRowBytes != rowBytes64)) {
         return mcdr::err("copyBufferToTexture", "texture footprint does not match the compact buffer layout");
     }
-    if (prepareSampledTextureWrite(ctx, dstTex, subresource, 1) != SampledTextureContentStatus::Ready)
-        return mcdr::err("copyBufferToTexture", "sampled texture write ordering failed");
-    SampledWriteRecording writeRecording{ctx};
     transitionBufferTo(ctx, srcBuf, D3D12_RESOURCE_STATE_COPY_SOURCE);
     transitionTextureTo(ctx, dstTex, D3D12_RESOURCE_STATE_COPY_DEST);
     if (dstTex->usage & 16) {
@@ -4433,7 +3352,6 @@ mcdr::Result<void> copyBufferToTexture(CommandContext* ctx, Dx12Object* srcBuf, 
         ctx->commandList->CopyTextureRegion(&dst, static_cast<UINT>(dstX), static_cast<UINT>(dstY), 0, &src, nullptr);
     }
     transitionTextureTo(ctx, dstTex, D3D12_RESOURCE_STATE_COMMON);
-    writeRecording.completed = true;
     return {};
 }
 
@@ -4634,11 +3552,6 @@ mcdr::Result<void> copyTextureToTexture(CommandContext* ctx, Dx12Object* srcTex,
     }
     UINT srcSub = static_cast<UINT>(mip + layer * srcTex->resource->GetDesc().MipLevels);
     UINT dstSub = static_cast<UINT>(mip + layer * dstTex->resource->GetDesc().MipLevels);
-    for (UINT plane = 0; plane < sourceFormatInfo.PlaneCount; ++plane) {
-        if (prepareSampledTextureWrite(ctx, dstTex,
-                dstSub + plane * destinationDesc.MipLevels * destinationDesc.DepthOrArraySize, 1) != SampledTextureContentStatus::Ready)
-            return mcdr::err("copyTextureToTexture", "sampled texture write ordering failed");
-    }
     transitionTextureTo(ctx, srcTex, D3D12_RESOURCE_STATE_COPY_SOURCE);
     transitionTextureTo(ctx, dstTex, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION src{};
@@ -4789,7 +3702,6 @@ mcdr::Result<void> beginRenderPass(CommandContext* ctx, Dx12Object* const* color
         (colorCount > 0 && !colorViews)) {
         return mcdr::err("beginRenderPass", "beginRenderPass: negative color count");
     }
-    SampledWriteRecording writeRecording{ctx};
 
     ctx->activeColorTargets.clear();
     ctx->activeColorTargetsTouched.clear();
@@ -4826,11 +3738,6 @@ mcdr::Result<void> beginRenderPass(CommandContext* ctx, Dx12Object* const* color
         if (const auto result = transitionAttachmentRanges(ctx, tex, false); !result) return result;
         retainObjectForRecording(ctx, tex);
         if (colorClearFlags && colorClearFlags[i] && clearColors) {
-            for (const auto& range : ctx->activeAttachmentRanges) {
-                if (range.object == tex && prepareSampledTextureWrite(ctx, tex, range.firstSubresource,
-                        range.subresourceCount) != SampledTextureContentStatus::Ready)
-                    return mcdr::err("beginRenderPass", "sampled texture load clear ordering failed");
-            }
             const float* c = clearColors + i * 4;
             ctx->commandList->ClearRenderTargetView(cpu, c, 0, nullptr);
             static int rpDbg = 0;
@@ -4858,18 +3765,9 @@ mcdr::Result<void> beginRenderPass(CommandContext* ctx, Dx12Object* const* color
         if (const auto result = transitionAttachmentRanges(ctx, depthView, false); !result) return result;
         retainObjectForRecording(ctx, depthView);
         if (depthClearFlag) {
-            if (depthView->dxgiFormat == DXGI_FORMAT_D32_FLOAT) {
-                for (const auto& range : ctx->activeAttachmentRanges) {
-                    if (range.object == depthView && prepareSampledTextureWrite(ctx, depthView,
-                            range.firstSubresource, range.subresourceCount) != SampledTextureContentStatus::Ready)
-                        return mcdr::err("beginRenderPass", "sampled depth load clear ordering failed");
-                }
-            }
             ctx->commandList->ClearDepthStencilView(dsv, depthClearFlags(depthView->dxgiFormat),
                                                     static_cast<FLOAT>(depthClearValue), 0, 0, nullptr);
-            if (ctx->vanillaDepthSeedClear)
-                ctx->vanillaDepthSeedClear(ctx->vanillaDepthSeedState, ctx, depthView,
-                                           static_cast<UINT>(depthMip), depthClearValue, nullptr, dsv);
+            invalidateTerrainOcclusion(ctx, depthView->resource.Get());
             DBG_LOG_DEBUG("beginRenderPass depth clear=explicit val=%.3f", (FLOAT)depthClearValue);
         } else {
             DBG_LOG_DEBUG("beginRenderPass depth load (no clear)");
@@ -4923,7 +3821,6 @@ mcdr::Result<void> beginRenderPass(CommandContext* ctx, Dx12Object* const* color
 #endif
         }
     }
-    writeRecording.completed = true;
     return {};
 }
 
@@ -5092,12 +3989,14 @@ bool ensureComputeHeap(CommandContext* ctx, UINT required) {
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     heapDesc.NumDescriptors = capacity;
     heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    auto page = std::make_shared<ComPtr<ID3D12DescriptorHeap>>();
-    if (FAILED(gCtx.device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(page->GetAddressOf())))) {
+    ComPtr<ID3D12DescriptorHeap> page;
+    if (FAILED(gCtx.device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(page.GetAddressOf())))) {
         return false;
     }
-    ctx->recordingLeases[ctx->currentListSlot].push_back(page);
-    ctx->resourceComputeHeap = *page;
+    if (ctx->resourceComputeHeap) ctx->recordingLeases[ctx->currentListSlot].push_back(
+        std::make_shared<ComPtr<ID3D12DescriptorHeap>>(ctx->resourceComputeHeap));
+    ctx->descriptorHeaps[ctx->currentListSlot].compute = page;
+    ctx->resourceComputeHeap = page;
     ctx->resourceComputeCapacity = capacity;
     ctx->resourceComputeNext = 0;
     return true;
@@ -5198,75 +4097,6 @@ mcdr::Result<void*> createComputePipeline(const void* dxil, int32_t dxilSize) {
     return static_cast<void*>(obj.release());
 }
 
-mcdr::Result<void*> createTerrainTileBinningPipeline(const void* dxil, int32_t dxilSize) {
-    if (auto d = ensureDevice(); !d) return mcdr::err("createTerrainTileBinningPipeline", errorMessage(d.error()));
-    if (dxil == nullptr || dxilSize <= 0)
-        return mcdr::err("createTerrainTileBinningPipeline", "empty DXIL bytecode");
-
-    D3D12_ROOT_PARAMETER params[8]{};
-    const auto setCbv = [](D3D12_ROOT_PARAMETER& parameter, UINT shaderRegister) {
-        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-        parameter.Descriptor.ShaderRegister = shaderRegister;
-        parameter.Descriptor.RegisterSpace = 3;
-        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    };
-    const auto setSrv = [](D3D12_ROOT_PARAMETER& parameter, UINT shaderRegister) {
-        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        parameter.Descriptor.ShaderRegister = shaderRegister;
-        parameter.Descriptor.RegisterSpace = 3;
-        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    };
-    const auto setUav = [](D3D12_ROOT_PARAMETER& parameter, UINT shaderRegister) {
-        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        parameter.Descriptor.ShaderRegister = shaderRegister;
-        parameter.Descriptor.RegisterSpace = 3;
-        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    };
-    setCbv(params[0], 0);
-    setCbv(params[1], 1);
-    setCbv(params[2], 2);
-    setSrv(params[3], 8);
-    setUav(params[4], 0);
-    setUav(params[5], 1);
-    setUav(params[6], 2);
-    setUav(params[7], 3);
-
-    D3D12_ROOT_SIGNATURE_DESC rootDescription{};
-    rootDescription.NumParameters = static_cast<UINT>(std::size(params));
-    rootDescription.pParameters = params;
-    ComPtr<ID3DBlob> serialized;
-    ComPtr<ID3DBlob> errors;
-    HRESULT result = D3D12SerializeRootSignature(&rootDescription, D3D_ROOT_SIGNATURE_VERSION_1,
-        &serialized, &errors);
-    if (FAILED(result))
-        return mcdr::err("createTerrainTileBinningPipeline", "Root signature serialization failed hr=0x" +
-            formatBackendResult(result));
-
-    auto object = std::make_unique<Dx12Object>();
-    object->kind = Dx12Object::Kind::ComputePipeline;
-    object->size = dxilSize;
-    object->terrainTileBinning = true;
-    result = gCtx.device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
-        IID_PPV_ARGS(&object->computeRootSignature));
-    if (FAILED(result))
-        return mcdr::err("createTerrainTileBinningPipeline", "Root signature creation failed hr=0x" +
-            formatBackendResult(result));
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
-    pipeline.pRootSignature = object->computeRootSignature.Get();
-    pipeline.CS.pShaderBytecode = dxil;
-    pipeline.CS.BytecodeLength = static_cast<SIZE_T>(dxilSize);
-    result = gCtx.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&object->computePipelineState));
-    if (FAILED(result)) {
-        dumpInfoQueueMessages();
-        return mcdr::err("createTerrainTileBinningPipeline", "Compute PSO creation failed hr=0x" +
-            formatBackendResult(result));
-    }
-    dbgLogInfo("createTerrainTileBinningPipeline: PSO handle=%p dxil=%d bytes (space3 b0/b1/b2 + t8 + u0..u3)",
-        static_cast<void*>(object.get()), dxilSize);
-    return static_cast<void*>(object.release());
-}
-
 int dispatchCompute(CommandContext* ctx, Dx12Object* pipeline, Dx12Object* uavTexture,
                     const int32_t* constants, int32_t constantCount, int32_t x, int32_t y, int32_t z) {
     if (ctx == nullptr || !ctx->commandList || !ctx->listOpen) {
@@ -5303,7 +4133,6 @@ int dispatchCompute(CommandContext* ctx, Dx12Object* pipeline, Dx12Object* uavTe
     if (!ensureComputeHeap(ctx, 1)) {
         return 0;
     }
-    if (prepareSampledTextureWrite(ctx, uavTexture, 0, 1) != SampledTextureContentStatus::Ready) return 0;
     const UINT uavSlot = ctx->resourceComputeNext++;
     const D3D12_CPU_DESCRIPTOR_HANDLE uavCpu = computeHeapCpu(ctx, uavSlot);
     const D3D12_GPU_DESCRIPTOR_HANDLE uavGpu = computeHeapGpu(ctx, uavSlot);
@@ -5448,7 +4277,6 @@ int dispatchComputeShadingRate(CommandContext* ctx, Dx12Object* pipeline, Dx12Ob
     if (!ensureComputeHeap(ctx, 4)) return 0;
     ID3D12GraphicsCommandList* list = ctx->commandList;
 
-    if (prepareSampledTextureWrite(ctx, image, 0, 1) != SampledTextureContentStatus::Ready) return 0;
     const UINT srvSlot = ctx->resourceComputeNext;
     const UINT uavSlot = srvSlot + 3;
     ctx->resourceComputeNext = srvSlot + 4;
@@ -5600,10 +4428,6 @@ int setShadingRateImage(CommandContext* ctx, Dx12Object* image) {
 
 mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     if (auto d = ensureDevice(); !d) return mcdr::err("createGraphicsPipeline", errorMessage(d.error()));
-    if (desc.captureHash) {
-        if (const auto supported = requireCaptureBarycentrics(); !supported)
-            return std::unexpected(supported.error());
-    }
     if (desc.colorCount < 0 || desc.colorCount > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT ||
         desc.colorTargets.size() < static_cast<size_t>(desc.colorCount)) {
         return mcdr::err("createGraphicsPipeline", "invalid color target count");
@@ -5668,10 +4492,6 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
                    smProfile.c_str(), vsDxil.size(), psDxil.size());
     }
 
-    if (desc.captureHash) {
-        if (const auto capture=validateCapturePixelShader(psDxil.data(),static_cast<uint32_t>(psDxil.size())); !capture)
-            return std::unexpected(capture.error());
-    }
     std::vector<uint8_t> cbvRegs;
     std::vector<D3D12_DESCRIPTOR_RANGE> srvRanges;
     std::vector<D3D12_STATIC_SAMPLER_DESC> staticSamplers;
@@ -5734,7 +4554,7 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     rsDesc.pStaticSamplers = staticSamplers.empty() ? nullptr : staticSamplers.data();
     rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     if (desc.pushConstantBytes > 128 || desc.pushConstantBytes % 4 != 0 ||
-        cbvRegs.size() * 2 + (srvRanges.empty() ? 0 : 1) + desc.pushConstantBytes / 4 + (desc.captureHash ? 4 : 0) > 64) {
+        cbvRegs.size() * 2 + (srvRanges.empty() ? 0 : 1) + desc.pushConstantBytes / 4 > 64) {
         return mcdr::err("createGraphicsPipeline", "root constant size or root DWORD budget exceeded");
     }
     const UINT constantParam = static_cast<UINT>(params.size());
@@ -5744,17 +4564,6 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
         parameter.Constants = {0, 1, desc.pushConstantBytes / 4};
         parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         params.push_back(parameter);
-        rsDesc.NumParameters = static_cast<UINT>(params.size());
-        rsDesc.pParameters = params.data();
-    }
-
-    D3D12_DESCRIPTOR_RANGE captureRanges[2]{};
-    UINT captureParam = UINT_MAX;
-    if (desc.captureHash != 0) {
-        if (desc.captureHash != mcdr::oit_shader::contractHash || !desc.hasDepth || desc.depthWrite ||
-            desc.psBytes.empty() || desc.rasterMotion || desc.captureGeneration == 0)
-            return mcdr::err("createGraphicsPipeline", "Capture requires a matching shader contract and read-only depth");
-        captureParam = mcdr::graphics_capture::appendParameters(params, captureRanges);
         rsDesc.NumParameters = static_cast<UINT>(params.size());
         rsDesc.pParameters = params.data();
     }
@@ -6016,17 +4825,8 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     }
     pipeline->pushConstantBytes = desc.pushConstantBytes;
     pipeline->pushConstantParam = desc.pushConstantBytes ? constantParam : UINT_MAX;
-    pipeline->captureParam = captureParam;
-    pipeline->captureHash = desc.captureHash;
-    pipeline->captureGeneration = desc.captureGeneration;
-    pipeline->normalizationProvenance = desc.normalizationProvenance;
-    if (desc.captureHash) {
-        pipeline->captureBudget = mcdr::oit_budget::reserve(1024 * 1024);
-        if (!pipeline->captureBudget) return mcdr::err("createGraphicsPipeline", "Capture pipeline budget exceeded");
-    }
     pipeline->topology = desc.topology;
     pipeline->rasterMotion = desc.rasterMotion;
-    pipeline->depthWrite = desc.hasDepth && desc.depthWrite;
     pipeline->rasterMotionWritesWorldColor = false;
     const int worldColorCount = desc.colorCount - (desc.rasterMotion ? 1 : 0);
     for (int targetIndex = 0; targetIndex < worldColorCount; ++targetIndex) {
@@ -6160,148 +4960,13 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     D3D12_COMPARISON_FUNC wDepthFunc = desc.hasDepth
                                            ? toD3d12Compare(static_cast<uint8_t>(desc.depthCompareOp))
                                            : D3D12_COMPARISON_FUNC_ALWAYS;
+    pipeline->depthWriteCanRemoveOcclusion = depthWriteCanRemoveOcclusion(depthWrite, wDepthFunc);
     auto wDepthPso = buildPso(DXGI_FORMAT_D32_FLOAT, wDepthEnable, depthWrite, wDepthFunc,
                               pipeline->withDepth);
     if (!wDepthPso) return std::unexpected<mcdr::Error>(std::move(wDepthPso.error()));
     auto noDepthPso = buildPso(DXGI_FORMAT_UNKNOWN, false, D3D12_DEPTH_WRITE_MASK_ZERO,
                                D3D12_COMPARISON_FUNC_ALWAYS, pipeline->withoutDepth);
     if (!noDepthPso) return std::unexpected<mcdr::Error>(std::move(noDepthPso.error()));
-    if (desc.opaqueSeed.programGeneration) {
-        D3D12_FEATURE_DATA_D3D12_OPTIONS options{};
-        if (SUCCEEDED(gCtx.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &options, sizeof(options))) &&
-            options.VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation) {
-            pipeline->tileRoute = std::make_shared<Dx12Pipeline::TileRoute>();
-            auto& seed = *pipeline->tileRoute;
-            seed.tileStage = desc.opaqueSeed.tileStage;
-            seed.laneRegisters = desc.opaqueSeed.laneRegisters;
-            seed.laneBindingSlots.fill(UINT32_MAX);
-            seed.bindingCount = static_cast<uint32_t>(desc.bindings.size());
-            seed.pushConstantParam = pipeline->pushConstantParam;
-            if (desc.rasterMotion) {
-                if (seed.bindingCount < 2 || desc.bindings[seed.bindingCount - 2].type != 0 ||
-                    desc.bindings.back().type != 2)
-                    return mcdr::err("opaque.seed.pipeline", "Missing motion binding suffix");
-                seed.bindingCount -= 2;
-                const auto constants = desc.pushConstantBytes ? params[constantParam] : D3D12_ROOT_PARAMETER{};
-                params.resize(cbvRegs.size() - 1);
-                cbvRegs.pop_back();
-                srvRanges.pop_back();
-                if (!srvRanges.empty()) {
-                    D3D12_ROOT_PARAMETER table{};
-                    table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-                    table.DescriptorTable = {static_cast<UINT>(srvRanges.size()), srvRanges.data()};
-                    table.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-                    params.push_back(table);
-                }
-                if (desc.pushConstantBytes) {
-                    seed.pushConstantParam = static_cast<UINT>(params.size());
-                    params.push_back(constants);
-                }
-            }
-            const bool tileOit = seed.tileStage != UINT32_MAX;
-            if (cbvRegs.size() * 2 + (srvRanges.empty() ? 0 : 1) + desc.pushConstantBytes / 4 +
-                    (tileOit ? 7 : 6) > 64 ||
-                toTopologyType(desc.topology) != D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE)
-                return mcdr::err("oit.tile.ia", "Incompatible root size or topology");
-            D3D12_DESCRIPTOR_RANGE laneReads{};
-            if (tileOit) {
-                std::array<bool, 256> seen{};
-                for (size_t index = 0; index < seed.laneRegisters.size(); ++index) {
-                    const auto reg = seed.laneRegisters[index];
-                    if (reg == UINT32_MAX) continue;
-                    const auto binding = std::ranges::find_if(desc.bindings, [reg](const auto& candidate) {
-                        return candidate.type == 1 && candidate.reg == reg;
-                    });
-                    if (reg >= seen.size() || seen[reg] || binding == desc.bindings.end())
-                        return mcdr::err("oit.tile.ia", "Invalid lane-local SRV");
-                    seen[reg] = true;
-                    seed.laneBindingSlots[index] = static_cast<uint32_t>(binding - desc.bindings.begin());
-                }
-                if (std::ranges::any_of(seen, [](bool used) { return used; })) {
-                    D3D12_DESCRIPTOR_HEAP_DESC heap{};
-                    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-                    heap.NumDescriptors = 1;
-                    if (FAILED(gCtx.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&seed.lanePlaceholderHeap))))
-                        return mcdr::err("oit.tile.ia", "Lane descriptor allocation failed");
-                    seed.lanePlaceholder.kind = Dx12Object::Kind::TextureView;
-                    seed.lanePlaceholder.cpuHandle = seed.lanePlaceholderHeap->GetCPUDescriptorHandleForHeapStart();
-                    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-                    view.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-                    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    view.Texture2D.MipLevels = 1;
-                    gCtx.device->CreateShaderResourceView(nullptr, &view, seed.lanePlaceholder.cpuHandle);
-                }
-                laneReads.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-                laneReads.NumDescriptors = static_cast<UINT>(seed.laneRegisters.size());
-                laneReads.RegisterSpace = 3;
-                D3D12_ROOT_PARAMETER table{};
-                table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-                table.DescriptorTable = {1, &laneReads};
-                table.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-                seed.laneDescriptorParam = static_cast<UINT>(params.size());
-                params.push_back(table);
-            }
-            for (const auto& element : inputLayout)
-                seed.vertexStepRates[element.InputSlot] = element.InstanceDataStepRate;
-            constexpr std::string_view instanceBatchContract = "#define MCDR_TILE_IA_INSTANCE_BATCH_V1 1\n";
-            seed.instanceTileBatch = tileOit && desc.opaqueSeed.vertex.starts_with(instanceBatchContract) &&
-                desc.opaqueSeed.fragment.starts_with(instanceBatchContract) &&
-                std::ranges::all_of(inputLayout, [](const auto& element) {
-                    return element.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA &&
-                        element.InstanceDataStepRate == 0;
-                });
-            seed.drawParam = static_cast<UINT>(params.size());
-            D3D12_ROOT_PARAMETER draw{};
-            draw.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            draw.Constants = {0, 3, 4};
-            draw.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            params.push_back(draw);
-            seed.batchParam = static_cast<UINT>(params.size());
-            D3D12_ROOT_PARAMETER batch{};
-            batch.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-            batch.Descriptor = {1, 3};
-            batch.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-            params.push_back(batch);
-            rsDesc.NumParameters = static_cast<UINT>(params.size());
-            rsDesc.pParameters = params.data();
-            rsBlob.Reset();
-            rsErr.Reset();
-            if (FAILED(D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rsBlob, &rsErr)) ||
-                FAILED(gCtx.device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                    IID_PPV_ARGS(&seed.root)))) return mcdr::err("opaque.seed.pipeline", "Root signature creation failed");
-            std::vector<uint8_t> tileVertex, tileFragment;
-            if (auto compiled = compileHlslToDxil(std::string(desc.opaqueSeed.vertex), "main", "vs_" + smProfile, tileVertex); !compiled)
-                return std::unexpected(compiled.error());
-            if (auto compiled = compileHlslToDxil(std::string(desc.opaqueSeed.fragment), "main", "ps_" + smProfile, tileFragment); !compiled)
-                return std::unexpected(compiled.error());
-            D3D12_GRAPHICS_PIPELINE_STATE_DESC depthOnly{};
-            depthOnly.pRootSignature = seed.root.Get();
-            depthOnly.VS = {tileVertex.data(), tileVertex.size()};
-            depthOnly.PS = {tileFragment.data(), tileFragment.size()};
-            depthOnly.InputLayout = {inputLayout.data(), static_cast<UINT>(inputLayout.size())};
-            depthOnly.RasterizerState = rs;
-            if (tileOit) {
-                depthOnly.BlendState = blend;
-                depthOnly.NumRenderTargets = static_cast<UINT>(numRT);
-                for (int index = 0; index < desc.colorCount; ++index) {
-                    const auto format = desc.colorTargets[static_cast<size_t>(index)].format;
-                    depthOnly.RTVFormats[index] = format < 0 ? DXGI_FORMAT_UNKNOWN : toDxgiFormat(format);
-                }
-            }
-            depthOnly.DepthStencilState.DepthEnable = TRUE;
-            depthOnly.DepthStencilState.DepthWriteMask = depthWrite;
-            depthOnly.DepthStencilState.DepthFunc = wDepthFunc;
-            depthOnly.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            depthOnly.DSVFormat = DXGI_FORMAT_D32_FLOAT;
-            depthOnly.SampleDesc.Count = 1;
-            depthOnly.SampleMask = UINT_MAX;
-            const auto created = gCtx.device->CreateGraphicsPipelineState(&depthOnly, IID_PPV_ARGS(&seed.pso));
-            if (FAILED(created))
-                return mcdr::err("opaque.seed.pipeline", "Depth PSO creation failed: " + formatBackendResult(created));
-            seed.programGeneration = desc.opaqueSeed.programGeneration;
-        }
-    }
     return static_cast<void*>(pipeline.release());
 }
 
@@ -6554,7 +5219,7 @@ bool growDrawHeap(CommandContext* ctx, UINT required) {
     const UINT needed = ctx->nextDrawSlot + required;
     const UINT current = ctx->resourceDrawHeap ? ctx->resourceDrawCapacity : 0;
     if (ctx->resourceDrawHeap && needed <= current) return true;
-    if (ctx->resourceDrawHeap && ctx->currentPipeline && ctx->currentPipeline->isMesh &&
+    if (ctx->resourceDrawHeap && ctx->nextDrawSlot != 0 && ctx->currentPipeline && ctx->currentPipeline->isMesh &&
         !ctx->currentPipeline->meshVisibleWork) return false;
     const UINT doubled = current > 0 && current <= UINT_MAX / 2 ? current * 2 : 0;
     const UINT capacity = std::max(needed, std::max(256u, doubled));
@@ -6562,10 +5227,12 @@ bool growDrawHeap(CommandContext* ctx, UINT required) {
     desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     desc.NumDescriptors = capacity;
     desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    auto page = std::make_shared<ComPtr<ID3D12DescriptorHeap>>();
-    if (FAILED(gCtx.device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(page->GetAddressOf())))) return false;
-    ctx->recordingLeases[ctx->currentListSlot].push_back(page);
-    ctx->resourceDrawHeap = *page;
+    ComPtr<ID3D12DescriptorHeap> page;
+    if (FAILED(gCtx.device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(page.GetAddressOf())))) return false;
+    if (ctx->resourceDrawHeap) ctx->recordingLeases[ctx->currentListSlot].push_back(
+        std::make_shared<ComPtr<ID3D12DescriptorHeap>>(ctx->resourceDrawHeap));
+    ctx->descriptorHeaps[ctx->currentListSlot].draw = page;
+    ctx->resourceDrawHeap = page;
     ctx->resourceDrawCapacity = capacity;
     ctx->nextDrawSlot = 0;
     ctx->lastSrvSlotOffset = 0;
@@ -6610,15 +5277,34 @@ mcdr::Result<void> mergeGraphicsReads(CommandContext* context,
         }
     }
     for (const auto& range : source) {
-        for (uint32_t subresource = range.firstSubresource;
-             subresource < range.firstSubresource + range.subresourceCount; ++subresource) {
-            auto found = std::find_if(destination.begin(), destination.end(), [&](const auto& existing) {
-                return existing.object->resource.Get() == range.object->resource.Get() &&
-                    existing.firstSubresource == subresource;
+        const auto resource = range.object->resource.Get();
+        if (range.object->kind == Dx12Object::Kind::Buffer) {
+            const auto found = std::ranges::find_if(destination, [&](const auto& existing) {
+                return existing.object->resource.Get() == resource;
             });
-            if (found == destination.end()) destination.push_back({range.object, subresource, 1, range.state});
+            if (found == destination.end()) destination.push_back(range);
             else found->state |= range.state;
+            continue;
         }
+        // Texture bindings all use the combined pixel and non-pixel SRV state.
+        // Keep a complete view contiguous, including overlaps between two views.
+        auto first = range.firstSubresource;
+        auto end = first + range.subresourceCount;
+        for (auto it = destination.begin(); it != destination.end();) {
+            const auto existingEnd = it->firstSubresource + it->subresourceCount;
+            if (it->object->resource.Get() != resource || existingEnd < first || end < it->firstSubresource) {
+                ++it;
+                continue;
+            }
+            if (it->firstSubresource <= first && existingEnd >= end) break;
+            first = std::min(first, it->firstSubresource);
+            end = std::max(end, existingEnd);
+            it = destination.erase(it);
+        }
+        if (std::ranges::none_of(destination, [&](const auto& existing) {
+            return existing.object->resource.Get() == resource && existing.firstSubresource <= first &&
+                existing.firstSubresource + existing.subresourceCount >= end;
+        })) destination.push_back({range.object, first, end - first, range.state});
     }
     return {};
 }
@@ -6694,8 +5380,11 @@ mcdr::Result<void> applyGraphicsRanges(CommandContext* context,
     for (const auto& range : ranges) {
         if (!range.owner) retainObjectForRecording(context, range.object);
         if (range.object->heapType == D3D12_HEAP_TYPE_UPLOAD) continue;
-        if (resourceSubresourceState(context, range.object->resource.Get(), range.firstSubresource,
-            D3D12_RESOURCE_STATE_COMMON) == range.state && range.subresourceCount == 1) continue;
+        const auto split = context->subresourceState.find(range.object->resource.Get());
+        if (split == context->subresourceState.end() || range.subresourceCount == 1) {
+            if (resourceSubresourceState(context, range.object->resource.Get(), range.firstSubresource,
+                D3D12_RESOURCE_STATE_COMMON) == range.state) continue;
+        }
         if (const auto result = transitionResourceRange(context, range.object->resource.Get(),
             range.firstSubresource, range.subresourceCount, D3D12_RESOURCE_STATE_COMMON, range.state); !result) return result;
     }
@@ -6797,17 +5486,6 @@ mcdr::Result<void> collectGraphicsInputs(void* rawContext, bool indexed, void* i
         if (const auto result = mergeGraphicsReads(context, context->graphicsInputRanges, pending); !result)
             return result;
     }
-    if (pipeline->captureHash) {
-        const auto& capture = context->graphicsCapture;
-        if (!capture.lease || capture.contractHash != pipeline->captureHash || capture.generation != pipeline->captureGeneration)
-            return mcdr::err("graphicsInputs", "Capture pipeline has no matching immutable draw lease");
-        for (const auto& range : capture.resources) {
-            for (const auto& attachment : context->activeAttachmentRanges)
-                if (range.object->resource == attachment.object->resource)
-                    return mcdr::err("graphicsInputs", "Capture resources alias a raster attachment");
-            context->graphicsInputRanges.push_back(range);
-        }
-    }
     return {};
 }
 
@@ -6826,81 +5504,7 @@ mcdr::Result<void> applyGraphicsInputReads(void* rawContext) {
     if (!context || !context->listOpen || !context->commandList) {
         return mcdr::err("graphicsInputs", "graphics input reads require an open recording");
     }
-    if (prepareSampledRenderPassWrites(context) != SampledTextureContentStatus::Ready)
-        return mcdr::err("graphicsInputs", "sampled render attachment write ordering failed");
     if (const auto result = applyGraphicsRanges(context, context->graphicsInputRanges); !result) return result;
-    return applyGraphicsCapture(rawContext);
-}
-
-void restoreGraphicsCaptureRate(void* rawContext) {
-    auto* context = static_cast<CommandContext*>(rawContext);
-    if (!context || !context->listOpen || !context->commandList) return;
-    auto& saved=context->captureShadingRate;
-    if (!saved.commandList || saved.recording!=context->commandList) return;
-    if (gCtx.caps.shadingRateImageSupported())
-        setCommandShadingRateImage(context,saved.commandList.Get(),saved.image);
-    saved.commandList->RSSetShadingRate(saved.rate,saved.combiners);
-    context->recordedShadingRate=saved.rate;
-    context->recordedShadingCombiners[0]=saved.combiners[0];
-    context->recordedShadingCombiners[1]=saved.combiners[1];
-    saved={};
-}
-
-mcdr::Result<void> applyGraphicsCapture(void* rawContext) {
-    auto* context = static_cast<CommandContext*>(rawContext);
-    if (!context || !context->currentPipeline) return mcdr::err("capture.bind", "Missing graphics pipeline");
-    auto* pipeline = context->currentPipeline;
-    if (!pipeline->captureHash) return {};
-    auto& capture = context->graphicsCapture;
-    if (!capture.lease || !capture.remainingDraws || capture.contractHash != pipeline->captureHash || capture.generation != pipeline->captureGeneration)
-        return mcdr::err("capture.bind", "Capture draw lease does not match the selected pipeline");
-    auto* oldHeap = context->resourceDrawHeap.Get();
-    const auto ordinarySrvCount = std::count_if(context->graphicsBindings.begin(), context->graphicsBindings.end(),
-        [](const DrawBinding& binding) { return binding.type != 0; });
-    const uint64_t requiredDescriptors = 14u + static_cast<uint64_t>(ordinarySrvCount);
-    if (requiredDescriptors > UINT_MAX || !growDrawHeap(context, static_cast<UINT>(requiredDescriptors)))
-        return mcdr::err("capture.bind", "Capture and graphics descriptor reservation failed");
-    auto allocated = allocateDrawDescriptors(context, 14);
-    if (!allocated) return std::unexpected(allocated.error());
-    auto range = *allocated;
-    if (oldHeap != context->resourceDrawHeap.Get() && !context->graphicsBindings.empty()) {
-        const auto bindings = context->graphicsBindings;
-        if (const auto restored = pushDescriptors(context, bindings); !restored) return restored;
-    }
-    auto destination = range.cpu;
-    auto source = capture.descriptors;
-    for (UINT index = 0; index != 14; ++index) {
-        gCtx.device->CopyDescriptorsSimple(1, destination, source, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        destination.ptr += gCtx.srvInc;
-        source.ptr += gCtx.srvInc;
-    }
-    context->commandList->SetGraphicsRootConstantBufferView(pipeline->captureParam, capture.constants);
-    context->commandList->SetGraphicsRootDescriptorTable(pipeline->captureParam + 1, range.gpu);
-    auto uav = range.gpu;
-    uav.ptr += static_cast<uint64_t>(gCtx.srvInc) * 11;
-    context->commandList->SetGraphicsRootDescriptorTable(pipeline->captureParam + 2, uav);
-    if (gCtx.caps.shadingRateSupported()) {
-        if (context->captureShadingRate.commandList)
-            return mcdr::err("capture.bind", "A previous capture shading scope is still active");
-        ComPtr<ID3D12GraphicsCommandList5> list;
-        if (FAILED(context->commandList->QueryInterface(IID_PPV_ARGS(&list))))
-            return mcdr::err("capture.bind", "Capture requires a shading-rate-capable command list");
-        auto& saved=context->captureShadingRate;
-        saved.commandList=list;
-        saved.recording=context->commandList;
-        saved.image=context->shadingRateImageBound;
-        saved.rate=context->recordedShadingRate;
-        saved.combiners[0]=context->recordedShadingCombiners[0];
-        saved.combiners[1]=context->recordedShadingCombiners[1];
-        if (gCtx.caps.shadingRateImageSupported())
-            setCommandShadingRateImage(context,list.Get(),nullptr);
-        const D3D12_SHADING_RATE_COMBINER combiners[2] = {D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
-        list->RSSetShadingRate(D3D12_SHADING_RATE_1X1, combiners);
-        context->recordedShadingRate=D3D12_SHADING_RATE_1X1;
-        context->recordedShadingCombiners[0]=combiners[0];
-        context->recordedShadingCombiners[1]=combiners[1];
-    }
-    --capture.remainingDraws;
     return {};
 }
 
@@ -6969,26 +5573,7 @@ mcdr::Result<void> pushDescriptors(CommandContext* ctx, const std::vector<DrawBi
             descriptors = allocated.value();
         }
     }
-    static int pdFrameCount = 0;
-    if (static_cast<int>(ctx->fenceValue) != pdFrameCount) {
-        pdFrameCount = static_cast<int>(ctx->fenceValue);
-        dbgLogDebug("pushDescriptors[%llu]: count=%u firstBuf=%p firstView=%p",
-                    static_cast<unsigned long long>(ctx->fenceValue), count,
-                    (count > 0 ? reinterpret_cast<void*>(bindings[0].buffer) : nullptr),
-                    (count > 0 ? reinterpret_cast<void*>(bindings[0].view) : nullptr));
-        for (UINT j = 0; j < count && j < 8; ++j) {
-            const DrawBinding& bj = bindings[j];
-            const char* tname = bj.type == 0 ? "CBV" : bj.type == 1 ? "SRV" : bj.type == 2 ? "BUF" : "?";
-            dbgLogDebug("pushDesc BIND[%u]: type=%s buf=%p off=%lld len=%lld view=%p heap=%d",
-                        static_cast<unsigned>(j), tname,
-                        reinterpret_cast<void*>(bj.buffer ? bj.buffer : nullptr), bj.offset, bj.length,
-                        reinterpret_cast<void*>(bj.view ? bj.view : nullptr),
-                        (bj.buffer ? bj.buffer->heapType : -1));
-        }
-    }
-    const UINT srvSlotOffset = descriptors.offset;
     if (trackReads) ctx->graphicsBindingTable = srvCount ? descriptors.gpu : D3D12_GPU_DESCRIPTOR_HANDLE{};
-    const SIZE_T base = static_cast<SIZE_T>(drawHeapSlotFor(ctx, srvSlotOffset)) * gCtx.drawInc;
     const D3D12_CPU_DESCRIPTOR_HANDLE cpu = descriptors.cpu;
     UINT cbvIdx = 0;
     UINT srvIdx = 0;
@@ -7014,23 +5599,6 @@ mcdr::Result<void> pushDescriptors(CommandContext* ctx, const std::vector<DrawBi
                                      "pushDescriptors: CBV entry " + std::to_string(i) + " is not 256-byte aligned"
                                      " (buffer offset=" + std::to_string(b.offset) +
                                          "; D3D12 requires the address to be a multiple of 256)");
-                }
-                static UINT64 lastPdFrame = 0;
-                if (ctx->fenceValue != lastPdFrame) {
-                    lastPdFrame = ctx->fenceValue;
-                    dbgLogDebug("pushDesc CBV[%u]: bufGVA=%llx off=%lld rootVA=%llx heap=%d",
-                                static_cast<unsigned>(i),
-                                static_cast<unsigned long long>(b.buffer->resource->GetGPUVirtualAddress()),
-                                b.offset, static_cast<unsigned long long>(va),
-                                static_cast<int>(b.buffer->heapType));
-                    if (i == 0 && count > 1) {
-                        const DrawBinding& b1 = bindings[1];
-                        dbgLogDebug("pushDesc UBO_BIND[1]: bufGVA=%llx off=%lld len=%lld heap=%d",
-                                    b1.buffer ? static_cast<unsigned long long>(
-                                                    b1.buffer->resource->GetGPUVirtualAddress())
-                                              : 0ULL,
-                                    b1.offset, b1.length, (b1.buffer ? b1.buffer->heapType : -1));
-                    }
                 }
                 if (graphics) ctx->commandList->SetGraphicsRootConstantBufferView(cbvIdx, va);
                 else ctx->commandList->SetComputeRootConstantBufferView(cbvIdx, va);
@@ -7069,7 +5637,7 @@ mcdr::Result<void> pushDescriptors(CommandContext* ctx, const std::vector<DrawBi
         }
     }
     if (srvCount > 0 && !reuseSrvTable) {
-        ctx->lastSrvSlotOffset = srvSlotOffset;
+        ctx->lastSrvSlotOffset = descriptors.offset;
         ctx->lastSrvCount = srvCount;
         ctx->lastSrvCbvCount = cbvCount;
         ctx->lastSrvViews.clear();
@@ -7082,14 +5650,6 @@ mcdr::Result<void> pushDescriptors(CommandContext* ctx, const std::vector<DrawBi
     }
     if (srvCount > 0) {
         const D3D12_GPU_DESCRIPTOR_HANDLE gpuRoot = descriptors.gpu;
-        static UINT64 lastGpuFrame = 0;
-        if (ctx->fenceValue != lastGpuFrame) {
-            lastGpuFrame = ctx->fenceValue;
-            dbgLogDebug(
-                "pushDesc SET_ROOT_TABLE[%u]: heapBase=%llx writeBase=%llx slotCount=%u", cbvCount,
-                 static_cast<unsigned long long>(drawHeapFor(ctx)->GetGPUDescriptorHandleForHeapStart().ptr),
-                static_cast<unsigned long long>(base), static_cast<unsigned>(srvCount));
-        }
         if (graphics) ctx->commandList->SetGraphicsRootDescriptorTable(cbvCount, gpuRoot);
         else ctx->commandList->SetComputeRootDescriptorTable(cbvCount, gpuRoot);
     }
@@ -7187,888 +5747,6 @@ long long remainingToEnd(const Dx12Object* buf, long long offset) {
     return buf->size - offset;
 }
 
-}
-
-namespace {
-struct GraphicsCommandRead {
-    ComPtr<ID3D12Resource> resource;
-    std::shared_ptr<void> owner;
-    uint64_t offset = 0, bytes = 0;
-    uint32_t firstSubresource = 0, subresourceCount = 1, state = 0, access = 1;
-    D3D12_SHADER_RESOURCE_VIEW_DESC textureView{};
-    bool hasTextureView = false;
-};
-
-struct GraphicsCommandPacket {
-    mcdr::graphics_recording::PacketFacts facts;
-    bool confirmed = false;
-    GraphicsDrawState state;
-    std::shared_ptr<const void> recordingIdentity;
-    ComPtr<ID3D12Fence> fence;
-    uint64_t submission = 0;
-    ComPtr<ID3D12RootSignature> root;
-    ComPtr<ID3D12PipelineState> pso;
-    ComPtr<ID3D12DescriptorHeap> descriptors;
-    ComPtr<ID3D12DescriptorHeap> colorDescriptors, depthDescriptors;
-    ComPtr<ID3D12CommandSignature> commandSignature;
-    std::shared_ptr<void> pipelineOwner, captureOwner, routeOwner;
-    std::shared_ptr<const void> laneProjection;
-    std::weak_ptr<void> observerOwner;
-    const void* depthWriteTarget = nullptr;
-    int (*confirm)(void*, void*, const void*) = nullptr;
-    std::shared_ptr<mcdr::oit_budget::Reservation> budget;
-    std::vector<DrawBinding> bindings;
-    std::vector<DrawBinding> contentBindings;
-    std::shared_ptr<const void> opaqueSeedBuffers;
-    mcdr::graphics_recording::Command opaqueSeedDraw;
-    uint64_t opaqueSeedProgramGeneration = 0;
-    std::vector<std::shared_ptr<const void>> sampledReads;
-    std::vector<std::unique_ptr<Dx12Object>> frozenBuffers;
-    std::vector<std::shared_ptr<mcdr::oit_budget::Reservation>> contentBudgets;
-    std::vector<GraphicsCommandRead> reads;
-    std::vector<GraphicsResourceRange> attachments;
-    std::vector<std::shared_ptr<void>> objectOwners;
-    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> renderTargets;
-    std::array<const Dx12Object*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> colorObjects{};
-    D3D12_CPU_DESCRIPTOR_HANDLE depthTarget{};
-    D3D12_VERTEX_BUFFER_VIEW vertices[16]{};
-    D3D12_INDEX_BUFFER_VIEW indices{};
-    std::array<UINT, 16> vertexStrides{};
-    std::vector<uint8_t> bindingTypes;
-    D3D12_GPU_VIRTUAL_ADDRESS captureConstants = 0, meshGlobals = 0;
-    D3D12_CPU_DESCRIPTOR_HANDLE captureDescriptors{};
-    D3D12_GPU_DESCRIPTOR_HANDLE meshGeometry{};
-    D3D12_GPU_DESCRIPTOR_HANDLE bindingTable{};
-    uint64_t shaderContract = 0, shaderGeneration = 0, pipelineGeneration = 0;
-    int topology = 0;
-    UINT pushConstantParam = UINT_MAX, geometryParam = 0, segmentParam = 0;
-    D3D12_SHADING_RATE shadingRate = D3D12_SHADING_RATE_1X1;
-    D3D12_SHADING_RATE_COMBINER shadingCombiners[2]{};
-    ~GraphicsCommandPacket() {
-        for (const auto& read : sampledReads) if (read) cancelSampledTextureContent(read);
-    }
-};
-
-mcdr::Result<void> freezeGraphicsCommandContent(CommandContext* context,
-    GraphicsCommandPacket& packet, uint64_t budgetLimit) {
-    using mcdr::graphics_recording::CommandFamily;
-    using mcdr::graphics_recording::ContentState;
-    packet.facts.content = ContentState::Unsupported;
-    if (packet.facts.command.family != CommandFamily::Draw || context->currentPipeline->isMesh ||
-        !context->currentPipeline->vertexStrides.empty() || context->currentPipeline->captureHash ||
-        context->shadingRateImageBound) return {};
-    for (const auto& binding : packet.bindings) {
-        if (binding.type == 1) continue;
-        if (binding.type != 0 && binding.type != 2) return {};
-        const auto* buffer = binding.buffer;
-        if (!buffer || !buffer->resource || buffer->kind != Dx12Object::Kind::Buffer ||
-            (buffer->heapType != D3D12_HEAP_TYPE_UPLOAD && buffer->heapType != D3D12_HEAP_TYPE_DEFAULT) ||
-            binding.offset < 0 || binding.length <= 0 || binding.offset > buffer->size ||
-            binding.length > buffer->size - binding.offset ||
-            uint64_t(binding.length) > UINT64_MAX - 255u || uint64_t(binding.length) > SIZE_MAX) return {};
-    }
-    packet.contentBindings = packet.bindings;
-    packet.sampledReads.resize(packet.bindings.size());
-    packet.frozenBuffers.reserve(packet.bindings.size());
-    packet.contentBudgets.reserve(packet.bindings.size());
-    for (size_t index = 0; index < packet.bindings.size(); ++index) {
-        const auto& source = packet.bindings[index];
-        if (source.type == 1) {
-            auto captured = captureSampledTextureContent(context, source.view, budgetLimit);
-            if (captured.status != SampledTextureContentStatus::Ready) {
-                for (const auto& read : packet.sampledReads) if (read) cancelSampledTextureContent(read);
-                packet.sampledReads.clear();
-                packet.contentBindings.clear();
-                if (captured.status == SampledTextureContentStatus::BudgetExceeded ||
-                    captured.status == SampledTextureContentStatus::RecordingFailed)
-                    return mcdr::err("graphics.content", "Sampled content capture failed or exceeded its budget");
-                return {};
-            }
-            packet.sampledReads[index] = std::move(captured.lease);
-            continue;
-        }
-        auto object = std::make_unique<Dx12Object>();
-        D3D12_RESOURCE_DESC description{};
-        description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        description.Width = (uint64_t(source.length) + 255u) & ~255ull;
-        description.Height = 1;
-        description.DepthOrArraySize = 1;
-        description.MipLevels = 1;
-        description.SampleDesc.Count = 1;
-        description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        const auto allocation = gCtx.device->GetResourceAllocationInfo(0, 1, &description);
-        if (!allocation.SizeInBytes || allocation.SizeInBytes == UINT64_MAX)
-            return mcdr::err("graphics.content", "Frozen buffer allocation size is invalid");
-        auto budget = mcdr::oit_budget::reserve(allocation.SizeInBytes, budgetLimit);
-        if (!budget) return mcdr::err("graphics.content", "Frozen buffer budget exceeded");
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = source.buffer->heapType;
-        const auto state = heap.Type == D3D12_HEAP_TYPE_UPLOAD ? D3D12_RESOURCE_STATE_GENERIC_READ
-            : D3D12_RESOURCE_STATE_COPY_DEST;
-        if (FAILED(gCtx.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &description,
-                state, nullptr, IID_PPV_ARGS(&object->resource))))
-            return mcdr::err("graphics.content", "Frozen buffer allocation failed");
-        object->kind = Dx12Object::Kind::Buffer;
-        object->heapType = heap.Type;
-        object->size = source.length;
-        if (heap.Type == D3D12_HEAP_TYPE_UPLOAD) {
-            void* mappedSource = source.buffer->mappedPtr;
-            bool unmapSource = false;
-            if (!mappedSource) {
-                if (FAILED(source.buffer->resource->Map(0, nullptr, &mappedSource)))
-                    return mcdr::err("graphics.content", "Source upload mapping failed");
-                unmapSource = true;
-            }
-            void* mappedDestination = nullptr;
-            const D3D12_RANGE noRead{0, 0};
-            const auto mapped = object->resource->Map(0, &noRead, &mappedDestination);
-            if (FAILED(mapped)) {
-                if (unmapSource) source.buffer->resource->Unmap(0, nullptr);
-                return mcdr::err("graphics.content", "Frozen upload mapping failed");
-            }
-            std::memcpy(mappedDestination, static_cast<const std::byte*>(mappedSource) + source.offset,
-                static_cast<size_t>(source.length));
-            object->resource->Unmap(0, nullptr);
-            if (unmapSource) source.buffer->resource->Unmap(0, nullptr);
-        }
-        auto& destination = packet.contentBindings[index];
-        destination.buffer = object.get();
-        destination.offset = 0;
-        packet.contentBudgets.push_back(std::move(budget));
-        packet.frozenBuffers.push_back(std::move(object));
-    }
-    for (size_t index = 0; index < packet.bindings.size(); ++index) {
-        const auto& source = packet.bindings[index];
-        if (source.type == 1 || source.buffer->heapType == D3D12_HEAP_TYPE_UPLOAD) continue;
-        const auto& destination = packet.contentBindings[index];
-        const auto previous = resourceSubresourceState(context, source.buffer->resource.Get(), 0,
-            D3D12_RESOURCE_STATE_COMMON);
-        if (const auto result = transitionResourceRange(context, source.buffer->resource.Get(), 0, 1,
-                previous, D3D12_RESOURCE_STATE_COPY_SOURCE); !result) return result;
-        context->commandList->CopyBufferRegion(destination.buffer->resource.Get(), 0,
-            source.buffer->resource.Get(), static_cast<uint64_t>(source.offset), static_cast<uint64_t>(source.length));
-        if (const auto result = transitionResourceRange(context, destination.buffer->resource.Get(), 0, 1,
-                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON); !result) return result;
-        if (const auto result = transitionResourceRange(context, source.buffer->resource.Get(), 0, 1,
-                D3D12_RESOURCE_STATE_COPY_SOURCE, previous); !result) return result;
-    }
-    packet.facts.content = ContentState::Frozen;
-    return {};
-}
-
-mcdr::Result<void> freezeTileDraw(CommandContext* context, GraphicsCommandPacket& packet,
-    uint64_t budgetLimit, mcdr::graphics_recording::TileDrawScope scope) {
-    using mcdr::graphics_recording::CommandFamily;
-    using mcdr::graphics_recording::ContentState;
-    auto* pipeline = static_cast<Dx12Pipeline*>(packet.pipelineOwner.get());
-    if (!pipeline->tileRoute) return {};
-    auto& route = *pipeline->tileRoute;
-    const uint32_t stage = scope == mcdr::graphics_recording::TileDrawScope::Seed
-        ? UINT32_MAX : static_cast<uint32_t>(scope);
-    auto draw = packet.facts.command;
-    const bool indexed = draw.family == CommandFamily::DrawIndexed;
-    packet.facts.content = ContentState::Unsupported;
-    static thread_local std::unordered_set<const Dx12Pipeline*> reportedTileInputs;
-    const auto explain = [&](const char* reason) -> mcdr::Result<void> {
-        if (reportedTileInputs.insert(pipeline).second)
-            dbgLogDebug("OIT tile draw input: %s (%u, %u)", reason,
-                static_cast<uint32_t>(scope), static_cast<uint32_t>(draw.family));
-        return {};
-    };
-    if ((draw.family != CommandFamily::Draw && !indexed) || !route.pso || route.tileStage != stage ||
-        route.programGeneration != context->frameProgramGeneration || packet.pso != pipeline->withDepth ||
-        packet.bindings.size() < route.bindingCount ||
-        !packet.state.viewportValid || !packet.state.scissorValid ||
-        (pipeline->pushConstantBytes &&
-            (!packet.state.pushConstantsValid || packet.state.pushRoot != pipeline->rootSignature.Get() ||
-                packet.state.pushConstantBytes != pipeline->pushConstantBytes))) {
-        if (reportedTileInputs.insert(pipeline).second)
-            dbgLogDebug("OIT tile state: stage=%u/%u generation=%llu/%llu depth=%d bindings=%zu/%u vp=%d sc=%d pc=%d",
-                route.tileStage, stage, route.programGeneration, context->frameProgramGeneration,
-                packet.pso == pipeline->withDepth, packet.bindings.size(), route.bindingCount,
-                packet.state.viewportValid, packet.state.scissorValid, packet.state.pushConstantsValid);
-        return {};
-    }
-    packet.opaqueSeedProgramGeneration = route.programGeneration;
-    const auto bindings = std::span(packet.bindings).first(route.bindingCount);
-    std::vector<PacketContentRange> ranges;
-    ranges.reserve(pipeline->vertexStrides.size() + indexed + bindings.size());
-    const auto appendBuffer = [&](Dx12Object* buffer, uint64_t offset, uint64_t length,
-                                  D3D12_RESOURCE_STATES state) {
-        if (!buffer || !buffer->resource || buffer->kind != Dx12Object::Kind::Buffer ||
-            (buffer->heapType != D3D12_HEAP_TYPE_DEFAULT && buffer->heapType != D3D12_HEAP_TYPE_UPLOAD) ||
-            buffer->size <= 0 || !length || offset > uint64_t(buffer->size) ||
-            length > uint64_t(buffer->size) - offset) return false;
-        const bool upload = buffer->heapType == D3D12_HEAP_TYPE_UPLOAD;
-        ranges.push_back({buffer->resource, 0, 1, offset, length, upload,
-            static_cast<uint32_t>(upload ? D3D12_RESOURCE_STATE_GENERIC_READ : state), buffer});
-        return true;
-    };
-    for (const auto& [slot, stride] : pipeline->vertexStrides) {
-        auto* buffer = context->graphicsVertexBuffers[slot];
-        const auto& view = packet.vertices[slot];
-        if (!stride || !view.SizeInBytes || stride != view.StrideInBytes) return explain("vertex stride");
-        const auto stepRate = route.vertexStepRates[static_cast<size_t>(slot)];
-        uint64_t firstByte = 0;
-        uint64_t bytes = view.SizeInBytes;
-        if (stepRate) {
-            const uint64_t lastElement = uint64_t(draw.firstInstance) + (draw.instanceCount - 1) / stepRate;
-            if (lastElement >= bytes / stride) return explain("instance range");
-            bytes = (lastElement + 1) * stride;
-        } else if (!indexed) {
-            if (uint64_t(draw.firstVertexOrIndex) + draw.count > bytes / stride) return explain("vertex range");
-            firstByte = uint64_t(draw.firstVertexOrIndex) * stride;
-            bytes = uint64_t(draw.count) * stride;
-        } else if (!context->graphicsVertexSlices[static_cast<size_t>(slot)]) {
-            return explain("missing vertex range");
-        }
-        const auto offset = view.BufferLocation - buffer->resource->GetGPUVirtualAddress();
-        if (!appendBuffer(buffer, offset + firstByte, bytes, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
-            return explain("vertex buffer");
-    }
-    if (indexed) {
-        auto* buffer = context->graphicsIndexBuffer;
-        const auto& view = packet.indices;
-        const uint32_t stride = view.Format == DXGI_FORMAT_R32_UINT ? 4 : 2;
-        if (uint64_t(draw.firstVertexOrIndex) + draw.count > view.SizeInBytes / stride) return explain("index range");
-        const auto offset = view.BufferLocation - buffer->resource->GetGPUVirtualAddress();
-        if (!appendBuffer(buffer, offset + uint64_t(draw.firstVertexOrIndex) * stride,
-                uint64_t(draw.count) * stride, D3D12_RESOURCE_STATE_INDEX_BUFFER)) return explain("index buffer");
-    }
-    for (const auto& binding : bindings) {
-        if (binding.type == 1) continue;
-        if (binding.offset < 0 || binding.length <= 0 ||
-            (binding.type != 0 && binding.type != 2) ||
-            (binding.type == 0 && binding.offset % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT != 0))
-            return explain("shader buffer binding");
-        const auto state = binding.type == 0 ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            : D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
-        if (!appendBuffer(binding.buffer, static_cast<uint64_t>(binding.offset),
-                         static_cast<uint64_t>(binding.length), state)) return explain("shader buffer range");
-    }
-    packet.sampledReads.resize(bindings.size());
-    for (size_t i = 0; i < bindings.size(); ++i) {
-        if (bindings[i].type != 1 || std::ranges::contains(route.laneBindingSlots, i)) continue;
-        auto captured = captureSampledTextureContent(context, bindings[i].view, budgetLimit);
-        if (captured.status != SampledTextureContentStatus::Ready) {
-            for (const auto& read : packet.sampledReads) cancelSampledTextureContent(read);
-            if (captured.status == SampledTextureContentStatus::RecordingFailed)
-                return mcdr::err("opaque.seed.content", "Sampled input capture failed during recording");
-            if (reportedTileInputs.insert(pipeline).second)
-                dbgLogDebug("OIT sampled input: stage=%u slot=%zu status=%u", stage, i,
-                    static_cast<uint32_t>(captured.status));
-            return {};
-        }
-        packet.sampledReads[i] = std::move(captured.lease);
-    }
-    if (!ranges.empty()) {
-        packet.opaqueSeedBuffers = retainPacketContent(context, ranges.data(), static_cast<uint32_t>(ranges.size()),
-            budgetLimit);
-        if (packetContentStatus(context, packet.opaqueSeedBuffers) != PacketContentStatus::Frozen) {
-            for (const auto& read : packet.sampledReads) cancelSampledTextureContent(read);
-            if (context->recordingFailed.load() || context->submissionFailed.load())
-                return mcdr::err("opaque.seed.content", "Buffer capture failed during recording");
-            packet.opaqueSeedBuffers.reset();
-            return explain("buffer content");
-        }
-    }
-    packet.contentBindings.assign(bindings.begin(), bindings.end());
-    for (const auto slot : route.laneBindingSlots)
-        if (slot != UINT32_MAX) packet.contentBindings[slot].view = &route.lanePlaceholder;
-    if (const auto content = std::static_pointer_cast<const PacketContentLease>(packet.opaqueSeedBuffers)) {
-        auto input = content->frozenReads.begin();
-        for (const auto& [slot, stride] : pipeline->vertexStrides) {
-            auto& view = packet.vertices[slot];
-            view.BufferLocation = input->resource->GetGPUVirtualAddress() + input->byteOffset;
-            view.SizeInBytes = static_cast<UINT>(input->byteLength);
-            ++input;
-        }
-        if (indexed) {
-            packet.indices.BufferLocation = input->resource->GetGPUVirtualAddress() + input->byteOffset;
-            packet.indices.SizeInBytes = static_cast<UINT>(input->byteLength);
-            ++input;
-        }
-        for (auto& binding : packet.contentBindings) {
-            if (binding.type == 1) continue;
-            binding.buffer = input->object;
-            binding.offset = static_cast<long long>(input->byteOffset);
-            ++input;
-        }
-    }
-    if (indexed || !pipeline->vertexStrides.empty()) draw.firstVertexOrIndex = 0;
-    packet.opaqueSeedDraw = draw;
-    packet.facts.content = ContentState::Frozen;
-    return {};
-}
-
-mcdr::Result<std::shared_ptr<GraphicsCommandPacket>> prepareGraphicsCommand(CommandContext* context,
-    const mcdr::graphics_recording::Command& command, const DrawBinding* meshBindings = nullptr,
-    uint32_t meshBindingCount = 0, D3D12_GPU_DESCRIPTOR_HANDLE meshGeometry = {},
-    D3D12_GPU_VIRTUAL_ADDRESS meshGlobals = 0,
-    const mcdr::graphics_recording::AdapterFacts& adapter = {}) {
-    using mcdr::graphics_recording::CommandFamily;
-    const auto observer = context->graphicsCommandObserver;
-    if (!observer.prepare) return std::shared_ptr<GraphicsCommandPacket>{};
-    if (observer.depthWriteTarget &&
-        (observer.depthWriteTarget != context->activeDepthTarget || !context->graphicsHasDepth ||
-            !context->currentPipeline || !context->currentPipeline->depthWrite))
-        return std::shared_ptr<GraphicsCommandPacket>{};
-    auto owner = observer.owner.lock();
-    if (!owner || !observer.confirm || !observer.complete || !context->recordingIdentity || !context->fence ||
-        context->submissionFailed.load() || context->recordingFailed.load() ||
-        !context->currentPipeline || !context->cachedPso)
-        return mcdr::err("graphics.record", "Graphics command observer or recording is stale");
-    const bool indexed = command.family == CommandFamily::DrawIndexed || command.family == CommandFamily::DrawIndexedIndirect;
-    if (const auto result = collectGraphicsInputs(context, indexed, command.indirectBuffer); !result)
-        return std::unexpected(result.error());
-    auto* pipeline = context->currentPipeline;
-    const uint64_t bindingCount = context->graphicsBindings.size() + meshBindingCount;
-    const uint64_t readCapacity = context->graphicsInputRanges.size() + bindingCount + 18;
-    const uint64_t ownerCapacity = bindingCount + readCapacity + context->activeAttachmentRanges.size() + 20;
-    const uint64_t budgetBytes = sizeof(GraphicsCommandPacket) + 512 +
-        bindingCount * (2 * sizeof(DrawBinding) + sizeof(std::shared_ptr<const void>) +
-            sizeof(std::unique_ptr<Dx12Object>) + sizeof(std::shared_ptr<mcdr::oit_budget::Reservation>) + sizeof(Dx12Object)) +
-        readCapacity * sizeof(GraphicsCommandRead) +
-        pipeline->graphicsBindingTypes.size() * sizeof(uint8_t) +
-        ownerCapacity * (sizeof(std::shared_ptr<void>) + 128) +
-        context->activeAttachmentRanges.size() * sizeof(GraphicsResourceRange) +
-        (context->activePassRtvs.size() + 2) * sizeof(D3D12_CPU_DESCRIPTOR_HANDLE);
-    auto budget = mcdr::oit_budget::reserve(budgetBytes, observer.totalBudgetBytes);
-    if (!budget) {
-        if (!observer.budgetExceeded) return mcdr::err("graphics.record", "Graphics command packet budget exceeded");
-        observer.budgetExceeded(owner.get(), context);
-        return std::shared_ptr<GraphicsCommandPacket>{};
-    }
-    auto packet = std::make_shared<GraphicsCommandPacket>();
-    packet->budget = std::move(budget);
-    packet->reads.reserve(static_cast<size_t>(readCapacity));
-    packet->objectOwners.reserve(static_cast<size_t>(ownerCapacity));
-    packet->bindings.reserve(static_cast<size_t>(bindingCount));
-    packet->attachments.reserve(context->activeAttachmentRanges.size());
-    packet->renderTargets.reserve(context->activePassRtvs.size() + 2);
-    packet->bindings.assign(context->graphicsBindings.begin(), context->graphicsBindings.end());
-    for (uint32_t index = 0; index < meshBindingCount; ++index) packet->bindings.push_back(meshBindings[index]);
-    packet->state = context->graphicsDrawState;
-    packet->recordingIdentity = context->recordingIdentity;
-    packet->fence = context->fence;
-    packet->submission = context->fenceValue + 1;
-    packet->root = pipeline->rootSignature;
-    packet->pso = context->cachedPso;
-    packet->descriptors = drawHeapFor(context);
-    packet->colorDescriptors = gCtx.frameRtvHeap;
-    packet->depthDescriptors = gCtx.dsvHeap;
-    packet->bindingTable = context->graphicsBindingTable;
-    packet->captureOwner = context->graphicsCapture.lease;
-    packet->routeOwner = pipeline->terrainTileRoute;
-    packet->observerOwner = observer.owner;
-    packet->depthWriteTarget = observer.depthWriteTarget;
-    packet->confirm = observer.confirm;
-    packet->captureConstants = context->graphicsCapture.constants;
-    packet->captureDescriptors = context->graphicsCapture.descriptors;
-    packet->meshGeometry = meshGeometry;
-    packet->meshGlobals = meshGlobals;
-    packet->shaderContract = pipeline->captureHash;
-    packet->shaderGeneration = pipeline->captureGeneration;
-    packet->pipelineGeneration = pipeline->shaderGeneration;
-    packet->pushConstantParam = pipeline->pushConstantParam;
-    packet->geometryParam = pipeline->geometryParam;
-    packet->segmentParam = pipeline->segmentParam;
-    packet->topology = pipeline->topology;
-    packet->bindingTypes = pipeline->graphicsBindingTypes;
-    for (const auto& input : pipeline->vertexStrides)
-        if (input.first >= 0 && input.first < 16)
-            packet->vertexStrides[static_cast<size_t>(input.first)] = input.second;
-    packet->shadingRate = context->recordedShadingRate;
-    std::copy_n(context->recordedShadingCombiners, 2, packet->shadingCombiners);
-    std::copy_n(context->graphicsVertexViews, 16, packet->vertices);
-    packet->indices = context->graphicsIndexView;
-    if (pipeline->colorTargetCount != 0) {
-        packet->renderTargets = context->activePassRtvs;
-        if (context->additionalColorTarget) packet->renderTargets.push_back(context->additionalColorRtv);
-        if (context->rasterMotionSelected) packet->renderTargets.push_back(context->activeMotionRtv);
-        std::copy_n(context->activeColorTargets.begin(),
-            std::min(context->activeColorTargets.size(), packet->colorObjects.size()), packet->colorObjects.begin());
-    }
-    packet->depthTarget = context->activePassDsv;
-    pipeline->lifetimeReferences.fetch_add(1, std::memory_order_relaxed);
-    packet->pipelineOwner = std::shared_ptr<void>(pipeline, [](void* retained) {
-        destroyPipeline(static_cast<Dx12Pipeline*>(retained));
-    });
-    for (const auto& range : context->graphicsInputRanges) {
-        GraphicsCommandRead read;
-        read.resource = range.object->resource;
-        read.owner = range.owner ? range.owner : retainObjectLease(range.object);
-        read.firstSubresource = range.firstSubresource;
-        read.subresourceCount = range.subresourceCount;
-        read.state = range.state;
-        read.access = range.access;
-        packet->reads.push_back(std::move(read));
-    }
-    for (const auto& binding : packet->bindings) {
-        auto* object = binding.type == 1 ? binding.view : binding.buffer;
-        if (!object || (binding.type == 1 && !object->sourceTexture))
-            return mcdr::err("graphics.record", "Graphics command binding is invalid");
-        packet->objectOwners.push_back(retainObjectLease(object));
-        GraphicsCommandRead read;
-        if (binding.type == 1) {
-            read.resource = object->sourceTexture->resource;
-            read.textureView = object->srvDesc;
-            read.hasTextureView = object->hasSrvDesc;
-        } else {
-            if (binding.offset < 0 || binding.length < 0 || binding.offset > object->size ||
-                binding.length > object->size - binding.offset)
-                return mcdr::err("graphics.record", "Graphics command buffer range is invalid");
-            read.resource = object->resource;
-            read.offset = static_cast<uint64_t>(binding.offset);
-            read.bytes = static_cast<uint64_t>(binding.length ? binding.length : object->size - binding.offset);
-        }
-        packet->reads.push_back(std::move(read));
-    }
-    if (!pipeline->isMesh) {
-        for (const auto& input : pipeline->vertexStrides) {
-            const auto slot = input.first;
-            auto* buffer = context->graphicsVertexBuffers[slot];
-            GraphicsCommandRead read;
-            read.resource = buffer->resource;
-            read.offset = packet->vertices[slot].BufferLocation - buffer->resource->GetGPUVirtualAddress();
-            read.bytes = packet->vertices[slot].SizeInBytes;
-            packet->reads.push_back(std::move(read));
-        }
-        if (indexed) {
-            auto* buffer = context->graphicsIndexBuffer;
-            GraphicsCommandRead read;
-            read.resource = buffer->resource;
-            read.offset = packet->indices.BufferLocation - buffer->resource->GetGPUVirtualAddress();
-            read.bytes = packet->indices.SizeInBytes;
-            packet->reads.push_back(std::move(read));
-        }
-    }
-    if (command.indirectBuffer) {
-        auto* buffer = static_cast<Dx12Object*>(command.indirectBuffer);
-        GraphicsCommandRead read;
-        read.resource = buffer->resource;
-        read.offset = command.indirectOffset;
-        read.bytes = uint64_t(command.count) * (indexed ? sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) : sizeof(D3D12_DRAW_ARGUMENTS));
-        if (read.offset > static_cast<uint64_t>(buffer->size) || read.bytes > static_cast<uint64_t>(buffer->size) - read.offset)
-            return mcdr::err("graphics.record", "Graphics indirect command range is invalid");
-        packet->reads.push_back(std::move(read));
-        packet->commandSignature = indexed ? gCtx.cmdSigIndexed : gCtx.cmdSigNonIndexed;
-    }
-    packet->attachments = context->activeAttachmentRanges;
-    for (auto& attachment : packet->attachments)
-        if (!attachment.owner) attachment.owner = retainObjectLease(attachment.object);
-    for (auto* buffer : context->graphicsVertexBuffers)
-        if (buffer) packet->objectOwners.push_back(retainObjectLease(buffer));
-    if (context->graphicsIndexBuffer) packet->objectOwners.push_back(retainObjectLease(context->graphicsIndexBuffer));
-    if (context->shadingRateImageBound) packet->objectOwners.push_back(retainObjectLease(context->shadingRateImageBound));
-    static std::atomic<uint64_t> nextIdentity{1};
-    auto identity = nextIdentity.load(std::memory_order_relaxed);
-    do {
-        if (identity == UINT64_MAX) return mcdr::err("graphics.record", "Graphics command packet identity exhausted");
-    } while (!nextIdentity.compare_exchange_weak(identity, identity + 1, std::memory_order_relaxed));
-    packet->facts.command = command;
-    packet->facts.adapterFacts = adapter;
-    packet->facts.adapter = adapter.state;
-    packet->facts.pipelineIdentity = reinterpret_cast<uintptr_t>(pipeline);
-    packet->facts.packetIdentity = identity;
-    packet->facts.readSetIdentity = identity;
-    packet->facts.empty = command.family == CommandFamily::Mesh
-        ? command.meshGroups[0] == 0 || command.meshGroups[1] == 0 || command.meshGroups[2] == 0
-        : command.count == 0 || ((command.family == CommandFamily::Draw || command.family == CommandFamily::DrawIndexed) && command.instanceCount == 0);
-    auto& leases = context->recordingLeases[context->currentListSlot];
-    leases.reserve(leases.size() + 1);
-    leases.push_back(packet);
-    const auto& operation = pipeline->oitLaneOperation;
-    if (operation.kind == MCDR_OIT_LANE_BOUNDS_CULL && !packet->facts.empty &&
-        operation.projectionBinding < packet->bindings.size()) {
-        constexpr uint64_t projectionBytes = 64;
-        const auto& binding = packet->bindings[operation.projectionBinding];
-        auto* buffer = binding.buffer;
-        if (binding.type == 0 && buffer && buffer->resource && binding.offset >= 0 &&
-            binding.offset <= buffer->size && buffer->size - binding.offset >= projectionBytes &&
-            (binding.length == 0 || binding.length >= projectionBytes)) {
-            const bool cpuWritable = buffer->heapType == D3D12_HEAP_TYPE_UPLOAD;
-            PacketContentRange range{buffer->resource, 0, 1, static_cast<uint64_t>(binding.offset),
-                projectionBytes, cpuWritable, static_cast<uint32_t>(cpuWritable ? D3D12_RESOURCE_STATE_GENERIC_READ :
-                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER), buffer};
-            packet->laneProjection = retainPacketContent(context, &range, 1);
-            if (context->recordingFailed.load() || context->submissionFailed.load())
-                return mcdr::err("graphics.record", "Lane projection freeze failed during recording");
-        }
-    }
-    if (observer.contentPolicy == mcdr::graphics_recording::ContentPolicy::FreezeBindings) {
-        if (const auto frozen = freezeGraphicsCommandContent(context, *packet, observer.totalBudgetBytes); !frozen)
-            return std::unexpected(frozen.error());
-    } else if (!packet->facts.empty) {
-        using mcdr::graphics_recording::TileDrawScope;
-        const auto scope = observer.depthWriteTarget ? TileDrawScope::Seed
-            : observer.tileDrawScope ? observer.tileDrawScope(owner.get()) : TileDrawScope::None;
-        if (scope != TileDrawScope::None)
-            if (const auto frozen = freezeTileDraw(context, *packet, observer.totalBudgetBytes, scope); !frozen)
-                return std::unexpected(frozen.error());
-    }
-    if (observer.prepare(owner.get(), context, packet->facts, packet) != 1)
-        return mcdr::err("graphics.record", "Graphics command observer preparation failed");
-    return packet;
-}
-
-}
-
-int bindGraphicsCommandObserver(void* opaqueContext, const mcdr::graphics_recording::Observer& observer) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !context->listOpen || !context->recordingIdentity || context->graphicsCommandObserver.prepare ||
-        !context->commandList || !context->fence ||
-        !observer.prepare || !observer.confirm || !observer.complete || observer.owner.expired() || !observer.totalBudgetBytes ||
-        context->submissionFailed.load() || context->recordingFailed.load()) return -1;
-    context->graphicsCommandObserver = observer;
-    return 1;
-}
-
-void unbindGraphicsCommandObserver(void* opaqueContext) {
-    if (auto* context = static_cast<CommandContext*>(opaqueContext)) context->graphicsCommandObserver = {};
-}
-
-int prepareGraphicsCommandCapture(void* opaqueContext, const mcdr::graphics_recording::Command& command,
-    std::shared_ptr<const void>* output) {
-    return prepareGraphicsCommandCaptureWithInputs(opaqueContext, command, nullptr, 0, {}, 0, {}, output);
-}
-
-int prepareGraphicsCommandCaptureWithInputs(void* opaqueContext, const mcdr::graphics_recording::Command& command,
-    const DrawBinding* bindings, uint32_t bindingCount, D3D12_GPU_DESCRIPTOR_HANDLE geometry,
-    D3D12_GPU_VIRTUAL_ADDRESS globals, const mcdr::graphics_recording::AdapterFacts& adapter,
-    std::shared_ptr<const void>* output) {
-    if (output) output->reset();
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !output || !context->listOpen || !context->commandList || !context->inRenderPass) return -1;
-    try {
-        auto prepared = prepareGraphicsCommand(context, command, bindings, bindingCount, geometry, globals, adapter);
-        if (prepared) {
-            *output = std::move(*prepared);
-            return 1;
-        }
-    } catch (...) {
-        context->recordingFailed.store(true, std::memory_order_release);
-        return -1;
-    }
-    context->recordingFailed.store(true, std::memory_order_release);
-    return -1;
-}
-
-int confirmGraphicsCommandCapture(void* opaqueContext, const std::shared_ptr<const void>& opaquePacket) {
-    if (!opaquePacket) return 1;
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context) return -1;
-    try {
-        auto packet = std::static_pointer_cast<GraphicsCommandPacket>(std::const_pointer_cast<void>(opaquePacket));
-        auto owner = packet->observerOwner.lock();
-        if (owner && packet->confirm && packet->recordingIdentity == context->recordingIdentity &&
-            packet->fence == context->fence && packet->submission == context->fenceValue + 1 &&
-            !context->submissionFailed.load() && !context->recordingFailed.load() &&
-            packet->confirm(owner.get(), context, packet.get()) == 1) {
-            packet->confirmed = true;
-            return 1;
-        }
-    } catch (...) {
-        context->recordingFailed.store(true, std::memory_order_release);
-        return -1;
-    }
-    context->recordingFailed.store(true, std::memory_order_release);
-    return -1;
-}
-
-bool graphicsCommandPacketMatchesObserver(void* opaqueContext, const std::shared_ptr<const void>& opaquePacket,
-    const mcdr::graphics_recording::Observer& observer, uint32_t commandFamily) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !opaquePacket || !context->currentPipeline || !context->cachedPso) return false;
-    const auto& bound = context->graphicsCommandObserver;
-    auto expectedOwner = observer.owner.lock();
-    auto boundOwner = bound.owner.lock();
-    if (!expectedOwner || expectedOwner != boundOwner || bound.prepare != observer.prepare ||
-        bound.confirm != observer.confirm || bound.complete != observer.complete ||
-        bound.totalBudgetBytes != observer.totalBudgetBytes || bound.contentPolicy != observer.contentPolicy ||
-        bound.depthWriteTarget != observer.depthWriteTarget ||
-        bound.budgetExceeded != observer.budgetExceeded) return false;
-    const auto packet = std::static_pointer_cast<const GraphicsCommandPacket>(opaquePacket);
-    auto packetOwner = packet->observerOwner.lock();
-    return packetOwner == expectedOwner && packet->confirm == observer.confirm &&
-        packet->depthWriteTarget == observer.depthWriteTarget &&
-        packet->recordingIdentity == context->recordingIdentity && packet->fence == context->fence &&
-        packet->submission == context->fenceValue + 1 && packet->pso.Get() == context->cachedPso &&
-        packet->pipelineGeneration == context->currentPipeline->shaderGeneration &&
-        packet->facts.pipelineIdentity == reinterpret_cast<uintptr_t>(context->currentPipeline) &&
-        static_cast<uint32_t>(packet->facts.command.family) == commandFamily &&
-        !context->recordingFailed.load(std::memory_order_acquire) &&
-        !context->submissionFailed.load(std::memory_order_acquire);
-}
-
-GraphicsPacketInspection inspectGraphicsCommandPacket(void* opaqueContext,
-    const std::shared_ptr<const void>& opaquePacket) {
-    GraphicsPacketInspection result;
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !opaquePacket || !context->listOpen || !context->commandList ||
-        context->recordingFailed.load(std::memory_order_acquire) ||
-        context->submissionFailed.load(std::memory_order_acquire)) {
-        result.status = context && context->recordingFailed.load(std::memory_order_acquire)
-            ? GraphicsPacketInspectionStatus::RecordingFailed : GraphicsPacketInspectionStatus::StaleRecording;
-        return result;
-    }
-    try {
-        const auto packet = std::static_pointer_cast<const GraphicsCommandPacket>(opaquePacket);
-        if (packet->recordingIdentity != context->recordingIdentity || packet->fence != context->fence ||
-            packet->submission != context->fenceValue + 1) {
-            result.status = GraphicsPacketInspectionStatus::StaleRecording;
-            return result;
-        }
-        result.confirmed = packet->confirmed;
-        result.content = packet->facts.content;
-        result.adapter = packet->facts.adapterFacts;
-        result.depthWrite = packet->pipelineOwner &&
-            static_cast<const Dx12Pipeline*>(packet->pipelineOwner.get())->depthWrite;
-        const auto depthAttachment = std::find_if(packet->attachments.begin(), packet->attachments.end(),
-            [&](const auto& range) {
-                return range.object && range.object->resource && range.firstSubresource == 0 &&
-                    range.subresourceCount == 1 && range.state == D3D12_RESOURCE_STATE_DEPTH_WRITE;
-            });
-        result.depthTargetBound = packet->depthTarget.ptr != 0 && depthAttachment != packet->attachments.end();
-        result.depthObject = result.depthTargetBound ? depthAttachment->object : nullptr;
-        result.routeBound = static_cast<bool>(packet->routeOwner);
-        result.opaqueSeedProgramGeneration = packet->opaqueSeedProgramGeneration;
-        result.pipelineIdentity = packet->facts.pipelineIdentity;
-        result.shaderGeneration = packet->pipelineGeneration;
-        result.commandFamily = static_cast<uint32_t>(packet->facts.command.family);
-        result.depthTarget = packet->depthTarget;
-        result.pso = packet->pso;
-        result.viewport = packet->state.viewport;
-        result.scissor = packet->state.scissor;
-        const auto* pipeline = static_cast<const Dx12Pipeline*>(packet->pipelineOwner.get());
-        if (pipeline && pipeline->tileRoute && packet->opaqueSeedProgramGeneration)
-            result.tileStage = pipeline->tileRoute->tileStage;
-        if (pipeline && pipeline->oitLaneOperation.kind) {
-            result.oitLaneOperation = pipeline->oitLaneOperation;
-            result.laneProjection = packet->laneProjection;
-            const auto& command = packet->facts.command;
-            result.fullScreenTriangle = packet->state.viewportValid && packet->state.scissorValid &&
-                command.family == mcdr::graphics_recording::CommandFamily::Draw &&
-                command.count == 3 && command.instanceCount == 1 &&
-                command.firstVertexOrIndex == 0 && command.firstInstance == 0;
-        }
-        result.status = GraphicsPacketInspectionStatus::Ready;
-        return result;
-    } catch (...) {
-        result.status = GraphicsPacketInspectionStatus::Unsupported;
-        return result;
-    }
-}
-
-void cancelOpaqueSeedPacketCapture(const std::shared_ptr<const void>& opaquePacket) {
-    const auto packet = std::static_pointer_cast<const GraphicsCommandPacket>(opaquePacket);
-    if (!packet || !packet->opaqueSeedProgramGeneration) return;
-    for (const auto& read : packet->sampledReads) cancelSampledTextureContent(read);
-}
-
-bool matchesGraphicsCommandTexture(const std::shared_ptr<const void>& opaquePacket, const void* opaqueTexture,
-    uint32_t subresource, GraphicsCommandTextureBinding binding, uint32_t bindingIndex) {
-    if (!opaquePacket || !opaqueTexture) return false;
-    const auto packet = std::static_pointer_cast<const GraphicsCommandPacket>(opaquePacket);
-    const auto* texture = static_cast<const Dx12Object*>(opaqueTexture);
-    if (!packet->confirmed || !texture->resource || texture->kind != Dx12Object::Kind::Texture)
-        return false;
-    if (binding == GraphicsCommandTextureBinding::Sampled) {
-        if (bindingIndex != UINT32_MAX) {
-            const auto* pipeline = static_cast<const Dx12Pipeline*>(packet->pipelineOwner.get());
-            if (!pipeline || !pipeline->tileRoute || bindingIndex >= pipeline->tileRoute->laneBindingSlots.size())
-                return false;
-            const auto slot = pipeline->tileRoute->laneBindingSlots[bindingIndex];
-            if (slot >= packet->bindings.size()) return false;
-            const auto& source = packet->bindings[slot];
-            const auto* view = source.view;
-            return source.type == 1 && view && view->sourceTexture == texture && view->hasSrvDesc &&
-                view->srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
-                view->srvDesc.Texture2D.PlaneSlice == 0 && view->srvDesc.Texture2D.MostDetailedMip == subresource;
-        }
-        return std::ranges::any_of(packet->reads, [&](const auto& read) {
-            constexpr uint32_t pixelRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            return read.resource == texture->resource && (read.state & pixelRead) != 0 &&
-                read.access == 1 && subresource >= read.firstSubresource &&
-                subresource - read.firstSubresource < read.subresourceCount;
-        });
-    }
-    const auto* pipeline = static_cast<const Dx12Pipeline*>(packet->pipelineOwner.get());
-    if (!pipeline) return false;
-    const bool depth = binding == GraphicsCommandTextureBinding::DepthTarget ||
-        binding == GraphicsCommandTextureBinding::DepthAttachment;
-    if (binding == GraphicsCommandTextureBinding::DepthTarget && !pipeline->depthWrite) return false;
-    if (depth ? !packet->depthTarget.ptr || packet->pso != pipeline->withDepth :
-        !pipeline->colorTargetCount || packet->renderTargets.empty()) return false;
-    if (!depth && bindingIndex != UINT32_MAX &&
-        (bindingIndex >= packet->colorObjects.size() || packet->colorObjects[bindingIndex] != texture))
-        return false;
-    const uint32_t state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
-    return std::ranges::any_of(packet->attachments, [&](const auto& attachment) {
-        return attachment.object == texture && attachment.state == state &&
-            subresource >= attachment.firstSubresource &&
-            subresource - attachment.firstSubresource < attachment.subresourceCount;
-    });
-}
-
-mcdr::Result<GraphicsCommandContentView> resolveGraphicsCommandContent(
-    void* opaqueContext, const std::shared_ptr<const void>& opaquePacket) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context || !opaquePacket || !context->listOpen || !context->commandList ||
-        context->recordingFailed.load(std::memory_order_acquire) ||
-        context->submissionFailed.load(std::memory_order_acquire))
-        return GraphicsCommandContentView{PacketContentStatus::StaleRecording};
-    const auto packet = std::static_pointer_cast<GraphicsCommandPacket>(
-        std::const_pointer_cast<void>(opaquePacket));
-    if (packet->recordingIdentity != context->recordingIdentity || packet->fence != context->fence ||
-        packet->submission != context->fenceValue + 1)
-        return GraphicsCommandContentView{PacketContentStatus::StaleRecording};
-    if (packet->facts.content != mcdr::graphics_recording::ContentState::Frozen)
-        return GraphicsCommandContentView{PacketContentStatus::UnsupportedContent};
-    if (packet->contentBindings.size() != packet->sampledReads.size())
-        return GraphicsCommandContentView{PacketContentStatus::UnsupportedContent};
-    for (size_t index = 0; index < packet->sampledReads.size(); ++index) {
-        if (!packet->sampledReads[index]) continue;
-        const auto resolved = resolveSampledTextureContent(context, packet->sampledReads[index]);
-        if (resolved.status == SampledTextureContentStatus::BudgetExceeded ||
-            resolved.status == SampledTextureContentStatus::RecordingFailed)
-            return mcdr::err("graphics.content", "Frozen sampled content resolution failed or exceeded its budget");
-        if (resolved.status != SampledTextureContentStatus::Ready || !resolved.view)
-            return GraphicsCommandContentView{PacketContentStatus::StaleRecording};
-        packet->contentBindings[index].view = static_cast<Dx12Object*>(resolved.view);
-    }
-    return GraphicsCommandContentView{PacketContentStatus::Frozen,
-        packet->contentBindings.data(), static_cast<uint32_t>(packet->contentBindings.size())};
-}
-
-mcdr::Result<void> recordTileGraphicsPacket(void* opaqueContext, const std::shared_ptr<const void>& opaquePacket,
-    std::span<const D3D12_VIEWPORT> viewports, std::span<const D3D12_RECT> scissors,
-    D3D12_GPU_VIRTUAL_ADDRESS batchConstants, std::span<Dx12Object* const> laneReads) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    const auto packet = std::static_pointer_cast<const GraphicsCommandPacket>(opaquePacket);
-    if (!context || !packet || !packet->confirmed || !packet->opaqueSeedProgramGeneration ||
-        packet->opaqueSeedProgramGeneration != context->frameProgramGeneration ||
-        !batchConstants || batchConstants % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT ||
-        viewports.empty() || viewports.size() > D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE ||
-        scissors.size() != viewports.size())
-        return mcdr::err("oit.tile.ia", "Tile draw state is incomplete");
-    const auto resolved = resolveGraphicsCommandContent(context, opaquePacket);
-    if (!resolved) return std::unexpected(resolved.error());
-    if (resolved->status != PacketContentStatus::Frozen)
-        return mcdr::err("oit.tile.ia", "Tile draw input unavailable");
-    const auto& bindings = packet->contentBindings;
-    const auto* pipeline = static_cast<const Dx12Pipeline*>(packet->pipelineOwner.get());
-    const auto& route = *pipeline->tileRoute;
-    const bool sampledLane = route.laneDescriptorParam != UINT_MAX;
-    if (sampledLane ? laneReads.size() != route.laneBindingSlots.size() : !laneReads.empty())
-        return mcdr::err("oit.tile.ia", "Tile draw lane input list is incomplete");
-    std::vector<DrawBinding> materialReads;
-    if (sampledLane) {
-        materialReads.reserve(bindings.size());
-        for (const auto& binding : bindings)
-            if (binding.view != &route.lanePlaceholder) materialReads.push_back(binding);
-    }
-    const auto& effectiveReads = sampledLane ? materialReads : bindings;
-    std::vector<GraphicsResourceRange> reads;
-    if (const auto result = bindingReadRanges(context, effectiveReads.data(),
-            static_cast<uint32_t>(effectiveReads.size()), reads, false); !result) return result;
-    if (const auto buffers = std::static_pointer_cast<const PacketContentLease>(packet->opaqueSeedBuffers)) {
-        if (packetContentStatus(context, packet->opaqueSeedBuffers) != PacketContentStatus::Frozen)
-            return mcdr::err("oit.tile.ia", "Tile buffers are stale");
-        auto& pending = context->graphicsCollectScratch;
-        pending.clear();
-        for (size_t i = 0; i < buffers->frozenReads.size(); ++i) {
-            const auto& range = buffers->frozenReads[i];
-            if (const auto result = addBufferRead(pending, range.object,
-                    buffers->reads[i].initialState); !result) return result;
-        }
-        if (const auto result = mergeGraphicsReads(context, reads, pending); !result) return result;
-    }
-    for (auto& read : reads) read.owner = std::const_pointer_cast<void>(opaquePacket);
-    if (const auto result = applyGraphicsRanges(context, reads); !result) return result;
-    if (sampledLane) {
-        const auto materialDescriptors = std::ranges::count_if(bindings, [](const DrawBinding& binding) {
-            return binding.type != 0;
-        });
-        if (!growDrawHeap(context, static_cast<UINT>(materialDescriptors + laneReads.size())))
-            return mcdr::err("oit.tile.ia", "Tile draw descriptor reservation failed");
-    }
-    auto* list = context->commandList;
-    list->SetPipelineState(route.pso.Get());
-    list->SetGraphicsRootSignature(route.root.Get());
-    if (const auto result = pushDescriptors(context, bindings, DescriptorBindPoint::GraphicsDeclared); !result)
-        return result;
-    if (sampledLane) {
-        const auto descriptors = allocateDrawDescriptors(context, static_cast<UINT>(laneReads.size()));
-        if (!descriptors) return std::unexpected(descriptors.error());
-        auto cpu = descriptors->cpu;
-        for (size_t index = 0; index < laneReads.size(); ++index) {
-            auto* object = route.laneBindingSlots[index] == UINT32_MAX ? nullptr : laneReads[index];
-            if (route.laneBindingSlots[index] != UINT32_MAX && (!object || !object->resource))
-                return mcdr::err("oit.tile.ia", "Tile draw lane SRV is missing");
-            D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-            view.Format = object ? object->dxgiFormat : DXGI_FORMAT_R32G32B32A32_FLOAT;
-            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-            view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            view.Texture2DArray.MipLevels = 1;
-            view.Texture2DArray.ArraySize = static_cast<UINT>(viewports.size());
-            gCtx.device->CreateShaderResourceView(object ? object->resource.Get() : nullptr, &view, cpu);
-            cpu.ptr += gCtx.srvInc;
-        }
-        list->SetGraphicsRootDescriptorTable(route.laneDescriptorParam, descriptors->gpu);
-    }
-    if (pipeline->pushConstantBytes)
-        list->SetGraphicsRoot32BitConstants(route.pushConstantParam, pipeline->pushConstantBytes / 4u,
-            packet->state.pushConstants.data(), 0);
-    list->SetGraphicsRootConstantBufferView(route.batchParam, batchConstants);
-    list->IASetPrimitiveTopology(toPrimitiveTopology(packet->topology));
-    for (const auto& [slot, stride] : pipeline->vertexStrides)
-        list->IASetVertexBuffers(static_cast<UINT>(slot), 1, &packet->vertices[slot]);
-    const auto& draw = packet->opaqueSeedDraw;
-    const bool indexed = draw.family == mcdr::graphics_recording::CommandFamily::DrawIndexed;
-    if (indexed) list->IASetIndexBuffer(&packet->indices);
-    const auto tileCount = static_cast<UINT>(viewports.size());
-    list->RSSetViewports(tileCount, viewports.data());
-    list->RSSetScissorRects(tileCount, scissors.data());
-    if (route.instanceTileBatch && draw.instanceCount == 1 && draw.firstInstance == 0) {
-        const UINT routeConstants[4]{0, 0, 0, 1};
-        list->SetGraphicsRoot32BitConstants(route.drawParam, static_cast<UINT>(std::size(routeConstants)),
-            routeConstants, 0);
-        if (indexed) list->DrawIndexedInstanced(draw.count, tileCount,
-            draw.firstVertexOrIndex, draw.baseVertex, 0);
-        else list->DrawInstanced(draw.count, tileCount, draw.firstVertexOrIndex, 0);
-        return {};
-    }
-    for (UINT tile = 0; tile < tileCount; ++tile) {
-        if (scissors[tile].left >= scissors[tile].right || scissors[tile].top >= scissors[tile].bottom) continue;
-        const UINT routeConstants[4]{tile, 0, 0, 0};
-        list->SetGraphicsRoot32BitConstants(route.drawParam, static_cast<UINT>(std::size(routeConstants)),
-            routeConstants, 0);
-        if (indexed) list->DrawIndexedInstanced(draw.count, draw.instanceCount,
-            draw.firstVertexOrIndex, draw.baseVertex, draw.firstInstance);
-        else list->DrawInstanced(draw.count, draw.instanceCount, draw.firstVertexOrIndex, draw.firstInstance);
-    }
-    return {};
-}
-
-int completeGraphicsCommandRecording(void* opaqueContext, mcdr::graphics_recording::Completion completion) {
-    auto* context = static_cast<CommandContext*>(opaqueContext);
-    if (!context) return -1;
-    const auto observer = context->graphicsCommandObserver;
-    if (!observer.prepare) return 1;
-    try {
-        auto owner = observer.owner.lock();
-        if (owner && observer.complete && observer.complete(owner.get(), context, completion) == 1) {
-            if (completion == mcdr::graphics_recording::Completion::Failed)
-                context->recordingFailed.store(true, std::memory_order_release);
-            return 1;
-        }
-    } catch (...) {
-        context->recordingFailed.store(true, std::memory_order_release);
-        return -1;
-    }
-    context->recordingFailed.store(true, std::memory_order_release);
-    return -1;
 }
 
 namespace {
@@ -8171,43 +5849,8 @@ mcdr::Result<void> drawMeshlets(CommandContext* ctx, Dx12Object* vertexBuffer, l
     const UINT groupCount = static_cast<UINT>(meshletCount);
     const UINT groupsX = groupCount <= 65535u ? groupCount : dispatchRowWidth;
     const UINT groupsY = groupCount <= 65535u ? 1u : (groupCount + dispatchRowWidth - 1u) / dispatchRowWidth;
-    if (prepareSampledRenderPassWrites(ctx) != SampledTextureContentStatus::Ready)
-        return mcdr::err(kApi, "sampled render attachment write ordering failed");
-    std::shared_ptr<const void> graphicsPacket;
-    if (ctx->graphicsCommandObserver.prepare) {
-        mcdr::graphics_recording::Command command;
-        command.family = mcdr::graphics_recording::CommandFamily::Mesh;
-        command.count = groupCount;
-        command.meshGroups[0] = groupsX;
-        command.meshGroups[1] = groupsY;
-        command.meshGroups[2] = 1;
-        const DrawBinding meshBindings[] = {
-            {2, vertexBuffer, vertexOffset, vbBytes}, {2, sections, sectionsOffset, secBytes},
-            {2, meshlets, meshletsOffset, meshletBytes}, {0, globals, globalsOffset, remainingToEnd(globals, globalsOffset)}
-        };
-        try {
-            auto prepared = prepareGraphicsCommand(ctx, command, meshBindings, 4, gpuRoot, globalsVA);
-            if (!prepared) {
-                ctx->recordingFailed.store(true, std::memory_order_release);
-                return std::unexpected(prepared.error());
-            }
-            graphicsPacket = std::move(*prepared);
-        } catch (...) {
-            ctx->recordingFailed.store(true, std::memory_order_release);
-            return mcdr::err(kApi, "graphics command capture preparation failed");
-        }
-    }
     list6->DispatchMesh(groupsX, groupsY, 1);
-    if (graphicsPacket) {
-        if (confirmGraphicsCommandCapture(ctx, graphicsPacket) != 1)
-            return mcdr::err(kApi, "graphics command capture confirmation failed");
-        if (completeGraphicsCommandRecording(ctx, mcdr::graphics_recording::Completion::Succeeded) != 1)
-            return mcdr::err(kApi, "graphics command capture completion failed");
-    }
-    if (ctx->vanillaDepthSeedDraw && ctx->activeDepthTarget)
-        ctx->vanillaDepthSeedDraw(ctx->vanillaDepthSeedState, ctx, ctx->activeDepthTarget,
-            ctx->currentPipeline, static_cast<uint32_t>(mcdr::graphics_recording::CommandFamily::Mesh),
-            ++ctx->vanillaDepthSeedOrdinal, graphicsPacket);
+    recordDepthAttachmentDraw(ctx);
     markMeshColorTargets(ctx);
     return {};
 }
@@ -8246,26 +5889,8 @@ mcdr::Result<void> drawIndexedInstanced(CommandContext* ctx, UINT indexCount, UI
     }
     DBG_LOG_DEBUG("drawIndexed[%llu] colorTargetsWritten -> %d", (unsigned long long)ctx->fenceValue,
                   (int)ctx->colorTargetsWritten);
-    if (indexCount && instanceCount && prepareSampledRenderPassWrites(ctx) != SampledTextureContentStatus::Ready)
-        return mcdr::err("drawIndexedInstanced", "sampled render attachment write ordering failed");
-    std::shared_ptr<const void> graphicsPacket;
-    if (ctx->graphicsCommandObserver.prepare) {
-        mcdr::graphics_recording::Command command;
-        command.family = mcdr::graphics_recording::CommandFamily::DrawIndexed;
-        command.count = indexCount;
-        command.instanceCount = instanceCount;
-        command.firstVertexOrIndex = static_cast<UINT>(startIndexLocation);
-        command.baseVertex = baseVertexLocation;
-        command.firstInstance = startInstanceLocation;
-        if (prepareGraphicsCommandCapture(ctx, command, &graphicsPacket) != 1) return mcdr::err("drawIndexedInstanced", "graphics command capture preparation failed");
-    }
-    ctx->commandList->DrawIndexedInstanced(indexCount, instanceCount, static_cast<UINT>(startIndexLocation), baseVertexLocation,
-                                           startInstanceLocation);
-    if (graphicsPacket && confirmGraphicsCommandCapture(ctx, graphicsPacket) != 1) return mcdr::err("drawIndexedInstanced", "graphics command capture confirmation failed");
-    if (ctx->vanillaDepthSeedDraw && ctx->activeDepthTarget)
-        ctx->vanillaDepthSeedDraw(ctx->vanillaDepthSeedState, ctx, ctx->activeDepthTarget,
-            ctx->currentPipeline, static_cast<uint32_t>(mcdr::graphics_recording::CommandFamily::DrawIndexed),
-            ++ctx->vanillaDepthSeedOrdinal, graphicsPacket);
+    ctx->commandList->DrawIndexedInstanced(indexCount, instanceCount, static_cast<UINT>(startIndexLocation), baseVertexLocation, startInstanceLocation);
+    if (indexCount != 0 && instanceCount != 0) recordDepthAttachmentDraw(ctx);
     return {};
 }
 
@@ -8278,24 +5903,8 @@ mcdr::Result<void> drawInstanced(CommandContext* ctx, UINT vertexCount, UINT ins
         return mcdr::err("drawInstanced", "draw: no open render pass");
     }
     DBG_LOG_DEBUG("draw: vertexCount=%u instance=%u firstVertex=%u", vertexCount, instanceCount, firstVertex);
-    if (vertexCount && instanceCount && prepareSampledRenderPassWrites(ctx) != SampledTextureContentStatus::Ready)
-        return mcdr::err("drawInstanced", "sampled render attachment write ordering failed");
-    std::shared_ptr<const void> graphicsPacket;
-    if (ctx->graphicsCommandObserver.prepare) {
-        mcdr::graphics_recording::Command command;
-        command.family = mcdr::graphics_recording::CommandFamily::Draw;
-        command.count = vertexCount;
-        command.instanceCount = instanceCount;
-        command.firstVertexOrIndex = firstVertex;
-        command.firstInstance = startInstanceLocation;
-        if (prepareGraphicsCommandCapture(ctx, command, &graphicsPacket) != 1) return mcdr::err("drawInstanced", "graphics command capture preparation failed");
-    }
     ctx->commandList->DrawInstanced(vertexCount, instanceCount, firstVertex, startInstanceLocation);
-    if (graphicsPacket && confirmGraphicsCommandCapture(ctx, graphicsPacket) != 1) return mcdr::err("drawInstanced", "graphics command capture confirmation failed");
-    if (ctx->vanillaDepthSeedDraw && ctx->activeDepthTarget)
-        ctx->vanillaDepthSeedDraw(ctx->vanillaDepthSeedState, ctx, ctx->activeDepthTarget,
-            ctx->currentPipeline, static_cast<uint32_t>(mcdr::graphics_recording::CommandFamily::Draw),
-            ++ctx->vanillaDepthSeedOrdinal, graphicsPacket);
+    if (vertexCount != 0 && instanceCount != 0) recordDepthAttachmentDraw(ctx);
     return {};
 }
 
@@ -8313,24 +5922,9 @@ mcdr::Result<void> drawIndexedIndirect(CommandContext* ctx, Dx12Object* commands
     if (!gCtx.cmdSigIndexed) {
         return mcdr::err("drawIndexedIndirect", "drawIndexedIndirect: no indexed command signature");
     }
-    if (drawCount && prepareSampledRenderPassWrites(ctx) != SampledTextureContentStatus::Ready)
-        return mcdr::err("drawIndexedIndirect", "sampled render attachment write ordering failed");
-    std::shared_ptr<const void> graphicsPacket;
-    if (ctx->graphicsCommandObserver.prepare) {
-        mcdr::graphics_recording::Command command;
-        command.family = mcdr::graphics_recording::CommandFamily::DrawIndexedIndirect;
-        command.count = drawCount;
-        command.indirectBuffer = commands;
-        command.indirectOffset = static_cast<uint64_t>(offset);
-        if (prepareGraphicsCommandCapture(ctx, command, &graphicsPacket) != 1) return mcdr::err("drawIndexedIndirect", "graphics command capture preparation failed");
-    }
     ctx->commandList->ExecuteIndirect(gCtx.cmdSigIndexed.Get(), drawCount, commands->resource.Get(),
                                       static_cast<UINT64>(offset), nullptr, 0);
-    if (graphicsPacket && confirmGraphicsCommandCapture(ctx, graphicsPacket) != 1) return mcdr::err("drawIndexedIndirect", "graphics command capture confirmation failed");
-    if (ctx->vanillaDepthSeedDraw && ctx->activeDepthTarget)
-        ctx->vanillaDepthSeedDraw(ctx->vanillaDepthSeedState, ctx, ctx->activeDepthTarget,
-            ctx->currentPipeline, static_cast<uint32_t>(mcdr::graphics_recording::CommandFamily::DrawIndexedIndirect),
-            ++ctx->vanillaDepthSeedOrdinal, graphicsPacket);
+    if (drawCount != 0) recordDepthAttachmentDraw(ctx);
     return {};
 }
 
@@ -8347,24 +5941,9 @@ mcdr::Result<void> drawIndirect(CommandContext* ctx, Dx12Object* commands, long 
     if (!gCtx.cmdSigNonIndexed) {
         return mcdr::err("drawIndirect", "drawIndirect: no non-indexed command signature");
     }
-    if (drawCount && prepareSampledRenderPassWrites(ctx) != SampledTextureContentStatus::Ready)
-        return mcdr::err("drawIndirect", "sampled render attachment write ordering failed");
-    std::shared_ptr<const void> graphicsPacket;
-    if (ctx->graphicsCommandObserver.prepare) {
-        mcdr::graphics_recording::Command command;
-        command.family = mcdr::graphics_recording::CommandFamily::DrawIndirect;
-        command.count = drawCount;
-        command.indirectBuffer = commands;
-        command.indirectOffset = static_cast<uint64_t>(offset);
-        if (prepareGraphicsCommandCapture(ctx, command, &graphicsPacket) != 1) return mcdr::err("drawIndirect", "graphics command capture preparation failed");
-    }
     ctx->commandList->ExecuteIndirect(gCtx.cmdSigNonIndexed.Get(), drawCount, commands->resource.Get(),
                                       static_cast<UINT64>(offset), nullptr, 0);
-    if (graphicsPacket && confirmGraphicsCommandCapture(ctx, graphicsPacket) != 1) return mcdr::err("drawIndirect", "graphics command capture confirmation failed");
-    if (ctx->vanillaDepthSeedDraw && ctx->activeDepthTarget)
-        ctx->vanillaDepthSeedDraw(ctx->vanillaDepthSeedState, ctx, ctx->activeDepthTarget,
-            ctx->currentPipeline, static_cast<uint32_t>(mcdr::graphics_recording::CommandFamily::DrawIndirect),
-            ++ctx->vanillaDepthSeedOrdinal, graphicsPacket);
+    if (drawCount != 0) recordDepthAttachmentDraw(ctx);
     return {};
 }
 
@@ -9435,6 +7014,13 @@ static DWORD WINAPI renderThreadFunc(LPVOID) {
             continue;
         }
         [[maybe_unused]] const UINT64 value = *submitRes;
+        const UINT64 completed = ctx->fence->GetCompletedValue();
+        const auto oldest = std::ranges::min_element(ctx->slotFence);
+        const auto nextSlot = static_cast<UINT>(oldest - std::begin(ctx->slotFence));
+        if (completed != UINT64_MAX && *oldest <= completed && nextSlot != ctx->currentListSlot &&
+            SUCCEEDED(ctx->allocators[nextSlot]->Reset())) {
+            ctx->resetAllocatorSlot = nextSlot;
+        }
         const auto frameGenerationTicket = fgDisplayFrameTicket(ctx);
 
         const UINT64 submittedQueueFence = ctx->lastSubmitQueueFence;
@@ -9553,13 +7139,18 @@ bool waitForRenderThreadSubmit() {
     return presentsComplete;
 }
 
-mcdr::Result<void> beginDisplayPresentReceipt(const FgPresentTicket& ticket) {
+mcdr::Result<void> beginDisplayPresentReceipt(const FgPresentTicket& ticket, DisplayFrameRecording mode) {
     auto* context = static_cast<CommandContext*>(ticket.context);
     if (!context) return {};
     std::lock_guard lock(gPresentMtx);
     auto& result = context->displayPresentResult;
-    if (result.phase == DisplayPresentPhase::Awaiting || result.phase == DisplayPresentPhase::Terminal)
-        return mcdr::err("display.receipt", "Previous display result has not been consumed");
+    if (result.phase == DisplayPresentPhase::Awaiting || result.phase == DisplayPresentPhase::Terminal) {
+        auto& previous = context->priorDisplayPresentResult;
+        if (mode != DisplayFrameRecording::Independent || previous.phase != DisplayPresentPhase::Empty ||
+            result.receipt.submissionState != MCDR_SUBMISSION_SUBMITTED)
+            return mcdr::err("display.receipt", "Previous display result has not been consumed");
+        previous = result;
+    }
     result = {};
     result.phase = DisplayPresentPhase::Awaiting;
     result.receipt.schemaVersion = MCDR_PRESENT_RECEIPT_SCHEMA_VERSION;
@@ -9630,7 +7221,8 @@ void completeDisplayPresentReceipt(const FgPresentTicket& ticket, SurfacePresent
     if (!context) return;
     {
         std::lock_guard lock(gPresentMtx);
-        auto& result = context->displayPresentResult;
+        auto& result = context->priorDisplayPresentResult.receipt.serial == ticket.serial ?
+            context->priorDisplayPresentResult : context->displayPresentResult;
         if (result.phase != DisplayPresentPhase::Awaiting || result.receipt.serial != ticket.serial) return;
         result.receipt.presentOutcome = present.outcome;
         result.receipt.dxgiStatus = present.dxgiStatus;
@@ -9653,11 +7245,15 @@ mcdr::Result<int32_t> settleDisplayFrame(void* opaqueContext, uint64_t timeoutMs
     output->schemaVersion = MCDR_PRESENT_RECEIPT_SCHEMA_VERSION;
     output->structSize = sizeof(*output);
     std::unique_lock lock(gPresentMtx);
-    auto& result = context->displayPresentResult;
+    auto& previous = context->priorDisplayPresentResult;
+    auto& result = previous.phase != DisplayPresentPhase::Empty ? previous : context->displayPresentResult;
     if (result.phase == DisplayPresentPhase::Empty || result.phase == DisplayPresentPhase::Consumed)
         return MCDR_DISPLAY_SETTLE_EMPTY;
     const auto timeout = std::chrono::milliseconds(std::min<uint64_t>(timeoutMs, 0xFFFFFFF0ULL));
-    if (!gPresentCv.wait_for(lock, timeout, [&] { return result.phase == DisplayPresentPhase::Terminal; })) {
+    if (result.phase != DisplayPresentPhase::Terminal &&
+        (timeoutMs == 0 || !gPresentCv.wait_for(lock, timeout, [&] {
+            return result.phase == DisplayPresentPhase::Terminal;
+        }))) {
         *output = result.receipt;
         return MCDR_DISPLAY_SETTLE_TIMEOUT;
     }
@@ -9665,7 +7261,7 @@ mcdr::Result<int32_t> settleDisplayFrame(void* opaqueContext, uint64_t timeoutMs
     if (output->submissionState == MCDR_SUBMISSION_UNKNOWN ||
         output->retirementState == MCDR_PRESENT_RETIREMENT_UNKNOWN)
         return MCDR_DISPLAY_SETTLE_SUBMISSION_UNKNOWN;
-    result.phase = DisplayPresentPhase::Consumed;
+    result = {};
     return MCDR_DISPLAY_SETTLE_COMPLETE;
 }
 
@@ -9729,6 +7325,7 @@ mcdr::Result<void> abortDisplayFrame(void* opaqueContext) {
             context->commandLists[context->currentListSlot].Reset();
             context->workGraphCommandLists[context->currentListSlot].Reset();
             context->allocators[context->currentListSlot] = std::move(allocator);
+            context->resetAllocatorSlot = UINT_MAX;
             context->commandLists[context->currentListSlot] = std::move(list);
             context->workGraphCommandLists[context->currentListSlot] = std::move(workGraphList);
             context->commandList = context->commandLists[context->currentListSlot].Get();
@@ -9743,6 +7340,7 @@ mcdr::Result<void> abortDisplayFrame(void* opaqueContext) {
         if (context->recordingDiscarded) context->recordingDiscarded->store(true, std::memory_order_release);
         context->recordingDiscarded.reset();
         context->recordingIdentity.reset();
+        context->occlusionEpochResource = nullptr;
         context->controlIdentity.reset();
         context->resourceState.clear();
         context->subresourceState.clear();
@@ -9762,22 +7360,15 @@ mcdr::Result<void> abortDisplayFrame(void* opaqueContext) {
         context->rasterMotionTarget = nullptr;
         context->rasterMotionLeases.clear();
         context->rasterMotionSelected = false;
-        context->vanillaDepthSeedState = nullptr;
-        context->vanillaDepthSeedClear = nullptr;
-        context->vanillaDepthSeedDraw = nullptr;
-        context->vanillaDepthSeedOrdinal = 0;
         context->colorTargetsWritten = false;
         context->currentPipeline = nullptr;
         invalidateGraphicsInputBindings(context, true);
         context->graphicsInputRanges.clear();
-        context->graphicsCapture = {};
-        context->captureShadingRate = {};
         context->shadingRateImageBound = nullptr;
         context->lastSrvViews.clear();
         context->rtvCache.clear();
         context->dsvCache.clear();
         context->vanillaFrameState.reset();
-        context->oitFrameState.reset();
         invalidatePreparedReconstructionHistory();
     }
     const auto currentTicket = fgDisplayFrameTicket(context);

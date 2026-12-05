@@ -1,7 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
-#include "mcdr_oit_shader.h"
+#include <memory>
 #if __has_include(<dxcapi.h>)
 #include <dxcapi.h>
 #include <d3d12shader.h>
@@ -26,73 +26,95 @@ std::string hexHr(HRESULT hr) {
     return buf;
 }
 
-bool fileExists(const std::wstring& path) {
-    const DWORD attr = GetFileAttributesW(path.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
-}
-
 std::wstring moduleDirectory() {
+    static constexpr wchar_t moduleAnchor = L'\0';
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
                                 | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&moduleDirectory)), &self)) {
+                            &moduleAnchor, &self)) {
         return std::wstring();
     }
-    wchar_t path[MAX_PATH] = {};
-    const DWORD n = GetModuleFileNameW(self, path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) {
+    std::wstring path(32768, L'\0');
+    const DWORD n = GetModuleFileNameW(self, path.data(), static_cast<DWORD>(path.size()));
+    if (n == 0 || n >= path.size()) {
         return std::wstring();
     }
-    std::wstring dir(path, n);
-    const size_t slash = dir.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? std::wstring() : dir.substr(0, slash);
+    path.resize(n);
+    const size_t slash = path.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
 }
 
-std::wstring sdkDxcDirectory() {
-    const std::wstring root = L"C:\\Program Files (x86)\\Windows Kits\\10\\bin\\";
-    std::wstring best;
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((root + L"*").c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        return std::wstring();
-    }
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            continue;
-        }
-        const std::wstring ver(fd.cFileName);
-        if (ver == L"." || ver == L".." || (!best.empty() && ver <= best)) {
-            continue;
-        }
-        if (fileExists(root + ver + L"\\x64\\dxcompiler.dll")) {
-            best = ver;
-        }
-    } while (FindNextFileW(h, &fd));
-    FindClose(h);
-    return best.empty() ? std::wstring() : root + best + L"\\x64";
-}
+struct DxcRuntime {
+    DxcRuntime() = default;
+    DxcRuntime(const DxcRuntime&) = delete;
+    DxcRuntime& operator=(const DxcRuntime&) = delete;
 
-std::wstring findDxcDirectory() {
-    std::vector<std::wstring> candidates;
-    if (const wchar_t* env = _wgetenv(L"MCDR_DXC_DIR")) {
-        if (env[0] != L'\0') {
-            candidates.emplace_back(env);
+    ~DxcRuntime() {
+        compiler.Reset();
+        utils.Reset();
+        if (compilerModule) FreeLibrary(compilerModule);
+        if (validatorModule) FreeLibrary(validatorModule);
+    }
+
+    HMODULE validatorModule = nullptr;
+    HMODULE compilerModule = nullptr;
+    PFN_DxcCreateInstance createInstance = nullptr;
+    ComPtr<IDxcUtils> utils;
+    ComPtr<IDxcCompiler3> compiler;
+    std::wstring directory;
+    std::string path;
+    std::string note;
+    std::string versionTag;
+};
+
+const DxcRuntime& dxcRuntime() {
+    static const auto* runtime = [] {
+        auto result = std::make_unique<DxcRuntime>();
+        result->directory = moduleDirectory();
+        if (result->directory.empty()) {
+            result->note = "MCDR.dll directory unavailable";
+            return result;
         }
-    }
-    const std::wstring selfDir = moduleDirectory();
-    if (!selfDir.empty()) {
-        candidates.push_back(selfDir);
-    }
-    const std::wstring sdk = sdkDxcDirectory();
-    if (!sdk.empty()) {
-        candidates.push_back(sdk);
-    }
-    for (const std::wstring& dir : candidates) {
-        if (fileExists(dir + L"\\dxcompiler.dll")) {
-            return dir;
+        const std::wstring compilerPath = result->directory + L"\\dxcompiler.dll";
+        const std::wstring validatorPath = result->directory + L"\\dxil.dll";
+        result->path = backendWideToUtf8(compilerPath);
+        constexpr DWORD loadFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        result->validatorModule = LoadLibraryExW(validatorPath.c_str(), nullptr, loadFlags);
+        if (!result->validatorModule) {
+            result->note = "dxil.dll beside MCDR.dll failed to load (" + std::to_string(GetLastError()) + ")";
+            return result;
         }
-    }
-    return std::wstring();
+        result->compilerModule = LoadLibraryExW(compilerPath.c_str(), nullptr, loadFlags);
+        if (!result->compilerModule) {
+            result->note = "dxcompiler.dll beside MCDR.dll failed to load (" + std::to_string(GetLastError()) + ")";
+            return result;
+        }
+        result->createInstance = reinterpret_cast<PFN_DxcCreateInstance>(
+            GetProcAddress(result->compilerModule, "DxcCreateInstance"));
+        if (!result->createInstance) {
+            result->note = "DXC creation export missing";
+            return result;
+        }
+        if (FAILED(result->createInstance(CLSID_DxcUtils, IID_PPV_ARGS(&result->utils))) || !result->utils ||
+            FAILED(result->createInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&result->compiler))) || !result->compiler) {
+            result->note = "DXC compiler interfaces unavailable";
+            return result;
+        }
+        for (const auto& path : {compilerPath, validatorPath}) {
+            WIN32_FILE_ATTRIBUTE_DATA attributes{};
+            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes)) {
+                result->versionTag.clear();
+                break;
+            }
+            result->versionTag += std::to_string(attributes.nFileSizeHigh) + ":" +
+                std::to_string(attributes.nFileSizeLow) + ":" +
+                std::to_string(attributes.ftLastWriteTime.dwHighDateTime) + ":" +
+                std::to_string(attributes.ftLastWriteTime.dwLowDateTime) + ":";
+        }
+        result->note = "Bundled DXC compiler interfaces available";
+        return result;
+    }().release();
+    return *runtime;
 }
 
 std::wstring toWide(const std::string& s) {
@@ -157,13 +179,11 @@ mcdr::Result<void> compileWithDxc(IDxcUtils* utils, IDxcCompiler3* compiler, con
     return {};
 }
 
-std::wstring dxilCacheDirectory() {
+std::wstring dxilCacheDirectory(const std::wstring& directory) {
     if (const char* env = std::getenv("MCDR_DXIL_CACHE_DIR")) {
         if (env[0] != '\0') return toWide(env);
     }
-    const std::wstring selfDir = moduleDirectory();
-    if (selfDir.empty()) return {};
-    return selfDir + L"\\MCDR_dxil_cache";
+    return directory + L"\\MCDR_dxil_cache";
 }
 
 uint64_t fnv1a64(const void* data, size_t len, uint64_t h = 1469598103934665603ull) {
@@ -248,36 +268,11 @@ void probeDxc(DeviceContext::Capabilities& caps) {
     caps.dxcNote = "built without <dxcapi.h>";
     (void)caps;
 #else
-    const std::wstring dir = findDxcDirectory();
-    if (dir.empty()) {
-        caps.dxcNote = "dxcompiler.dll not found (MCDR_DXC_DIR / MCDR.dll dir / Windows SDK)";
-        return;
-    }
-    const std::wstring dllPath = dir + L"\\dxcompiler.dll";
-    caps.dxcPath = backendWideToUtf8(dllPath);
-
-    HMODULE mod = LoadLibraryW(dllPath.c_str());
-    if (mod == nullptr) {
-        caps.dxcNote = "LoadLibraryW(dxcompiler.dll) failed err=" + std::to_string(GetLastError());
-        return;
-    }
-    const auto createInstance =
-        reinterpret_cast<PFN_DxcCreateInstance>(GetProcAddress(mod, "DxcCreateInstance"));
-    if (createInstance == nullptr) {
-        caps.dxcNote = "DxcCreateInstance export missing";
-        return;
-    }
-    ComPtr<IDxcUtils> utils;
-    ComPtr<IDxcCompiler3> compiler;
-    if (FAILED(createInstance(CLSID_DxcUtils, IID_PPV_ARGS(&utils))) || !utils
-        || FAILED(createInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&compiler))) || !compiler) {
-        caps.dxcNote = "DxcCreateInstance failed (dxil.dll missing next to dxcompiler.dll?)";
-        return;
-    }
-    caps.dxcAvailable = true;
-
-    caps.dxcProfile = "ms_6_9";
-    caps.dxcNote = "DXC compiler interfaces available; shader target is validated by production compilation";
+    const auto& runtime = dxcRuntime();
+    caps.dxcPath = runtime.path;
+    caps.dxcNote = runtime.note;
+    caps.dxcAvailable = runtime.utils && runtime.compiler;
+    caps.dxcProfile = caps.dxcAvailable ? "ms_6_9" : "";
 #endif
 }
 
@@ -290,52 +285,9 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
     (void)outDxil;
     return mcdr::err("compileHlslToDxil", "compileHlslToDxil: built without <dxcapi.h>");
 #else
-    struct CachedDxc {
-        HMODULE module = nullptr;
-        ComPtr<IDxcUtils> utils;
-        ComPtr<IDxcCompiler3> compiler;
-        bool tried = false;
-        std::string note;
-        std::string versionTag;
-    };
-    static CachedDxc& cached = *new CachedDxc();
-    if (!cached.tried) {
-        cached.tried = true;
-        const std::wstring dir = findDxcDirectory();
-        if (dir.empty()) {
-            cached.note = "dxcompiler.dll not found (MCDR_DXC_DIR / MCDR.dll dir / Windows SDK)";
-        } else {
-            const std::wstring dllPath = dir + L"\\dxcompiler.dll";
-            WIN32_FILE_ATTRIBUTE_DATA fad{};
-            if (GetFileAttributesExW(dllPath.c_str(), GetFileExInfoStandard, &fad)) {
-                cached.versionTag = std::to_string(fad.nFileSizeHigh) + ":" +
-                                    std::to_string(fad.nFileSizeLow) + ":" +
-                                    std::to_string(fad.ftLastWriteTime.dwHighDateTime) + ":" +
-                                    std::to_string(fad.ftLastWriteTime.dwLowDateTime);
-            }
-            cached.module = LoadLibraryW(dllPath.c_str());
-            if (cached.module == nullptr) {
-                cached.note =
-                    "LoadLibraryW(dxcompiler.dll) failed err=" + std::to_string(GetLastError());
-            } else {
-                const auto createInstance = reinterpret_cast<PFN_DxcCreateInstance>(
-                    GetProcAddress(cached.module, "DxcCreateInstance"));
-                if (createInstance == nullptr) {
-                    cached.note = "DxcCreateInstance export missing";
-                } else if (FAILED(createInstance(CLSID_DxcUtils, IID_PPV_ARGS(&cached.utils)))
-                           || !cached.utils
-                           || FAILED(createInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&cached.compiler)))
-                           || !cached.compiler) {
-                    cached.note = "DxcCreateInstance failed (dxil.dll missing next to dxcompiler.dll?)";
-                } else {
-                    cached.note = "dxcompiler.dll loaded from " + backendWideToUtf8(dllPath);
-                }
-            }
-        }
-        dbgLogInfo("compileHlslToDxil: DXC init — %s", cached.note.c_str());
-    }
-    if (!cached.utils || !cached.compiler) {
-        return mcdr::err("compileHlslToDxil", "compileHlslToDxil: " + cached.note);
+    const auto& runtime = dxcRuntime();
+    if (!runtime.utils || !runtime.compiler) {
+        return mcdr::err("compileHlslToDxil", runtime.note);
     }
     if (source.empty()) {
         return mcdr::err("compileHlslToDxil", "compileHlslToDxil: empty HLSL source");
@@ -346,13 +298,13 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
     const std::string entryName = profile.starts_with("lib_") ? std::string() :
         (entry.empty() ? std::string("main") : entry);
     const char* cacheEnv = std::getenv("MCDR_DXIL_CACHE");
-    const bool cacheEnabled = !(cacheEnv != nullptr && cacheEnv[0] == '0');
-    const std::wstring cacheDir = cacheEnabled ? dxilCacheDirectory() : std::wstring();
+    const bool cacheEnabled = !runtime.versionTag.empty() && !(cacheEnv != nullptr && cacheEnv[0] == '0');
+    const std::wstring cacheDir = cacheEnabled ? dxilCacheDirectory(runtime.directory) : std::wstring();
     uint64_t cacheKey = 0;
     if (cacheEnabled) {
-        constexpr char contract[] = "mcdr-dxc-cache-v2";
+        constexpr char contract[] = "mcdr-dxc-cache-v3";
         cacheKey = fnv1a64(contract, sizeof(contract));
-        cacheKey = fnv1a64(cached.versionTag.data(), cached.versionTag.size(), cacheKey);
+        cacheKey = fnv1a64(runtime.versionTag.data(), runtime.versionTag.size(), cacheKey);
         const uint64_t profileLength = profile.size();
         cacheKey = fnv1a64(&profileLength, sizeof(profileLength), cacheKey);
         cacheKey = fnv1a64(profile.data(), profile.size(), cacheKey);
@@ -368,7 +320,7 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
     }
     const double p98CompileT0 = nowMs();
     {
-        auto compiled = compileWithDxc(cached.utils.Get(), cached.compiler.Get(), source.data(),
+        auto compiled = compileWithDxc(runtime.utils.Get(), runtime.compiler.Get(), source.data(),
                                        source.size(), entryName, profile, outDxil);
         if (!compiled) return std::unexpected<mcdr::Error>(std::move(compiled.error()));
     }
@@ -377,61 +329,6 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
     if (cacheEnabled) {
         dxilCacheStore(cacheDir, cacheKey, outDxil);
     }
-    return {};
-#endif
-}
-
-mcdr::Result<void> validateCapturePixelShader(const void* bytecode, uint32_t bytes) {
-#if !MCDR_HAVE_DXCAPI
-    (void)bytecode; (void)bytes;
-    return mcdr::err("capture.shader", "DXIL reflection is unavailable");
-#else
-    const auto module=GetModuleHandleW(L"dxcompiler.dll");
-    if (!module || !bytecode || !bytes) return mcdr::err("capture.shader", "Missing DXIL compiler or bytecode");
-    const auto create=reinterpret_cast<PFN_DxcCreateInstance>(GetProcAddress(module,"DxcCreateInstance"));
-    ComPtr<IDxcUtils> utils;
-    ComPtr<IDxcContainerReflection> container;
-    ComPtr<IDxcBlobEncoding> blob;
-    if (!create || FAILED(create(CLSID_DxcUtils,IID_PPV_ARGS(&utils))) ||
-        FAILED(create(CLSID_DxcContainerReflection,IID_PPV_ARGS(&container))) ||
-        FAILED(utils->CreateBlob(bytecode,bytes,DXC_CP_ACP,&blob)) || FAILED(container->Load(blob.Get())))
-        return mcdr::err("capture.shader", "DXIL container reflection failed");
-    UINT part=0;
-    constexpr UINT dxilPart=0x4c495844u;
-    ComPtr<ID3D12ShaderReflection> reflection;
-    if (FAILED(container->FindFirstPartKind(dxilPart,&part)) || FAILED(container->GetPartReflection(part,IID_PPV_ARGS(&reflection))))
-        return mcdr::err("capture.shader", "DXIL shader reflection failed");
-    D3D12_SHADER_DESC description{};
-    if (FAILED(reflection->GetDesc(&description)) || D3D12_SHVER_GET_TYPE(description.Version)!=D3D12_SHVER_PIXEL_SHADER ||
-        !(reflection->GetRequiresFlags()&D3D_SHADER_REQUIRES_EARLY_DEPTH_STENCIL) || reflection->IsSampleFrequencyShader())
-        return mcdr::err("capture.shader", "Capture requires an early-depth pixel-frequency shader");
-    for (UINT index=0; index<description.OutputParameters; ++index) {
-        D3D12_SIGNATURE_PARAMETER_DESC output{};
-        if (FAILED(reflection->GetOutputParameterDesc(index,&output)) || output.SystemValueType!=D3D_NAME_TARGET)
-            return mcdr::err("capture.shader", "Capture pixel outputs must contain color targets only");
-    }
-    UINT uavs=0;
-    bool constants=false;
-    for (UINT index=0; index<description.BoundResources; ++index) {
-        D3D12_SHADER_INPUT_BIND_DESC binding{};
-        if (FAILED(reflection->GetResourceBindingDesc(index,&binding))) return mcdr::err("capture.shader", "Invalid resource reflection");
-        if (binding.Type==D3D_SIT_CBUFFER && binding.Space==2 && binding.BindPoint==0 && binding.BindCount==1) {
-            auto* constantBuffer=reflection->GetConstantBufferByName(binding.Name);
-            D3D12_SHADER_BUFFER_DESC buffer{};
-            if (!constantBuffer || FAILED(constantBuffer->GetDesc(&buffer)) || buffer.Size!=mcdr::oit_shader::captureConstantsBytes)
-                return mcdr::err("capture.shader", "Capture constant buffer layout differs from the contract");
-            constants=true;
-        }
-        if (binding.Type==D3D_SIT_UAV_RWBYTEADDRESS) {
-            if (binding.Space!=2 || binding.BindPoint>2 || binding.BindCount!=1)
-                return mcdr::err("capture.shader", "Capture raw UAV layout differs from the contract");
-            uavs|=1u<<binding.BindPoint;
-        } else if (binding.Type==D3D_SIT_UAV_RWTYPED || binding.Type==D3D_SIT_UAV_RWSTRUCTURED ||
-            binding.Type==D3D_SIT_UAV_APPEND_STRUCTURED || binding.Type==D3D_SIT_UAV_CONSUME_STRUCTURED ||
-            binding.Type==D3D_SIT_UAV_RWSTRUCTURED_WITH_COUNTER)
-            return mcdr::err("capture.shader", "Capture contains an unsupported UAV");
-    }
-    if (!constants || uavs!=7u) return mcdr::err("capture.shader", "Capture shader does not append bounded records");
     return {};
 #endif
 }
@@ -465,8 +362,7 @@ std::string graphicsShaderModelProfile() {
 
 std::string sm69RequirementText() {
     if (!deviceContext().caps.dxcAvailable) {
-        return "shader model 6.9 is required and there is no SM 5.1 fallback any more, but "
-               "dxcompiler.dll was not found (MCDR_DXC_DIR / MCDR.dll dir / Windows SDK)";
+        return "Shader model 6.9 requires the DXC runtime beside MCDR.dll: " + deviceContext().caps.dxcNote;
     }
     return "shader model 6.9 is required and there is no SM 5.1 fallback any more, but the device "
            "reports SM " + std::string(shaderModelName(deviceContext().caps.shaderModel)) +

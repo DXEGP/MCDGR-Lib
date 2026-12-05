@@ -12,6 +12,7 @@ struct RootBinding {
     uint32_t kind;
     uint32_t shaderRegister;
     uint32_t registerSpace;
+    uint32_t descriptorCount = 1;
 };
 
 struct ProgramDescription {

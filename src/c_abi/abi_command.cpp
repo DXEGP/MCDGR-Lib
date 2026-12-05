@@ -13,7 +13,6 @@ import mcdr.d3d12.async_executor;
 import mcdr.d3d12.async_fence;
 import mcdr.render.vanilla;
 import mcdr.render.display;
-import mcdr.render.oit;
 import mcdr.error;
 
 using namespace d3d12_mc;
@@ -36,23 +35,6 @@ int reportVanillaPostResult(const char* operation, int result) {
             detail.empty() ? std::string("selected post adapter failed") : detail);
     }
     return result;
-}
-
-int reportDepthSeedStatus(const char* operation, vanilla::WorldDepthSeedStatus status) {
-    using vanilla::WorldDepthSeedStatus;
-    if (status == WorldDepthSeedStatus::Ready) return 1;
-    if (status == WorldDepthSeedStatus::NotArmed) return 0;
-    mcdr::abi::setLastErrorf(operation, "Seed capture failed (%u)", static_cast<unsigned>(status));
-    switch (status) {
-        case WorldDepthSeedStatus::LateArm: return -2;
-        case WorldDepthSeedStatus::BudgetExceeded: return -3;
-        case WorldDepthSeedStatus::Busy: return -4;
-        case WorldDepthSeedStatus::StaleRecording: return -5;
-        case WorldDepthSeedStatus::Incomplete: return -6;
-        case WorldDepthSeedStatus::Cancelled: return -7;
-        case WorldDepthSeedStatus::RecordingFailed: return -8;
-        default: return -1;
-    }
 }
 
 }
@@ -98,23 +80,6 @@ extern "C" int32_t MCDR_CALL mcdr_dx12VanillaBeginFrame(mcdr_command_ctx* contex
                                                           const mcdr_vanilla_frame_input* input) {
     return reportVanillaPostResult("mcdr_dx12VanillaBeginFrame",
         vanilla::beginFrame(context, input, sizeof(*input)));
-}
-
-extern "C" int32_t MCDR_CALL mcdr_dx12VanillaRegisterWorldDepthV1(
-    mcdr_command_ctx* context, mcdr_object* depth) {
-    return reportVanillaPostResult("mcdr_dx12VanillaRegisterWorldDepthV1",
-        vanilla::registerWorldDepthV1(context, depth));
-}
-
-extern "C" int32_t MCDR_CALL mcdr_dx12VanillaArmWorldDepthSeedV1(
-    mcdr_command_ctx* context, uint32_t maxEvents, uint64_t totalBudgetBytes) {
-    return reportDepthSeedStatus("mcdr_dx12VanillaArmWorldDepthSeedV1",
-        vanilla::armWorldDepthSeedCaptureV1(context, maxEvents, totalBudgetBytes));
-}
-
-extern "C" int32_t MCDR_CALL mcdr_dx12VanillaSealWorldDepthSeedV1(mcdr_command_ctx* context) {
-    return reportDepthSeedStatus("mcdr_dx12VanillaSealWorldDepthSeedV1",
-        vanilla::sealWorldDepthSeedCaptureV1(context, nullptr));
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaWorldReady(mcdr_command_ctx* context,
@@ -163,7 +128,6 @@ extern "C" int32_t MCDR_CALL mcdr_dx12VanillaResetFrame(mcdr_command_ctx* contex
         mcdr::abi::setLastError("mcdr_dx12VanillaResetFrame", display::lastFailureText());
         return -1;
     }
-    oit::reset(context);
     vanilla::reset(context);
     return 1;
 }
@@ -271,10 +235,11 @@ uint64_t MCDR_CALL mcdr_dx12Submit(mcdr_command_ctx* ctx) {
 int32_t MCDR_CALL mcdr_dx12WaitForFence(mcdr_command_ctx* ctx, uint64_t value, int64_t timeoutNs) {
     const auto r = d3d12_mc::waitForContextFenceValue(ctx, static_cast<UINT64>(value),
                                                      static_cast<UINT64>(timeoutNs));
-    if (!r && r.error().message.find("timed out") == std::string::npos) {
+    if (!r) {
         mcdr::abi::failVoid("mcdr_dx12WaitForFence", r.error().message);
+        return 0;
     }
-    return r ? 1 : 0;
+    return *r >= value ? 1 : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12CommandRecordingStatusV1(mcdr_command_ctx* ctx) {
@@ -303,6 +268,10 @@ int64_t MCDR_CALL mcdr_dx12GetTimestampNow(mcdr_command_ctx* ctx) {
 }
 
 int32_t MCDR_CALL mcdr_dx12IsListOpen(mcdr_command_ctx* ctx) { return d3d12_mc::isListOpen(ctx) ? 1 : 0; }
+
+uint64_t MCDR_CALL mcdr_dx12TerrainOcclusionEpoch(void* context) {
+    return d3d12_mc::terrainOcclusionEpoch(static_cast<CommandContext*>(context));
+}
 
 void MCDR_CALL mcdr_dx12CopyBuffer(mcdr_command_ctx* ctx, mcdr_object* src, int64_t srcOffset,
                                    mcdr_object* dst, int64_t dstOffset, int64_t size) {

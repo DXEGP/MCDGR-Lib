@@ -149,6 +149,12 @@
     <ClCompile Include="src\diagnostics\d3d12_diagnostics.cpp">
       <Filter>源文件\diagnostics</Filter>
     </ClCompile>
+    <ClCompile Include="src\diagnostics\mcdr_debug_panel.cpp">
+      <Filter>源文件\diagnostics</Filter>
+    </ClCompile>
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp">
+      <Filter>源文件\diagnostics</Filter>
+    </ClCompile>
     <ClCompile Include="src\diagnostics\d3d12_pix.cpp">
       <Filter>源文件\diagnostics</Filter>
     </ClCompile>
@@ -248,9 +254,9 @@
     <ClCompile Include="src\render\terrain\d3d12_terrain_workgraph.cpp">
       <Filter>源文件\render\terrain</Filter>
     </ClCompile>
-    <ClCompile Include="src\module\render\oit\d3d12_oit.cppm" />
-    <ClCompile Include="src\render\reconstruction\d3d12_oit_records.cpp" />
-    <ClCompile Include="src\c_abi\abi_oit.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="Clang">
@@ -315,13 +321,13 @@
     <None Include=".gitmodules">
       <Filter>Git</Filter>
     </None>
-    <None Include="docs\oit-records.md" />
     <None Include="docs\organization.md" />
     <None Include="docs\overview.md" />
     <None Include="docs\README_ZH.MD" />
     <None Include="docs\rendering.md" />
     <None Include="docs\shader-bindings.md" />
     <None Include="docs\terrain-mesh.md" />
+    <None Include="docs\native-backend-modernization.md" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\mcdr_abi.h">
@@ -354,13 +360,5 @@
     <ClInclude Include="src\render\vanilla\vanilla_pass_scheduler.h">
       <Filter>头文件</Filter>
     </ClInclude>
-    <ClInclude Include="include\mcdr_oit_execution.h" />
-    <ClInclude Include="include\mcdr_oit_shader.h" />
-    <ClInclude Include="include\mcdr_oit_resolve_shader.h" />
-    <ClInclude Include="include\mcdr_graphics_capture.h" />
-    <ClInclude Include="include\mcdr_graphics_recording.h" />
-    <ClInclude Include="include\mcdr_terrain_tile.h" />
-    <ClInclude Include="include\mcdr_oit_budget.h" />
-    <ClInclude Include="include\mcdr_terrain_tile_adapter.h" />
   </ItemGroup>
 </Project>

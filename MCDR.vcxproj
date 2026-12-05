@@ -54,6 +54,7 @@
   <PropertyGroup>
     <MCDRDependencyRoot Condition="'$(MCDRDependencyRoot)'==''">$(ProjectDir)</MCDRDependencyRoot>
     <MCDRDependencyDirectory>$([MSBuild]::EnsureTrailingSlash($([MSBuild]::NormalizePath('$(ProjectDir)', '$(MCDRDependencyRoot)'))))</MCDRDependencyDirectory>
+    <MCDRImGuiDirectory>$(MCDRDependencyDirectory)external\dlss\NVIDIAImageScaling\samples\third_party\imgui</MCDRImGuiDirectory>
   </PropertyGroup>
   <PropertyGroup Label="Vcpkg">
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
@@ -255,20 +256,12 @@
          plain C header on purpose: language-linkage (extern "C") entities cannot be
          exported from a C++ module, and the Kotlin side must keep including it. -->
     <ClInclude Include="include\mcdr_abi.h" />
-    <ClInclude Include="include\mcdr_oit_execution.h" />
-    <ClInclude Include="include\mcdr_oit_shader.h" />
-    <ClInclude Include="include\mcdr_oit_resolve_shader.h" />
-    <ClInclude Include="include\mcdr_graphics_capture.h" />
-    <ClInclude Include="include\mcdr_graphics_recording.h" />
-    <ClInclude Include="include\mcdr_terrain_tile.h" />
-    <ClInclude Include="include\mcdr_oit_budget.h" />
     <ClInclude Include="include\mcdr_dlss_impl.h" />
     <ClInclude Include="include\mcdr_hdr_state.h" />
     <ClInclude Include="include\mcdr_rtx_support.h" />
     <ClInclude Include="include\mcdr_rt_state.h" />
     <ClInclude Include="include\mcdr_smaa_luts.h" />
     <ClInclude Include="include\mcdr_surface_opts_state.h" />
-    <ClInclude Include="include\mcdr_terrain_tile_adapter.h" />
     <ClInclude Include="include\mcdr_window_host.h" />
     <ClInclude Include="include\_d3d12_module_prelude.h" />
     <ClInclude Include="src\render\vanilla\vanilla_pass_scheduler.h" />
@@ -277,6 +270,13 @@
          STL + the DBG_LOG_DEBUG macro). -->
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="src\diagnostics\mcdr_debug_panel.cpp">
+      <AdditionalOptions>/external:I"$(MCDRImGuiDirectory)" %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp">
+      <AdditionalIncludeDirectories>$(MCDRImGuiDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+    </ClCompile>
     <!-- Module interface units. A .cppm under /std:c++latest is picked up as
          CompileAsCppModule automatically, so no CompileAs metadata is needed.
          (ScanSourceForModuleDependencies is on, so the src\c_abi\*.cpp below
@@ -331,11 +331,6 @@
     </ClCompile>
     <ClCompile Include="src\render\vanilla\d3d12_vanilla_frame.cpp" />
     <ClCompile Include="src\render\vanilla\d3d12_vanilla_programs.cpp" />
-    <ClCompile Include="src\module\render\oit\d3d12_oit.cppm">
-      <CompileAs>CompileAsCppModule</CompileAs>
-    </ClCompile>
-    <ClCompile Include="src\render\reconstruction\d3d12_oit_records.cpp" />
-    <ClCompile Include="src\c_abi\abi_oit.cpp" />
     <ClCompile Include="src\module\render\frameprep\d3d12_frameprep.cppm">
       <CompileAs>CompileAsCppModule</CompileAs>
     </ClCompile>
@@ -384,7 +379,7 @@
     <None Include=".gitmodules" />
     <None Include="AGENTS.MD" />
     <None Include="cpp.hint" />
-    <None Include="docs\oit-records.md" />
+    <None Include="docs\native-backend-modernization.md" />
     <None Include="docs\organization.md" />
     <None Include="docs\overview.md" />
     <None Include="docs\README_ZH.MD" />

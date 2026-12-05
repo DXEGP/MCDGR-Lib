@@ -568,6 +568,7 @@ int32_t MCDR_CALL mcdr_dx12ExecuteBundle(mcdr_command_ctx* ctx, uint64_t bundle)
         return mcdr::abi::failWith("mcdr_dx12ExecuteBundle", "invalid args");
     }
     ctx->commandList->ExecuteBundle(b);
+    if (ctx->activeDepthTarget) d3d12_mc::invalidateTerrainOcclusion(ctx, ctx->activeDepthTarget->resource.Get());
     d3d12_mc::restoreGraphicsInputAssembly(ctx);
     d3d12_mc::invalidateGraphicsInputBindings(ctx, false);
     ctx->cachedPso = nullptr;
