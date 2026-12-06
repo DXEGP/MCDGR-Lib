@@ -22,6 +22,10 @@
 - 添加了各种小的工具性的包，例如 nlohmann-json 用来方便地拼 JSON。
 - ……
 
+MCDR 的所有配置关闭 C++ 异常和 RTTI。MSVC STL 使用 `_HAS_EXCEPTIONS=0` 和 `_HAS_STATIC_RTTI=0`，nlohmann-json 使用 `JSON_NOEXCEPTION=1`。可恢复错误通过现有返回值和 `mcdrLastError` 传回调用方。nlohmann-json 进入原本会抛异常的分支时会终止进程。
+
+x64 链接前，MSBuild 按需调用 `scripts/build-nrd.ps1`，用 CMake 构建相同设置的 NRD 和 ShaderMakeBlob。首次构建需要 PowerShell 7、CMake 和上游构建依赖。NVIDIA NGX 使用 SDK 随附的预编译静态库，内部保留 C++ 异常符号。
+
 ## 设计文档
 设计文档在 `docs/`，从 [`overview.md`](overview.md) 开始读：C ABI 契约、设备 / 交换链 / 异步三层、DLSS、帧生成、超分、mesh 与光追能力探测，以及构建与模块规则。源码注释只写“违反就会出错”的约束，数据流、不变式与已知缺陷都在文档里。
 

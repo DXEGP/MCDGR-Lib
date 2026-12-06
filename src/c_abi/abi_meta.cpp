@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 
 module mcdr.abi.common;
 
@@ -401,6 +402,14 @@ void MCDR_CALL mcdrSetLogLevel(int32_t level) {
     d3d12_mc::setLogLevel(level);
 }
 
+void MCDR_CALL mcdr_dx12SetFrameCallCounters(int32_t enabled) {
+    d3d12_mc::setFrameCallCounters(enabled != 0);
+}
+
+uint64_t MCDR_CALL mcdr_dx12TerrainDescriptorWriteCountV1(void) {
+    return d3d12_mc::terrainDescriptorWriteCount();
+}
+
 void MCDR_CALL mcdrSetShutdownTraceAlways(int32_t always) {
     d3d12_mc::setShutdownTraceAlways(always != 0);
 }
@@ -416,6 +425,7 @@ void MCDR_CALL mcdr_dx12SetEnvironment(const char* name, const char* value) {
     }
     (void)_putenv_s(name, value != nullptr ? value : "");
 }
+
 int32_t MCDR_CALL mcdrSetPixCapture(int32_t enabled) {
     return d3d12_mc::setPixCapture(enabled != 0);
 }
@@ -492,7 +502,8 @@ int32_t MCDR_CALL mcdr_dx12SetDlssOutput(mcdr_object* tex) {
 }
 
 int32_t MCDR_CALL mcdr_dx12SetDlssVendorDir(const char* utf8Dir) {
-    return mcdr_dlss_register_vendor_dir(utf8Dir, utf8Dir != nullptr ? static_cast<int32_t>(std::strlen(utf8Dir) + 1) : 0);
+    return mcdr_dlss_register_vendor_dir(
+        utf8Dir, utf8Dir != nullptr ? static_cast<int32_t>(std::strlen(utf8Dir) + 1) : 0);
 }
 
 }

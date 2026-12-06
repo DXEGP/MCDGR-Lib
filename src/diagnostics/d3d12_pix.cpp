@@ -29,7 +29,7 @@ bool pixIsDirectory(const std::wstring& path) {
 std::wstring pixSelfDirectory() {
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&gPixCapturer)), &self)
         || self == nullptr) {
         return std::wstring();
@@ -127,7 +127,7 @@ int ensurePixCapturerLoaded() {
         if (gPixCapturer) {
             dbgLogInfo("PIX GPU capture: capture layer loaded from %s", pixToUtf8(path).c_str());
             dbgLogInfo("PIX GPU capture: PIX has to be running to save a capture; expect a small "
-                       "per-frame overhead while the layer is loaded");
+                "per-frame overhead while the layer is loaded");
             gPixStatus = 1;
             return 1;
         }
@@ -145,8 +145,9 @@ int ensurePixCapturerLoaded() {
                 "[debug] pixDirectory (%s), %s and %s; this run captures nothing",
                 gPixDirectory.empty() ? "<empty>" : pixToUtf8(gPixDirectory).c_str(),
                 pixToUtf8(pixSelfDirectory()).c_str(),
-                pixDir.empty() ? "<no Microsoft PIX install under %ProgramFiles%>"
-                               : pixToUtf8(pixDir).c_str());
+                pixDir.empty()
+                    ? "<no Microsoft PIX install under %ProgramFiles%>"
+                    : pixToUtf8(pixDir).c_str());
     gPixStatus = -1;
     return -1;
 }
@@ -324,8 +325,8 @@ bool ensurePixTimingRuntime() {
                        static_cast<unsigned long>(GetLastError()));
         }
     }
-    const wchar_t* const runtimeNames[] = {L"WinPixEventRuntime.dll",
-                                           L"WinPixEventRuntime_OneCore.dll"};
+    constexpr const wchar_t* runtimeNames[] = {L"WinPixEventRuntime.dll",
+                                               L"WinPixEventRuntime_OneCore.dll"};
     for (const wchar_t* name : runtimeNames) {
         const std::wstring path = findPixRuntimeFile(name);
         if (path.empty()) {
@@ -405,7 +406,9 @@ int startPixTimingCapture(const char* utf8Path) {
     }
     auto* const job = new PixBeginJob();
     job->file = gPixTimingFilePath.c_str();
-    HANDLE thread = CreateThread(nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<void*>(&pixBeginThread)), job, 0, nullptr);
+    HANDLE thread = CreateThread(nullptr, 0,
+                                 reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<void*>(&
+                                     pixBeginThread)), job, 0, nullptr);
     if (thread == nullptr) {
         const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
         dbgLogError("PIX timing capture: CreateThread failed (HRESULT 0x%08lX)",
@@ -456,7 +459,9 @@ int stopPixTimingCapture() {
     if (gPixTimingEnd == nullptr) {
         return 0;
     }
-    HANDLE thread = CreateThread(nullptr, 0, reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<void*>(&pixEndThread)), nullptr, 0, nullptr);
+    HANDLE thread = CreateThread(nullptr, 0,
+                                 reinterpret_cast<LPTHREAD_START_ROUTINE>(reinterpret_cast<void*>(&
+                                     pixEndThread)), nullptr, 0, nullptr);
     if (thread == nullptr) {
         const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
         dbgLogError("PIX timing capture: CreateThread failed (HRESULT 0x%08lX)",

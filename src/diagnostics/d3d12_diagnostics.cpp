@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 #include <dbghelp.h>
 #include <cwchar>
 #pragma comment(lib, "dbghelp.lib")
@@ -57,6 +58,18 @@ static void emitLogLine(const char* level, const char* line) {
     std::fprintf(stderr, "%s\n", full);
     fflush(stderr);
     mirrorLogToFile(full);
+}
+
+void logFrameCallCounters() {
+    const auto calls = collectFrameCalls();
+    if (!calls) return;
+    char line[180]{};
+    std::snprintf(line, sizeof(line),
+                  "D3D12 calls/frame (%u): push=%.2f copy=%.3f execute=%.2f barrier=%.2f committed=%.2f",
+                  FrameCallAverages::sampleCount, (*calls)[FrameCall::PushDescriptors],
+                  (*calls)[FrameCall::CopyDescriptors], (*calls)[FrameCall::ExecuteCommandLists],
+                  (*calls)[FrameCall::ResourceBarrier], (*calls)[FrameCall::CreateCommittedResource]);
+    emitLogLine("INFO", line);
 }
 
 void dbgLog(const char* fmt, ...) {

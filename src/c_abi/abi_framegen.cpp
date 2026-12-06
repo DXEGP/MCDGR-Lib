@@ -2,7 +2,6 @@ module;
 
 #include "_d3d12_module_prelude.h"
 #include "mcdr_abi.h"
-#include <exception>
 
 module mcdr.abi.common;
 
@@ -23,25 +22,17 @@ int32_t MCDR_CALL mcdr_dx12BeginDisplayFrame(mcdr_command_ctx* context) {
 }
 
 int32_t MCDR_CALL mcdr_dx12AbortDisplayFrame(mcdr_command_ctx* context) {
-    try {
-        const auto result = abortDisplayFrame(context);
-        if (!result) {
-            mcdr::abi::setLastError("mcdr_dx12AbortDisplayFrame", result.error().message);
-            return -1;
-        }
-        if (display::retire(context) != 1) {
-            mcdr::abi::setLastError("mcdr_dx12AbortDisplayFrame", display::lastFailureText());
-            return -1;
-        }
-        vanilla::reset(context);
-        return 1;
-    } catch (const std::exception& failure) {
-        mcdr::abi::setLastError("mcdr_dx12AbortDisplayFrame", failure.what());
-        return -1;
-    } catch (...) {
-        mcdr::abi::setLastError("mcdr_dx12AbortDisplayFrame", "Display cancellation threw an unknown exception");
+    const auto result = abortDisplayFrame(context);
+    if (!result) {
+        mcdr::abi::setLastError("mcdr_dx12AbortDisplayFrame", result.error().message);
         return -1;
     }
+    if (display::retire(context) != 1) {
+        mcdr::abi::setLastError("mcdr_dx12AbortDisplayFrame", display::lastFailureText());
+        return -1;
+    }
+    vanilla::reset(context);
+    return 1;
 }
 
 int32_t MCDR_CALL mcdr_dx12FgPick(int32_t backend) {
@@ -69,7 +60,8 @@ int32_t MCDR_CALL mcdr_dx12FgSetMode(const mcdr_fg_dispatch* desc) {
 int32_t MCDR_CALL mcdr_dx12FgPrepare(const mcdr_fg_dispatch* description, uint64_t* token) {
     if (description == nullptr || token == nullptr) {
         if (token != nullptr) *token = 0;
-        mcdr::abi::setLastError("mcdr_dx12FgPrepare", "FG preparation requires a description and token output");
+        mcdr::abi::setLastError("mcdr_dx12FgPrepare",
+                                "FG preparation requires a description and token output");
         return MCDR_FG_PREPARE_INVALID_ARGUMENT;
     }
     const int32_t result = fgPrepareMode(*description, token);
@@ -78,7 +70,7 @@ int32_t MCDR_CALL mcdr_dx12FgPrepare(const mcdr_fg_dispatch* description, uint64
 }
 
 int32_t MCDR_CALL mcdr_dx12CommitPreparedConfiguration(uint64_t srToken,
-    uint64_t fgToken, int32_t antiAliasing) {
+                                                       uint64_t fgToken, int32_t antiAliasing) {
     return fgCommitPreparedConfiguration(fgToken, srToken, antiAliasing);
 }
 

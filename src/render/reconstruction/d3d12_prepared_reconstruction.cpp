@@ -52,8 +52,8 @@ bool prepareDlssCamera(const mcdr_vanilla_frame_input& frame, bool reset) {
         frame.current.origin[2] - frame.previous.origin[2]};
     for (int row = 0; row < 3; ++row)
         previousView[12 + row] = frame.previous.viewRotation[row] * static_cast<float>(delta[0]) +
-            frame.previous.viewRotation[4 + row] * static_cast<float>(delta[1]) +
-            frame.previous.viewRotation[8 + row] * static_cast<float>(delta[2]);
+                                 frame.previous.viewRotation[4 + row] * static_cast<float>(delta[1]) +
+                                 frame.previous.viewRotation[8 + row] * static_cast<float>(delta[2]);
     multiplyCamera(frame.current.projection, frame.current.viewRotation, constants.viewProjection);
     multiplyCamera(frame.previous.projection, previousView, constants.prevViewProjection);
     std::memcpy(constants.projection, frame.current.projection, sizeof(constants.projection));
@@ -73,7 +73,8 @@ bool prepareDlssCamera(const mcdr_vanilla_frame_input& frame, bool reset) {
     constants.cameraNear = frame.current.nearPlane;
     constants.cameraFar = frame.current.farPlane;
     constants.cameraFovRadians = frame.current.verticalFovRadians;
-    constants.cameraAspectRatio = static_cast<float>(frame.displayWidth) / static_cast<float>(frame.displayHeight);
+    constants.cameraAspectRatio = static_cast<float>(frame.displayWidth) / static_cast<float>(frame.
+                                      displayHeight);
     constants.depthInverted = 1;
     constants.cameraMotionIncluded = 1;
     constants.reset = reset ? 1u : 0u;
@@ -94,7 +95,7 @@ void invalidatePreparedReconstructionHistory() {
 }
 
 int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
-    const void* preparedCopy, const void* requestCopy) {
+                                   const void* preparedCopy, const void* requestCopy) {
     auto* context = static_cast<CommandContext*>(rawContext);
     if (!context || !frameCopy || !preparedCopy || !requestCopy) return -1;
     const auto& frame = *static_cast<const mcdr_vanilla_frame_input*>(frameCopy);
@@ -108,13 +109,13 @@ int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
         std::lock_guard<std::mutex> lock(receipt.mutex);
         invalidationGeneration = receipt.invalidationGeneration;
         compatible = receipt.valid && (frame.flags & 1u) != 0 &&
-            receipt.identity.realFrameId == frame.previousRealFrameId &&
-            receipt.identity.worldEpoch == frame.identity.worldEpoch &&
-            receipt.identity.configVersion == frame.identity.configVersion &&
-            receipt.identity.resourceVersion == frame.identity.resourceVersion &&
-            receipt.historyGeneration == frame.historyGeneration &&
-            receipt.consumer == prepared.consumer &&
-            receipt.backend == frame.settings.reconstructionBackend;
+                     receipt.identity.realFrameId == frame.previousRealFrameId &&
+                     receipt.identity.worldEpoch == frame.identity.worldEpoch &&
+                     receipt.identity.configVersion == frame.identity.configVersion &&
+                     receipt.identity.resourceVersion == frame.identity.resourceVersion &&
+                     receipt.historyGeneration == frame.historyGeneration &&
+                     receipt.consumer == prepared.consumer &&
+                     receipt.backend == frame.settings.reconstructionBackend;
         receipt.valid = false;
     }
     double cameraDistanceSquared = 0;
@@ -122,7 +123,8 @@ int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
     for (uint32_t axis = 0; axis < 3; ++axis) {
         const double displacement = frame.current.origin[axis] - frame.previous.origin[axis];
         cameraDistanceSquared += displacement * displacement;
-        cameraDirectionDot += frame.current.viewRotation[2 + axis * 4] * frame.previous.viewRotation[2 + axis * 4];
+        cameraDirectionDot += frame.current.viewRotation[2 + axis * 4] * frame.previous.viewRotation[
+            2 + axis * 4];
     }
     const bool cameraCut = cameraDistanceSquared > 64.0 * 64.0 || cameraDirectionDot < 0.0f;
     const bool reset = !compatible || cameraCut || prepared.resetReasons != 0 || (request.flags & 1u) != 0;
@@ -143,23 +145,29 @@ int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
         return reinterpret_cast<Dx12Object*>(binding.object);
     };
     for (const auto* binding : {&prepared.color, &prepared.depth, &prepared.motion,
-        &prepared.exposure, &prepared.reactive, &prepared.composition, &prepared.responsive, &request.output})
+                                &prepared.exposure, &prepared.reactive, &prepared.composition,
+                                &prepared.responsive, &request.output})
         if (binding->object) retainObjectForRecording(context, texture(*binding));
     if (prepared.consumer == 1) {
         if ((frame.flags & 1u) == 0) return -1;
         return finish(applyTaaToTexture(context, texture(prepared.color), texture(prepared.motion),
-            static_cast<float>(frame.current.jitterX), static_cast<float>(frame.current.jitterY),
-            static_cast<float>(frame.previous.jitterX), static_cast<float>(frame.previous.jitterY),
-            frame.settings.taaBlend, reset ? 1 : 0, frame.settings.taaSharpness));
+                                        static_cast<float>(frame.current.jitterX),
+                                        static_cast<float>(frame.current.jitterY),
+                                        static_cast<float>(frame.previous.jitterX),
+                                        static_cast<float>(frame.previous.jitterY),
+                                        frame.settings.taaBlend, reset ? 1 : 0, frame.settings.taaSharpness));
     }
     if (prepared.consumer != 2 && prepared.consumer != 3) return -1;
     if (frame.settings.reconstructionBackend == MCDR_SR_BACKEND_NONE) return -1;
     if ((frame.current.flags & 1u) == 0) return -1;
     if (frame.settings.reconstructionBackend == MCDR_SR_BACKEND_DLSS) {
         if (!prepareDlssCamera(frame, reset)) return -1;
-        const auto quality = frame.settings.antiAliasing == 3 ? 4 : static_cast<int32_t>(frame.settings.dlssQuality);
+        const auto quality = frame.settings.antiAliasing == 3
+                                 ? 4
+                                 : static_cast<int32_t>(frame.settings.dlssQuality);
         if (mcdr_dlss_request_quality(quality) < 0 ||
-            mcdr_dlss_request_preset(static_cast<int32_t>(frame.settings.dlssPreset)) < 0) return -1;
+            mcdr_dlss_request_preset(static_cast<int32_t>(frame.settings.dlssPreset)) < 0)
+            return -1;
     }
     if (prepared.consumer == 3) {
         mcdr_dlss_input input{};
@@ -169,13 +177,19 @@ int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
         input.targetHeight = static_cast<int32_t>(frame.displayHeight);
         input.jitterOffsetX = static_cast<float>(frame.current.jitterX);
         input.jitterOffsetY = -static_cast<float>(frame.current.jitterY);
-        input.mvScaleX = frame.motionScaleX; input.mvScaleY = frame.motionScaleY;
-        input.preExposure = frame.preExposure; input.exposureScale = 1;
+        input.mvScaleX = frame.motionScaleX;
+        input.mvScaleY = frame.motionScaleY;
+        input.preExposure = frame.preExposure;
+        input.exposureScale = 1;
         input.exposureMode = prepared.exposure.object ? MCDR_DLSS_EXPOSURE_AUTO : MCDR_DLSS_EXPOSURE_NONE;
-        input.nearZ = frame.current.nearPlane; input.farZ = frame.current.farPlane;
-        input.depthInverted = 1; input.reset = reset ? 1u : 0u;
-        input.pInColor = prepared.color.object; input.pInDepth = prepared.depth.object;
-        input.pInMotionVectors = prepared.motion.object; input.pInOutput = request.output.object;
+        input.nearZ = frame.current.nearPlane;
+        input.farZ = frame.current.farPlane;
+        input.depthInverted = 1;
+        input.reset = reset ? 1u : 0u;
+        input.pInColor = prepared.color.object;
+        input.pInDepth = prepared.depth.object;
+        input.pInMotionVectors = prepared.motion.object;
+        input.pInOutput = request.output.object;
         input.pInExposure = prepared.exposure.object;
         return finish(applyDlssToTexture(context, input));
     }
@@ -186,20 +200,28 @@ int evaluatePreparedReconstruction(void* rawContext, const void* frameCopy,
     dispatch.displayHeight = static_cast<int32_t>(frame.displayHeight);
     dispatch.jitterOffsetX = static_cast<float>(frame.current.jitterX);
     dispatch.jitterOffsetY = -static_cast<float>(frame.current.jitterY);
-    dispatch.motionVectorScaleX = frame.motionScaleX; dispatch.motionVectorScaleY = frame.motionScaleY;
-    dispatch.preExposure = frame.preExposure; dispatch.frameTimeDeltaMs = frame.frameDeltaMs;
-    dispatch.cameraNear = frame.current.nearPlane; dispatch.cameraFar = frame.current.farPlane;
+    dispatch.motionVectorScaleX = frame.motionScaleX;
+    dispatch.motionVectorScaleY = frame.motionScaleY;
+    dispatch.preExposure = frame.preExposure;
+    dispatch.frameTimeDeltaMs = frame.frameDeltaMs;
+    dispatch.cameraNear = frame.current.nearPlane;
+    dispatch.cameraFar = frame.current.farPlane;
     dispatch.cameraVerticalFov = frame.current.verticalFovRadians;
     dispatch.sharpness = frame.settings.providerSharpness;
-    dispatch.reset = reset ? 1 : 0; dispatch.hdrInput = frame.colorEncoding == 3 ? 1 : 0;
+    dispatch.reset = reset ? 1 : 0;
+    dispatch.hdrInput = frame.colorEncoding == 3 ? 1 : 0;
     dispatch.backend = static_cast<int32_t>(frame.settings.reconstructionBackend);
-    dispatch.pColorInput = prepared.color.object; dispatch.pColorOutput = request.output.object;
-    dispatch.pDepth = prepared.depth.object; dispatch.pMotionVectors = prepared.motion.object;
+    dispatch.pColorInput = prepared.color.object;
+    dispatch.pColorOutput = request.output.object;
+    dispatch.pDepth = prepared.depth.object;
+    dispatch.pMotionVectors = prepared.motion.object;
     dispatch.pExposure = prepared.exposure.object;
     dispatch.pReactiveMask = dispatch.backend == MCDR_SR_BACKEND_XESS
-        ? prepared.responsive.object : prepared.reactive.object;
+                                 ? prepared.responsive.object
+                                 : prepared.reactive.object;
     dispatch.pTransparencyAndComposition = prepared.composition.object;
-    dispatch.cameraAspectRatio = static_cast<float>(frame.displayWidth) / static_cast<float>(frame.displayHeight);
+    dispatch.cameraAspectRatio = static_cast<float>(frame.displayWidth) / static_cast<float>(frame.
+                                     displayHeight);
     dispatch.viewSpaceToMetersFactor = frame.viewSpaceToMeters;
     return finish(srEvaluateFrame(context, dispatch));
 }

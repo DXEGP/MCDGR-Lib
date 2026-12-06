@@ -100,10 +100,14 @@ public:
             result.barriers.clear();
             result.uses.clear();
         };
-        if (poisoned) { reject("recording failed; reset is required"); return; }
+        if (poisoned) {
+            reject("recording failed; reset is required");
+            return;
+        }
         if (pass == 0 || pass <= lastPass || (count != 0 && uses == nullptr) ||
             (effects & ~kAllGraphics) != 0) {
-            reject("invalid pass declaration"); return;
+            reject("invalid pass declaration");
+            return;
         }
         result.uses.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
@@ -111,27 +115,33 @@ public:
             if (use.resource == nullptr || use.version == 0 || use.subresourceCount == 0 ||
                 use.totalSubresources == 0 ||
                 (use.subresource != UINT32_MAX && (use.subresource >= use.totalSubresources ||
-                 use.subresourceCount > use.totalSubresources - use.subresource)) ||
+                                                   use.subresourceCount > use.totalSubresources - use.
+                                                   subresource)) ||
                 (use.subresource == UINT32_MAX && use.subresourceCount != use.totalSubresources)) {
-                reject("invalid resource identity, version, or subresource range"); return;
+                reject("invalid resource identity, version, or subresource range");
+                return;
             }
             if (!validBits(use.initialState) || !validState(use.access, use.requiredState) ||
                 use.externalState == ExternalState::Unknown ||
                 (use.externalState != ExternalState::Known &&
                  use.externalState != ExternalState::Unchanged) ||
                 (use.externalState == ExternalState::Known && !validBits(use.postExternalState))) {
-                reject("invalid access/state or unknown external resource state"); return;
+                reject("invalid access/state or unknown external resource state");
+                return;
             }
             for (const ResourceUse& prior : result.uses) {
                 if (prior.resource == use.resource &&
                     (prior.version != use.version || prior.totalSubresources != use.totalSubresources)) {
-                    reject("conflicting same-pass resource identity"); return;
+                    reject("conflicting same-pass resource identity");
+                    return;
                 }
                 if (overlaps(prior, use) && (writes(prior.access) || writes(use.access) ||
-                    prior.requiredState != use.requiredState || prior.initialState != use.initialState ||
-                    prior.externalState != use.externalState ||
-                    prior.postExternalState != use.postExternalState)) {
-                    reject("conflicting same-pass resource uses"); return;
+                                             prior.requiredState != use.requiredState || prior.initialState !=
+                                             use.initialState ||
+                                             prior.externalState != use.externalState ||
+                                             prior.postExternalState != use.postExternalState)) {
+                    reject("conflicting same-pass resource uses");
+                    return;
                 }
             }
             result.uses.push_back(use);
@@ -140,35 +150,44 @@ public:
         for (const ResourceUse& use : result.uses) {
             auto known = versions.find(use.resource);
             if (known != versions.end() && use.version != known->second) {
-                reject("resource incarnation changed within the frame"); return;
+                reject("resource incarnation changed within the frame");
+                return;
             }
             const auto tracked = frontiers.find(use.resource);
             if (tracked != frontiers.end() && tracked->second.size() != use.totalSubresources) {
-                reject("resource subresource layout changed within the frame"); return;
+                reject("resource subresource layout changed within the frame");
+                return;
             }
             bool needsUav = false;
             const uint32_t first = use.subresource == UINT32_MAX ? 0 : use.subresource;
             if (tracked != frontiers.end()) {
-                for (uint32_t subresource = first; subresource < first + use.subresourceCount; ++subresource) {
+                for (uint32_t subresource = first; subresource < first + use.subresourceCount; ++
+                     subresource) {
                     const auto& prior = tracked->second[subresource];
-                    addDependency(result, prior.writer, use.resource, reads(use.access), false, writes(use.access));
-                    if (writes(use.access)) addDependency(result, prior.reader, use.resource, false, true, false);
+                    addDependency(result, prior.writer, use.resource, reads(use.access), false,
+                                  writes(use.access));
+                    if (writes(use.access)) addDependency(result, prior.reader, use.resource, false, true,
+                                                          false);
                     needsUav = needsUav || (use.initialState == kUavState &&
-                        use.requiredState == kUavState && prior.exitState == kUavState &&
-                        (prior.lastWrites || writes(use.access)));
+                                            use.requiredState == kUavState && prior.exitState == kUavState &&
+                                            (prior.lastWrites || writes(use.access)));
                 }
             }
             if (needsUav && std::none_of(result.barriers.begin(), result.barriers.end(),
-                [&use](const Barrier& barrier) { return barrier.uav && barrier.resource == use.resource; })) {
+                                         [&use](const Barrier& barrier) {
+                                             return barrier.uav && barrier.resource == use.resource;
+                                         })) {
                 result.barriers.push_back({use.resource, UINT32_MAX, kUavState, kUavState, true});
             }
             if (use.initialState != use.requiredState) {
-                for (uint32_t subresource = first; subresource < first + use.subresourceCount; ++subresource) {
+                for (uint32_t subresource = first; subresource < first + use.subresourceCount; ++
+                     subresource) {
                     const auto duplicate = std::find_if(result.barriers.begin(), result.barriers.end(),
-                        [&use, subresource](const Barrier& barrier) {
-                            return !barrier.uav && barrier.resource == use.resource &&
-                                   barrier.subresource == subresource;
-                        });
+                                                        [&use, subresource](const Barrier& barrier) {
+                                                            return !barrier.uav && barrier.resource == use.
+                                                                   resource &&
+                                                                   barrier.subresource == subresource;
+                                                        });
                     if (duplicate == result.barriers.end()) {
                         result.barriers.push_back({use.resource, subresource, use.initialState,
                                                    use.requiredState, false});
@@ -198,7 +217,8 @@ public:
                     prior.reader = result.pass;
                 }
                 prior.exitState = use.externalState == ExternalState::Known
-                    ? use.postExternalState : use.requiredState;
+                                      ? use.postExternalState
+                                      : use.requiredState;
                 prior.lastWrites = writes(use.access);
             }
         }
@@ -230,10 +250,11 @@ private:
                               bool raw, bool war, bool waw) {
         if (pass == 0 || (!raw && !war && !waw)) return;
         auto found = std::find_if(result.dependencies.begin(), result.dependencies.end(),
-            [pass, resource](const Dependency& dependency) {
-                return dependency.priorPass == pass && dependency.resource == resource;
-            });
-        if (found == result.dependencies.end()) result.dependencies.push_back({pass, resource, raw, war, waw});
+                                  [pass, resource](const Dependency& dependency) {
+                                      return dependency.priorPass == pass && dependency.resource == resource;
+                                  });
+        if (found == result.dependencies.end()) result.dependencies.
+                                                       push_back({pass, resource, raw, war, waw});
         else {
             found->readAfterWrite |= raw;
             found->writeAfterRead |= war;

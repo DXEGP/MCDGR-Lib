@@ -73,7 +73,8 @@ struct alignas(void*) Subobject {
 
 using StreamRenderTargets = D3D12_RT_FORMAT_ARRAY;
 
-inline void appendSubobjects(std::vector<unsigned char>&) {}
+void appendSubobjects(std::vector<unsigned char>&) {
+}
 
 template <typename T, typename... Rest>
 void appendSubobjects(std::vector<unsigned char>& bytes, const T& first, const Rest&... rest) {
@@ -118,7 +119,7 @@ struct MeshRootSigInfo {
     std::vector<PipelineDesc::Binding> bindings;
     UINT segmentParam = 0;
     UINT geometryParam = 0;
-    bool visibleWork = false;
+    MeshRootLayout layout = MeshRootLayout::Standard;
     UINT constantBytes = 0;
     UINT constantParam = UINT_MAX;
     bool registered = false;
@@ -128,12 +129,12 @@ std::mutex gMeshRootSigMutex;
 std::unordered_map<uint64_t, MeshRootSigInfo> gMeshRootSigs;
 
 void recordMeshRootSig(uint64_t handle, const std::vector<PipelineDesc::Binding>& bindings,
-                       UINT segmentParam, UINT geometryParam, bool visibleWork,
+                       UINT segmentParam, UINT geometryParam, MeshRootLayout layout,
                        UINT constantBytes, UINT constantParam) {
     std::lock_guard<std::mutex> lock(gMeshRootSigMutex);
     auto& info = gMeshRootSigs[handle];
-    info = MeshRootSigInfo{bindings, segmentParam, geometryParam, visibleWork, constantBytes,
-        constantParam};
+    info = MeshRootSigInfo{bindings, segmentParam, geometryParam, layout, constantBytes,
+                           constantParam};
     info.registered = true;
 }
 
@@ -163,9 +164,11 @@ mcdr::Result<void*> createMeshPipelineImpl(const MeshPipelineDesc& desc, uint64_
         return mcdr::err("createMeshPipeline", "color target count does not match its descriptors");
     }
     if (desc.rasterMotion && (!desc.hasDepth || desc.psDxil.empty() || desc.colorCount < 2 ||
-        toDxgiFormat(desc.colorTargets.back().format) != DXGI_FORMAT_R32G32B32A32_FLOAT ||
-        desc.colorTargets.back().writeMask != D3D12_COLOR_WRITE_ENABLE_ALL)) {
-        return mcdr::err("createMeshPipeline", "raster motion requires depth, a pixel shader and a final full RGBA32_FLOAT raw target");
+                              toDxgiFormat(desc.colorTargets.back().format) != DXGI_FORMAT_R32G32B32A32_FLOAT
+                              ||
+                              desc.colorTargets.back().writeMask != D3D12_COLOR_WRITE_ENABLE_ALL)) {
+        return mcdr::err("createMeshPipeline",
+                         "raster motion requires depth, a pixel shader and a final full RGBA32_FLOAT raw target");
     }
 
     ComPtr<ID3D12Device2> device2;
@@ -227,6 +230,7 @@ mcdr::Result<void*> createMeshPipelineImpl(const MeshPipelineDesc& desc, uint64_
     UINT meshSegmentParam = 0;
     UINT meshGeometryParam = 0;
     bool meshVisibleWork = false;
+    ComPtr<ID3D12CommandSignature> terrainLayerSignature;
     UINT meshConstantParam = static_cast<UINT>(params.size());
     if (desc.pushConstantBytes > 128 || desc.pushConstantBytes % 4 != 0 ||
         cbvRegs.size() * 2 + (srvRanges.empty() ? 0 : 1) + desc.pushConstantBytes / 4 > 64) {
@@ -238,50 +242,64 @@ mcdr::Result<void*> createMeshPipelineImpl(const MeshPipelineDesc& desc, uint64_
             return mcdr::err("createMeshPipeline", "External root signature metadata is unavailable");
         if (info.constantBytes != desc.pushConstantBytes)
             return mcdr::err("createMeshPipeline", "External root layout does not match pipeline");
-        if (info.bindings.size() != desc.bindings.size() || !std::equal(info.bindings.begin(), info.bindings.end(),
-                desc.bindings.begin(), [](const PipelineDesc::Binding& expected, const PipelineDesc::Binding& actual) {
+        if (info.bindings.size() != desc.bindings.size() || !std::equal(
+                info.bindings.begin(), info.bindings.end(),
+                desc.bindings.begin(), [](const PipelineDesc::Binding& expected,
+                                          const PipelineDesc::Binding& actual) {
                     return expected.type == actual.type && expected.reg == actual.reg;
                 }))
             return mcdr::err("createMeshPipeline", "External root binding type/register layout differs");
-        ID3D12RootSignature* external = reinterpret_cast<ID3D12RootSignature*>(
-            static_cast<uintptr_t>(externalRootSignature));
+        auto external = reinterpret_cast<ID3D12RootSignature*>(
+            externalRootSignature);
         external->AddRef();
         rootSig.Attach(external);
         meshConstantParam = info.constantParam;
         meshSegmentParam = info.segmentParam;
         meshGeometryParam = info.geometryParam;
-        meshVisibleWork = info.visibleWork;
+        meshVisibleWork = info.layout == MeshRootLayout::VisiblePage || info.layout == MeshRootLayout::VisibleLayer;
+        if (info.layout == MeshRootLayout::VisibleLayer) {
+            D3D12_INDIRECT_ARGUMENT_DESC args[2]{};
+            args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+            args[0].Constant.RootParameterIndex = info.geometryParam + 1u;
+            args[0].Constant.Num32BitValuesToSet = 2;
+            args[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+            const D3D12_COMMAND_SIGNATURE_DESC signature{terrainLayerCommandBytes, 2, args, 0};
+            const auto created = mcdr::checkHr(deviceContext().device->CreateCommandSignature(
+                &signature, rootSig.Get(), IID_PPV_ARGS(&terrainLayerSignature)), "Create terrain layer signature");
+            if (!created) return std::unexpected(created.error());
+        }
         dbgLogInfo("createMeshPipeline: rs=0x%llx segParam=%u geoParam=%u as=%d\n",
                    static_cast<unsigned long long>(externalRootSignature), info.segmentParam,
                    info.geometryParam, desc.asDxil.empty() ? 0 : 1);
     } else {
-    if (desc.pushConstantBytes != 0) {
-        D3D12_ROOT_PARAMETER parameter{};
-        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        parameter.Constants = {0, 1, desc.pushConstantBytes / 4};
-        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-        params.push_back(parameter);
-        rsDesc.NumParameters = static_cast<UINT>(params.size());
-        rsDesc.pParameters = params.data();
-    }
-    ComPtr<ID3DBlob> rsBlob, rsErr;
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned{};
-    versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
-    versioned.Desc_1_0 = rsDesc;
-    hr = D3D12SerializeVersionedRootSignature(&versioned, &rsBlob, &rsErr);
-    if (FAILED(hr)) {
-        std::string msg = "D3D12SerializeVersionedRootSignature hr=" + hrHex(hr);
-        if (rsErr && rsErr->GetBufferSize() > 0) {
-            msg += " ";
-            msg.append(static_cast<const char*>(rsErr->GetBufferPointer()), rsErr->GetBufferSize());
+        if (desc.pushConstantBytes != 0) {
+            D3D12_ROOT_PARAMETER parameter{};
+            parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            parameter.Constants = {0, 1, desc.pushConstantBytes / 4};
+            parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            params.push_back(parameter);
+            rsDesc.NumParameters = static_cast<UINT>(params.size());
+            rsDesc.pParameters = params.data();
         }
-        return mcdr::err("createMeshPipeline", std::move(msg));
-    }
-    hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                                                     IID_PPV_ARGS(&rootSig));
-    if (FAILED(hr)) {
-        return mcdr::err("createMeshPipeline", "CreateRootSignature hr=" + hrHex(hr));
-    }
+        ComPtr<ID3DBlob> rsBlob, rsErr;
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC versioned{};
+        versioned.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+        versioned.Desc_1_0 = rsDesc;
+        hr = D3D12SerializeVersionedRootSignature(&versioned, &rsBlob, &rsErr);
+        if (FAILED(hr)) {
+            std::string msg = "D3D12SerializeVersionedRootSignature hr=" + hrHex(hr);
+            if (rsErr && rsErr->GetBufferSize() > 0) {
+                msg += " ";
+                msg.append(static_cast<const char*>(rsErr->GetBufferPointer()), rsErr->GetBufferSize());
+            }
+            return mcdr::err("createMeshPipeline", std::move(msg));
+        }
+        hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(),
+                                                         rsBlob->GetBufferSize(),
+                                                         IID_PPV_ARGS(&rootSig));
+        if (FAILED(hr)) {
+            return mcdr::err("createMeshPipeline", "CreateRootSignature hr=" + hrHex(hr));
+        }
     }
 
     D3D12_BLEND_DESC blend{};
@@ -365,7 +383,8 @@ mcdr::Result<void*> createMeshPipelineImpl(const MeshPipelineDesc& desc, uint64_
     using StreamPs = Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE>;
     using StreamBlend = Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC>;
     using StreamRaster = Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC>;
-    using StreamDepth = Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC>;
+    using StreamDepth = Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC>
+        ;
     using StreamRtv = Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
                                 StreamRenderTargets>;
     using StreamDsv = Subobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT>;
@@ -430,6 +449,7 @@ mcdr::Result<void*> createMeshPipelineImpl(const MeshPipelineDesc& desc, uint64_
     pipeline->segmentParam = meshSegmentParam;
     pipeline->geometryParam = meshGeometryParam;
     pipeline->meshVisibleWork = meshVisibleWork;
+    pipeline->terrainLayerSignature = std::move(terrainLayerSignature);
 
     auto buildPso = [&](bool withAs, bool withPs, ComPtr<ID3D12PipelineState>& out) -> mcdr::Result<void> {
         std::vector<unsigned char> stream;
@@ -440,18 +460,18 @@ mcdr::Result<void*> createMeshPipelineImpl(const MeshPipelineDesc& desc, uint64_
         appendSubobjects(stream, sBlend, sRaster, sDepth, sRtv, sDsv, sSample, sMask);
 
         D3D12_PIPELINE_STATE_STREAM_DESC sd{};
-        sd.SizeInBytes = static_cast<SIZE_T>(stream.size());
+        sd.SizeInBytes = stream.size();
         sd.pPipelineStateSubobjectStream = stream.data();
 
         dbgLogInfo("createMeshPipeline: stream=%zuB as=%d ps=%d rt=%d dsv=%d cull=%d wire=%d\n",
-               static_cast<size_t>(sd.SizeInBytes), withAs ? 1 : 0, withPs ? 1 : 0, numRT,
-               static_cast<int>(sDsv.payload), desc.cullEnabled ? 1 : 0, desc.polygonMode == 1 ? 1 : 0);
+                   static_cast<size_t>(sd.SizeInBytes), withAs ? 1 : 0, withPs ? 1 : 0, numRT,
+                   static_cast<int>(sDsv.payload), desc.cullEnabled ? 1 : 0, desc.polygonMode == 1 ? 1 : 0);
         const HRESULT h = device2->CreatePipelineState(&sd, IID_PPV_ARGS(&out));
         if (FAILED(h)) {
             ComPtr<ID3D12InfoQueue> iq;
             if (SUCCEEDED(device2->QueryInterface(IID_PPV_ARGS(&iq))) && iq) {
                 const UINT64 stored = iq->GetNumStoredMessages();
-                dbgLogWarn("PSO infoqueue: %llu stored message(s)", (unsigned long long)stored);
+                dbgLogWarn("PSO infoqueue: %llu stored message(s)", static_cast<unsigned long long>(stored));
                 for (UINT64 k = 0; k < stored && k < 8; ++k) {
                     SIZE_T len = 0;
                     if (FAILED(iq->GetMessage(k, nullptr, &len)) || len == 0) continue;
@@ -482,7 +502,7 @@ mcdr::Result<void*> createMeshPipelineImpl(const MeshPipelineDesc& desc, uint64_
         if (!r) return std::unexpected(r.error());
     }
 
-    return static_cast<void*>(pipeline.release());
+    return pipeline.release();
 }
 
 }
@@ -496,12 +516,13 @@ mcdr::Result<void> dispatchMesh(void* ctxHandle, int x, int y, int z) {
         return mcdr::err("dispatchMesh", "command list is not open");
     }
     if (!ctx->inRenderPass) return mcdr::err("dispatchMesh", "render pass is not open");
-    if (!ctx->currentPipeline || !ctx->currentPipeline->isMesh || !ctx->cachedPso)
+    if (!ctx->currentPipeline || !ctx->currentPipeline->isMesh)
         return mcdr::err("dispatchMesh", "mesh pipeline is not bound");
     if (x <= 0 || y <= 0 || z <= 0 || x > 65535 || y > 65535 || z > 65535
         || static_cast<uint64_t>(x) * y * z > (1ull << 22))
         return mcdr::err("dispatchMesh", "invalid group counts (axis <=65535, product <=4194304)");
 
+    if (const auto ready = ensureGraphicsState(ctx); !ready) return std::unexpected(ready.error());
     ComPtr<ID3D12GraphicsCommandList6> list6;
     HRESULT hr = ctx->commandList->QueryInterface(IID_PPV_ARGS(&list6));
     if (FAILED(hr) || !list6) {
@@ -521,10 +542,13 @@ mcdr::Result<void> dispatchMesh(void* ctxHandle, int x, int y, int z) {
 namespace d3d12_mc {
 
 mcdr::Result<uint64_t> createMeshRootSignature(const std::vector<PipelineDesc::Binding>& bindings,
-                                               bool meshExtras, bool visibleWork, uint32_t pushConstantBytes) {
+                                               MeshRootLayout layout, uint32_t pushConstantBytes) {
     if (const auto r = ensureDevice(); !r)
         return mcdr::err("createMeshRootSignature", r.error().message);
 
+    const bool meshExtras = layout != MeshRootLayout::Standard;
+    const bool visibleWork = layout == MeshRootLayout::VisiblePage;
+    const bool visibleLayer = layout == MeshRootLayout::VisibleLayer;
     std::vector<uint8_t> cbvRegs;
     std::vector<D3D12_DESCRIPTOR_RANGE> srvRanges;
     std::vector<D3D12_STATIC_SAMPLER_DESC> staticSamplers;
@@ -561,7 +585,6 @@ mcdr::Result<uint64_t> createMeshRootSignature(const std::vector<PipelineDesc::B
     sectionRange.BaseShaderRegister = 16;
     const D3D12_DESCRIPTOR_RANGE geometryRanges[3] = {vbRange, ibRange, sectionRange};
 
-
     std::vector<D3D12_ROOT_PARAMETER> params;
     params.reserve(cbvRegs.size() + 3);
     for (uint8_t reg : cbvRegs) {
@@ -582,8 +605,10 @@ mcdr::Result<uint64_t> createMeshRootSignature(const std::vector<PipelineDesc::B
     }
     if (meshExtras) {
         params.push_back(segmentCbv);
-        if (visibleWork) {
-            for (UINT shaderRegister = 14; shaderRegister <= 16; ++shaderRegister) {
+        if (visibleWork || visibleLayer) {
+            const UINT first = visibleLayer ? terrainPageMetadataRegister : 14u;
+            const UINT last = visibleLayer ? terrainPageMetadataRegister : 16u;
+            for (UINT shaderRegister = first; shaderRegister <= last; ++shaderRegister) {
                 D3D12_ROOT_PARAMETER parameter{};
                 parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
                 parameter.Descriptor.ShaderRegister = shaderRegister;
@@ -593,7 +618,7 @@ mcdr::Result<uint64_t> createMeshRootSignature(const std::vector<PipelineDesc::B
             D3D12_ROOT_PARAMETER base{};
             base.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             base.Constants.ShaderRegister = 9;
-            base.Constants.Num32BitValues = 1;
+            base.Constants.Num32BitValues = visibleLayer ? 2u : 1u;
             base.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             params.push_back(base);
         } else {
@@ -610,7 +635,7 @@ mcdr::Result<uint64_t> createMeshRootSignature(const std::vector<PipelineDesc::B
     const UINT geometryParam = segmentParam + 1u;
     const UINT constantParam = static_cast<UINT>(params.size());
     const size_t rootDwords = cbvRegs.size() * 2 + (srvRanges.empty() ? 0 : 1) +
-        (meshExtras ? (visibleWork ? 9 : 3) : 0) + pushConstantBytes / 4;
+                              (meshExtras ? (visibleLayer ? 6 : visibleWork ? 9 : 3) : 0) + pushConstantBytes / 4;
     if (pushConstantBytes > 128 || pushConstantBytes % 4 != 0 || rootDwords > 64) {
         return mcdr::err("createMeshRootSignature", "root constant size or root DWORD budget exceeded");
     }
@@ -628,6 +653,7 @@ mcdr::Result<uint64_t> createMeshRootSignature(const std::vector<PipelineDesc::B
     rsDesc.NumStaticSamplers = static_cast<UINT>(staticSamplers.size());
     rsDesc.pStaticSamplers = staticSamplers.empty() ? nullptr : staticSamplers.data();
     rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    if (visibleLayer) rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
     if (!meshExtras) {
         rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     }
@@ -652,16 +678,16 @@ mcdr::Result<uint64_t> createMeshRootSignature(const std::vector<PipelineDesc::B
         return mcdr::err("createMeshRootSignature", "CreateRootSignature hr=" + hrHex(hr));
     }
     ID3D12RootSignature* raw = rootSig.Detach();
-    const uint64_t handle = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(raw));
+    const uint64_t handle = reinterpret_cast<uintptr_t>(raw);
     recordMeshRootSig(handle, bindings, meshExtras ? segmentParam : 0, meshExtras ? geometryParam : 0,
-        visibleWork, pushConstantBytes, pushConstantBytes ? constantParam : UINT_MAX);
+                      layout, pushConstantBytes, pushConstantBytes ? constantParam : UINT_MAX);
     return handle;
 }
 
 void releaseMeshRootSignature(uint64_t rootSignature) {
     if (rootSignature == 0) return;
     forgetMeshRootSig(rootSignature);
-    auto* sig = reinterpret_cast<ID3D12RootSignature*>(static_cast<uintptr_t>(rootSignature));
+    auto* sig = reinterpret_cast<ID3D12RootSignature*>(rootSignature);
     sig->Release();
 }
 

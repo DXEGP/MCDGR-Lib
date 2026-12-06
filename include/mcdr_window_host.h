@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-typedef struct MCDR_WindowHost MCDR_WindowHost;
+using MCDR_WindowHost = struct MCDR_WindowHost;
 
 MCDR_WindowHost* mcdr_host_create(void* parentHwnd, int32_t width, int32_t height);
 

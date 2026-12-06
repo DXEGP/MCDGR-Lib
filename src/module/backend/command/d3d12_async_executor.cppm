@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 
 export module mcdr.d3d12.async_executor;
 
@@ -54,6 +55,7 @@ public:
         UINT64 bundlesExecuted = 0;
         UINT64 barriersExecuted = 0;
     };
+
     Stats getStats() const;
 
 private:
@@ -84,7 +86,7 @@ private:
 };
 
 mcdr::Result<void> MainCommandExecutor::init(ID3D12Device* device, ID3D12CommandQueue* queue,
-                                            ID3D12DescriptorHeap* heaps) {
+                                             ID3D12DescriptorHeap* heaps) {
     if (!device || !queue)
         return mcdr::err("MainCommandExecutor::init", "device/queue is null");
 
@@ -186,7 +188,7 @@ bool MainCommandExecutor::addTransition(ID3D12Resource* resource, D3D12_RESOURCE
 
 bool MainCommandExecutor::submitFrame(FrameSlot& slot) {
     ID3D12CommandList* lists[] = {slot.commandList.Get()};
-    m_queue->ExecuteCommandLists(1, lists);
+    frame_calls::executeCommandLists(m_queue, 1, lists);
 
     const UINT64 value = ++m_fenceValue;
     if (FAILED(m_queue->Signal(m_fence.Get(), value))) return false;
@@ -214,7 +216,7 @@ UINT64 MainCommandExecutor::endFrame() {
     }
 
     if (!barriers.empty()) {
-        slot.commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+        frame_calls::resourceBarrier(slot.commandList, static_cast<UINT>(barriers.size()), barriers.data());
         std::lock_guard<std::mutex> lk(m_mutex);
         m_stats.barriersExecuted += barriers.size();
     }
@@ -252,8 +254,9 @@ bool MainCommandExecutor::waitForFrame(UINT64 fenceValue, UINT64 timeoutMs) {
         CloseHandle(ev);
         return false;
     }
-    DWORD ms = timeoutMs == 0 ? INFINITE
-                              : (timeoutMs > 0xFFFFFFF0ULL ? 0xFFFFFFF0ULL : static_cast<DWORD>(timeoutMs));
+    DWORD ms = timeoutMs == 0
+                   ? INFINITE
+                   : (timeoutMs > 0xFFFFFFF0ULL ? 0xFFFFFFF0ULL : static_cast<DWORD>(timeoutMs));
     DWORD r = WaitForSingleObject(ev, ms);
     CloseHandle(ev);
     return r == WAIT_OBJECT_0;

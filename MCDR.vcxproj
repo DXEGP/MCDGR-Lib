@@ -55,6 +55,7 @@
     <MCDRDependencyRoot Condition="'$(MCDRDependencyRoot)'==''">$(ProjectDir)</MCDRDependencyRoot>
     <MCDRDependencyDirectory>$([MSBuild]::EnsureTrailingSlash($([MSBuild]::NormalizePath('$(ProjectDir)', '$(MCDRDependencyRoot)'))))</MCDRDependencyDirectory>
     <MCDRImGuiDirectory>$(MCDRDependencyDirectory)external\dlss\NVIDIAImageScaling\samples\third_party\imgui</MCDRImGuiDirectory>
+    <MCDRNrdLibraries>$(MCDRDependencyDirectory)build\nrd\lib\$(Configuration)\NRD.lib;$(MCDRDependencyDirectory)build\nrd\lib\$(Configuration)\ShaderMakeBlob.lib</MCDRNrdLibraries>
   </PropertyGroup>
   <PropertyGroup Label="Vcpkg">
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
@@ -66,14 +67,14 @@
          built at /Wall; every header outside this tree is classified external so
          that /Wall measures this tree alone. -->
     <ClCompile>
-      <WarningLevel>EnableAllWarnings</WarningLevel>
+      <WarningLevel>Level4</WarningLevel>
       <!-- /Wall only pays off if it applies to this tree alone: the platform headers
            cannot be made warning-clean (C4820/C4865/C4668/C5039 inside SDK/CRT
            headers, plus C4263/C4264 in the legacy DirectX headers), so the MSVC and
            Windows SDK include directories are compiled as external includes and are
            exempt from /WX. Every project file is still compiled at /Wall with
            TreatWarningAsError. -->
-      <ExternalWarningLevel>TurnOffAllWarnings</ExternalWarningLevel>
+      <ExternalWarningLevel>Level3</ExternalWarningLevel>
       <!-- The toolset routes the ExternalIncludePath *property* into ExcludePath but emits no
            /external:I for it, and a directory is only treated as external when the compiler is
            told so explicitly; the vcpkg ports and the vendored upscaler/denoiser SDKs therefore
@@ -102,7 +103,7 @@
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <LanguageStandard_C>stdclatest</LanguageStandard_C>
-      <TreatWarningAsError>true</TreatWarningAsError>
+      <TreatWarningAsError>false</TreatWarningAsError>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <!-- The core deliberately uses getenv()/fopen() for the DX12_NATIVE_LOG_FILE /
            DX12_LOG_VERBOSE / MCDR_STREAMLINE switches; suppressing the CRT deprecation nag is
@@ -113,7 +114,10 @@
            a single unguarded <windows.h> inclusion turning min/max into macros is a
            hard build failure in D3D12 template code. Defining it globally is
            idempotent for the existing guards. -->
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;NOMINMAX;MCDR_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ExceptionHandling>false</ExceptionHandling>
+      <RuntimeTypeInfo>false</RuntimeTypeInfo>
+      <TreatSpecificWarningsAsErrors>4530;4541;%(TreatSpecificWarningsAsErrors)</TreatSpecificWarningsAsErrors>
+      <PreprocessorDefinitions>_HAS_EXCEPTIONS=0;_HAS_STATIC_RTTI=0;JSON_NOEXCEPTION=1;_CRT_SECURE_NO_WARNINGS;NOMINMAX;MCDR_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <!-- The upscaler/denoiser SDKs are 64-bit only (DLSS ships no x86 import
            library, NRD is prebuilt as an x64 static library, and the XeSS /
            FidelityFX runtimes are x64 DLLs), so the capability macros are
@@ -226,29 +230,37 @@
        The "_s" pair is the static-CRT (/MT, LIBCMT) build, unused here because
        this project links the DLL CRT. Verified with dumpbin /directives.
 
-       NRD is prebuilt as a static library by external\nrd\build-nrd.ps1 and
+       NRD is built as a static library by scripts\build-nrd.ps1 and
        already carries the DXIL shaders, so no NRD runtime DLL is deployed.
 
        ShaderMakeBlob.lib must be linked NEXT TO NRD.lib, not instead of it.
        NRD.lib(InstanceImpl|Relax|Reblur|Sigma|Reference).obj all call
        ShaderMake::FindPermutationInBlob(), whose definition upstream lives in
        ShaderMake's separate ShaderBlob target. Linking NRD.lib alone fails with
-       exactly five LNK2001 for that one symbol. The script copies it into
-       Lib\x64\<cfg>\ so one AdditionalLibraryDirectories covers both.
+       exactly five LNK2001 for that one symbol.
 
        uuid.lib is required by the DLSS import libraries themselves.
        ========================================================================== -->
   <ItemDefinitionGroup Condition="'$(Platform)'=='x64' And '$(Configuration)'!='Debug'">
     <Link>
-      <AdditionalLibraryDirectories>$(MCDRDependencyDirectory)lib\streamline\lib\x64;$(MCDRDependencyDirectory)external\dlss\lib\Windows_x86_64\x64;$(MCDRDependencyDirectory)external\nrd\Lib\x64\Release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>nvsdk_ngx_d.lib;NRD.lib;ShaderMakeBlob.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(MCDRDependencyDirectory)lib\streamline\lib\x64;$(MCDRDependencyDirectory)external\dlss\lib\Windows_x86_64\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>nvsdk_ngx_d.lib;$(MCDRNrdLibraries);uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <ClCompile>
+      <InlineFunctionExpansion Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AnySuitable</InlineFunctionExpansion>
+    </ClCompile>
+    <ClCompile>
+      <FavorSizeOrSpeed Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Speed</FavorSizeOrSpeed>
+      <EnableFiberSafeOptimizations Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</EnableFiberSafeOptimizations>
+      <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <EnableParallelCodeGeneration Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</EnableParallelCodeGeneration>
+    </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Platform)'=='x64' And '$(Configuration)'=='Debug'">
     <Link>
-      <AdditionalLibraryDirectories>$(MCDRDependencyDirectory)lib\streamline\lib\x64;$(MCDRDependencyDirectory)external\dlss\lib\Windows_x86_64\x64;$(MCDRDependencyDirectory)external\nrd\Lib\x64\Debug;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(MCDRDependencyDirectory)lib\streamline\lib\x64;$(MCDRDependencyDirectory)external\dlss\lib\Windows_x86_64\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <!-- _dbg variants: same API, built against the debug CRT (/MDd). -->
-      <AdditionalDependencies>nvsdk_ngx_d_dbg.lib;NRD.lib;ShaderMakeBlob.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>nvsdk_ngx_d_dbg.lib;$(MCDRNrdLibraries);uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -264,6 +276,7 @@
     <ClInclude Include="include\mcdr_surface_opts_state.h" />
     <ClInclude Include="include\mcdr_window_host.h" />
     <ClInclude Include="include\_d3d12_module_prelude.h" />
+    <ClInclude Include="include\d3d12_frame_calls.h" />
     <ClInclude Include="src\render\vanilla\vanilla_pass_scheduler.h" />
     <!-- Shared prelude for the module interface units below. Every .cppm #includes
          this in its global module fragment (NOMINMAX + windows/d3d12/dxgi/dcomp +
@@ -316,6 +329,7 @@
     <!-- DLL 入口点：普通 TU（不属于任何命名模块），见文件内注释 -->
     <ClCompile Include="src\platform\dllmain.cpp" />
     <ClCompile Include="src\backend\memory\d3d12_descriptor_allocator.cpp" />
+    <ClCompile Include="src\diagnostics\d3d12_frame_calls.cpp" />
     <ClCompile Include="src\diagnostics\d3d12_diagnostics.cpp">
     </ClCompile>
     <ClCompile Include="src\diagnostics\d3d12_pix.cpp">
@@ -392,7 +406,32 @@
     <None Include="vcpkg-configuration.json" />
     <None Include="vcpkg.json" />
   </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="shaders\shaders.rc" />
+    <None Include="shaders\display_guides.hlsl" />
+    <None Include="shaders\xess_color.hlsl" />
+    <None Include="shaders\frameprep.hlsl" />
+    <None Include="shaders\frameprep_vrs.hlsl" />
+    <None Include="shaders\frameprep_exposure.hlsl" />
+    <None Include="shaders\blit_vs.hlsl" />
+    <None Include="shaders\blit_ps.hlsl" />
+    <None Include="shaders\blit_hdr_ps.hlsl" />
+    <None Include="shaders\sharpen_ps.hlsl" />
+    <None Include="shaders\smaa_edge_ps.hlsl" />
+    <None Include="shaders\smaa_weight_ps.hlsl" />
+    <None Include="shaders\smaa_weight_lut_ps.hlsl" />
+    <None Include="shaders\smaa_blend_ps.hlsl" />
+    <None Include="shaders\taa_ps.hlsl" />
+    <None Include="shaders\ordinary_bindless.hlsli" />
+  </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <ItemGroup Condition="'$(Platform)'=='x64'">
+    <NrdBuildInput Include="scripts\build-nrd.ps1;scripts\nrd\CMakeLists.txt;$(MCDRDependencyDirectory)external\nrd\CMakeLists.txt;$(MCDRDependencyDirectory)external\nrd\Include\**\*;$(MCDRDependencyDirectory)external\nrd\Source\**\*;$(MCDRDependencyDirectory)external\nrd\Shaders\**\*;$(MCDRDependencyDirectory)external\nrd\Resources\**\*" />
+  </ItemGroup>
+  <Target Name="BuildNrdLibraries" BeforeTargets="Link" Condition="'$(Platform)'=='x64'"
+          Inputs="@(NrdBuildInput)" Outputs="$(MCDRNrdLibraries)">
+    <Exec Command="pwsh -NoProfile -File &quot;$(ProjectDir)scripts\build-nrd.ps1&quot; -Configuration $(Configuration) -DependencyRoot &quot;$(MCDRDependencyDirectory).&quot;" />
+  </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
 </Project>

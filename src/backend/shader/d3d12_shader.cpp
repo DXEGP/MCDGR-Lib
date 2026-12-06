@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include <charconv>
 #include <memory>
 #if __has_include(<dxcapi.h>)
 #include <dxcapi.h>
@@ -15,8 +16,32 @@ module mcdr.d3d12.device;
 import mcdr.error;
 
 namespace d3d12_mc {
-#if MCDR_HAVE_DXCAPI
 namespace {
+
+HMODULE shaderModule() {
+    static const auto module = [] {
+        static constexpr wchar_t moduleAnchor = L'\0';
+        HMODULE self = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                &moduleAnchor, &self)) return static_cast<HMODULE>(nullptr);
+        return self;
+    }();
+    return module;
+}
+
+mcdr::Result<std::string_view> loadHlslResource(const wchar_t* shader) {
+    const auto module = shaderModule();
+    const auto resource = module ? FindResourceW(module, shader, RT_RCDATA) : nullptr;
+    const auto loaded = resource ? LoadResource(module, resource) : nullptr;
+    const auto* bytes = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+    const auto size = resource ? SizeofResource(module, resource) : 0;
+    if (!bytes || size == 0)
+        return mcdr::err("loadHlslResource", "Missing HLSL resource " + backendWideToUtf8(shader));
+    return std::string_view(bytes, size);
+}
+
+#if MCDR_HAVE_DXCAPI
 
 using PFN_DxcCreateInstance = HRESULT(WINAPI*)(REFCLSID, REFIID, LPVOID);
 
@@ -27,13 +52,8 @@ std::string hexHr(HRESULT hr) {
 }
 
 std::wstring moduleDirectory() {
-    static constexpr wchar_t moduleAnchor = L'\0';
-    HMODULE self = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-                                | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            &moduleAnchor, &self)) {
-        return std::wstring();
-    }
+    const auto self = shaderModule();
+    if (!self) return {};
     std::wstring path(32768, L'\0');
     const DWORD n = GetModuleFileNameW(self, path.data(), static_cast<DWORD>(path.size()));
     if (n == 0 || n >= path.size()) {
@@ -86,7 +106,8 @@ const DxcRuntime& dxcRuntime() {
         }
         result->compilerModule = LoadLibraryExW(compilerPath.c_str(), nullptr, loadFlags);
         if (!result->compilerModule) {
-            result->note = "dxcompiler.dll beside MCDR.dll failed to load (" + std::to_string(GetLastError()) + ")";
+            result->note = "dxcompiler.dll beside MCDR.dll failed to load (" + std::to_string(GetLastError())
+                           + ")";
             return result;
         }
         result->createInstance = reinterpret_cast<PFN_DxcCreateInstance>(
@@ -96,7 +117,8 @@ const DxcRuntime& dxcRuntime() {
             return result;
         }
         if (FAILED(result->createInstance(CLSID_DxcUtils, IID_PPV_ARGS(&result->utils))) || !result->utils ||
-            FAILED(result->createInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&result->compiler))) || !result->compiler) {
+            FAILED(result->createInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&result->compiler))) || !result->
+            compiler) {
             result->note = "DXC compiler interfaces unavailable";
             return result;
         }
@@ -135,7 +157,7 @@ mcdr::Result<void> compileWithDxc(IDxcUtils* utils, IDxcCompiler3* compiler, con
                                   std::vector<uint8_t>& outDxil) {
     ComPtr<IDxcBlobEncoding> srcBlob;
     if (FAILED(utils->CreateBlobFromPinned(source, static_cast<UINT32>(sourceLen), DXC_CP_UTF8,
-                                           &srcBlob))) {
+        &srcBlob))) {
         return mcdr::err("compileWithDxc", "CreateBlobFromPinned failed");
     }
     DxcBuffer buffer{};
@@ -164,7 +186,7 @@ mcdr::Result<void> compileWithDxc(IDxcUtils* utils, IDxcCompiler3* compiler, con
         std::string dxcError;
         if (SUCCEEDED(result->GetErrorBuffer(&errBlob)) && errBlob) {
             dxcError.assign(static_cast<const char*>(errBlob->GetBufferPointer()),
-                            static_cast<size_t>(errBlob->GetBufferSize()));
+                            errBlob->GetBufferSize());
         } else {
             dxcError = "DXC compile failed hr=" + hexHr(status);
         }
@@ -202,7 +224,7 @@ std::wstring dxilCachePath(const std::wstring& dir, uint64_t key) {
 bool dxilCacheLoad(const std::wstring& dir, uint64_t key, std::vector<uint8_t>& out) {
     if (dir.empty()) return false;
     const HANDLE f = CreateFileW(dxilCachePath(dir, key).c_str(), GENERIC_READ, FILE_SHARE_READ,
-                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > (64 << 20)) {
@@ -226,7 +248,7 @@ bool dxilCacheLoad(const std::wstring& dir, uint64_t key, std::vector<uint8_t>& 
             uint32_t offset = 0;
             std::memcpy(&offset, out.data() + 32 + static_cast<size_t>(part) * 4, sizeof(offset));
             validContainer = offset >= 32ull + static_cast<uint64_t>(partCount) * 4 &&
-                offset <= out.size() - 8;
+                             offset <= out.size() - 8;
             if (validContainer) {
                 uint32_t length = 0;
                 std::memcpy(&length, out.data() + offset + 4, sizeof(length));
@@ -247,21 +269,21 @@ void dxilCacheStore(const std::wstring& dir, uint64_t key, const std::vector<uin
     static std::atomic<uint64_t> serial{0};
     const std::wstring target = dxilCachePath(dir, key);
     const std::wstring temporary = target + L"." + std::to_wstring(GetCurrentProcessId()) +
-        L"." + std::to_wstring(serial.fetch_add(1)) + L".tmp";
+                                   L"." + std::to_wstring(serial.fetch_add(1)) + L".tmp";
     const HANDLE f = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
-                                CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD written = 0;
     const bool complete = WriteFile(f, dxil.data(), static_cast<DWORD>(dxil.size()), &written, nullptr)
-        && written == dxil.size();
+                          && written == dxil.size();
     CloseHandle(f);
     if (!complete || !MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(temporary.c_str());
     }
 }
 
-}
 #endif
+}
 
 void probeDxc(DeviceContext::Capabilities& caps) {
 #if !MCDR_HAVE_DXCAPI
@@ -277,7 +299,7 @@ void probeDxc(DeviceContext::Capabilities& caps) {
 }
 
 mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::string& entry,
-                                    const std::string& profile, std::vector<uint8_t>& outDxil) {
+                                     const std::string& profile, std::vector<uint8_t>& outDxil) {
 #if !MCDR_HAVE_DXCAPI
     (void)source;
     (void)entry;
@@ -295,8 +317,9 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
     if (profile.empty()) {
         return mcdr::err("compileHlslToDxil", "compileHlslToDxil: empty profile");
     }
-    const std::string entryName = profile.starts_with("lib_") ? std::string() :
-        (entry.empty() ? std::string("main") : entry);
+    const std::string entryName = profile.starts_with("lib_")
+                                      ? std::string()
+                                      : (entry.empty() ? std::string("main") : entry);
     const char* cacheEnv = std::getenv("MCDR_DXIL_CACHE");
     const bool cacheEnabled = !runtime.versionTag.empty() && !(cacheEnv != nullptr && cacheEnv[0] == '0');
     const std::wstring cacheDir = cacheEnabled ? dxilCacheDirectory(runtime.directory) : std::wstring();
@@ -348,6 +371,13 @@ std::string backendWideToUtf8(const std::wstring& w) {
     return out;
 }
 
+mcdr::Result<void> compileHlslResource(const wchar_t* shader, const std::string& entry,
+                                      const std::string& profile, std::vector<uint8_t>& outDxil) {
+    const auto source = loadHlslResource(shader);
+    if (!source) return std::unexpected(source.error());
+    return compileHlslToDxil(std::string(*source), entry, profile, outDxil);
+}
+
 std::string formatBackendResult(HRESULT hr) {
     char buf[64];
     snprintf(buf, sizeof(buf), "HRESULT 0x%08lX", static_cast<unsigned long>(hr));
@@ -358,6 +388,109 @@ std::string graphicsShaderModelProfile() {
     if (!deviceContext().caps.dxcAvailable) return {};
     if (effectiveShaderModel(deviceContext().caps) < D3D_SHADER_MODEL_6_9) return {};
     return "6_9";
+}
+
+mcdr::Result<std::string> bindlessGraphicsHlsl(std::string_view source, const PipelineDesc& pipeline) {
+    struct Token { size_t begin, end; };
+    std::vector<Token> tokens;
+    const auto word = [](char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '_';
+    };
+    for (size_t pos = 0; pos < source.size();) {
+        const auto begin = pos++;
+        const auto ch = source[begin];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (source.substr(begin, 2) == "//") {
+            pos = source.find('\n', pos);
+            if (pos == source.npos) break;
+            continue;
+        }
+        if (source.substr(begin, 2) == "/*") {
+            pos = source.find("*/", pos + 1);
+            if (pos == source.npos) return mcdr::err("graphicsShader", "Unterminated HLSL comment");
+            pos += 2;
+            continue;
+        }
+        if (ch == '"') {
+            while (pos < source.size()) {
+                if (source[pos++] == '"') break;
+                if (source[pos - 1] == '\\' && pos < source.size()) ++pos;
+            }
+        } else if (word(ch)) {
+            while (pos < source.size() && word(source[pos])) ++pos;
+        }
+        tokens.push_back({begin, pos});
+    }
+    const auto token = [&](size_t pos) {
+        return source.substr(tokens[pos].begin, tokens[pos].end - tokens[pos].begin);
+    };
+    const auto prelude = loadHlslResource(L"ORDINARY_BINDLESS");
+    if (!prelude) return std::unexpected(prelude.error());
+    std::string output(*prelude);
+    size_t copied = 0;
+    for (size_t pos = 2; pos + 3 < tokens.size(); ++pos) {
+        if (token(pos) != "register" || token(pos - 1) != ":" || token(pos + 1) != "(") continue;
+        const auto reg = token(pos + 2);
+        size_t close = pos + 3;
+        if (token(close) == ",") {
+            if (close + 2 >= tokens.size() || token(close + 1) != "space0") continue;
+            close += 2;
+        }
+        if (token(close) != ")" || reg.size() < 2) continue;
+        const char kind = reg.front();
+        if (kind != 'b' && kind != 's' && kind != 't') continue;
+        unsigned number = 0;
+        const auto parsed = std::from_chars(reg.data() + 1, reg.data() + reg.size(), number);
+        if (parsed.ec != std::errc{} || parsed.ptr != reg.data() + reg.size())
+            return mcdr::err("graphicsShader", "Invalid resource register");
+        unsigned index = 0;
+        bool matched = false;
+        for (const auto& binding : pipeline.bindings) {
+            if ((binding.type == 0) != (kind == 'b')) continue;
+            if (binding.reg == number && (kind != 's' || binding.type == 1)) {
+                matched = true;
+                break;
+            }
+            ++index;
+        }
+        if (!matched) return mcdr::err("graphicsShader", "Undeclared resource register " + std::string(reg));
+        if (kind == 'b') {
+            output.append(source.substr(copied, tokens[pos + 2].begin - copied));
+            output += "b" + std::to_string(index);
+            copied = tokens[pos + 2].end;
+            continue;
+        }
+        if (pos < 3 || close + 1 >= tokens.size() || token(close + 1) != ";")
+            return mcdr::err("graphicsShader", "Unsupported resource declaration");
+        const size_t name = pos - 2;
+        size_t type = name - 1;
+        if (token(type) == ">") {
+            unsigned depth = 1;
+            while (type > 0 && depth != 0) {
+                --type;
+                if (token(type) == "<") --depth;
+                else if (token(type) == ">") ++depth;
+            }
+            if (type == 0 || depth != 0) return mcdr::err("graphicsShader", "Invalid resource type");
+            --type;
+        }
+        if (!word(token(type).front()) || !word(token(name).front()) || index >= 64)
+            return mcdr::err("graphicsShader", "Invalid resource binding or array");
+        output.append(source.substr(copied, tokens[type].begin - copied));
+        output += kind == 's' ? "MCDR_DRAW_SAMPLER(" : "MCDR_DRAW_SRV(";
+        output.append(token(name));
+        if (kind == 't') {
+            output += ", " + std::to_string(index / 4) + ", " + std::to_string(index % 4);
+        }
+        output += ", ";
+        output.append(source.substr(tokens[type].begin, tokens[type].end - tokens[type].begin));
+        output += ")";
+        copied = tokens[close + 1].end;
+        pos = close + 1;
+    }
+    output.append(source.substr(copied));
+    return output;
 }
 
 std::string sm69RequirementText() {
@@ -381,6 +514,7 @@ std::string firstLine(const std::string& text) {
     }
     return line;
 }
+
 std::string errorMessage(const mcdr::Error& e) { return e.message; }
 
 }

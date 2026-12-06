@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 #include "mcdr_smaa_luts.h"
 #include <cwchar>
 #include <initializer_list>
@@ -11,40 +12,6 @@ import mcdr.error;
 
 namespace d3d12_mc {
 namespace {
-
-static const char kBlitVS[] = "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-                              "VS_OUT main(float2 pos : POSITION, float2 tc : TEXCOORD0) {\n"
-                              "    VS_OUT o;\n"
-                              "    o.pos = float4(pos, 0.0f, 1.0f);\n"
-                              "    o.tc = tc;\n"
-                              "    return o;\n"
-                              "}\n";
-
-static const char kBlitPS[] = "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-                              "Texture2D<float4> srcTex : register(t0, space0);\n"
-                              "SamplerState blitSampler : register(s0, space0);\n"
-                              "float4 main(VS_OUT IN) : SV_Target {\n"
-                              "    return srcTex.Sample(blitSampler, IN.tc);\n"
-                              "}\n";
-
-static const char kBlitPSHdr[] =
-    "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-    "Texture2D<float4> srcTex : register(t0, space0);\n"
-    "SamplerState blitSampler : register(s0, space0);\n"
-    "cbuffer BlitHdrParams : register(b0, space0) {\n"
-    "    float sdrWhiteScale;  // SDR white (nits) / 80\n"
-    "    float hdrEnabled;     // 0 = pass-through, 1 = sRGB->linear\n"
-    "    float2 hdrPadding;\n"
-    "};\n"
-    "float3 srgbToLinear(float3 c) {\n"
-    "    return (c <= 0.04045f) ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);\n"
-    "}\n"
-    "float4 main(VS_OUT IN) : SV_Target {\n"
-    "    float4 c = srcTex.Sample(blitSampler, IN.tc);\n"
-    "    // hdrEnabled=0：float 链但没开 HDR（或色彩空间被拒）→ 原样直通，与 SDR 等价。\n"
-    "    if (hdrEnabled < 0.5f) return c;\n"
-    "    return float4(srgbToLinear(c.rgb) * sdrWhiteScale, c.a);\n"
-    "}\n";
 
 }
 
@@ -108,12 +75,15 @@ mcdr::Result<void> initBlitPipeline() {
         ComPtr<ID3DBlob> rsBlob, rsErr;
         HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rsBlob, &rsErr);
         if (FAILED(hr)) {
-            return mcdr::err("initBlitPipeline", "initBlitPipeline: SerializeRootSignature hr=0x" + formatBackendResult(hr));
+            return mcdr::err("initBlitPipeline",
+                             "initBlitPipeline: SerializeRootSignature hr=0x" + formatBackendResult(hr));
         }
-        hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                                              IID_PPV_ARGS(&rootSig));
+        hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(),
+                                                         rsBlob->GetBufferSize(),
+                                                         IID_PPV_ARGS(&rootSig));
         if (FAILED(hr)) {
-            return mcdr::err("initBlitPipeline", "initBlitPipeline: CreateRootSignature hr=0x" + formatBackendResult(hr));
+            return mcdr::err("initBlitPipeline",
+                             "initBlitPipeline: CreateRootSignature hr=0x" + formatBackendResult(hr));
         }
     }
 
@@ -122,13 +92,12 @@ mcdr::Result<void> initBlitPipeline() {
         return mcdr::err("initBlitPipeline", "initBlitPipeline: " + sm69RequirementText());
     }
     std::vector<uint8_t> vsDxil, psDxil;
-    const std::string vsSrc(kBlitVS, sizeof(kBlitVS) - 1);
-    const std::string psSrc(kBlitPS, sizeof(kBlitPS) - 1);
-    auto vsDxc = compileHlslToDxil(vsSrc, "main", "vs_" + smProfile, vsDxil);
+
+    auto vsDxc = compileHlslResource(L"BLIT_VS", "main", "vs_" + smProfile, vsDxil);
     if (!vsDxc) {
         return mcdr::err("initBlitPipeline", "blit_vs (DXC): " + firstLine(vsDxc.error().message));
     }
-    auto psDxc = compileHlslToDxil(psSrc, "main", "ps_" + smProfile, psDxil);
+    auto psDxc = compileHlslResource(L"BLIT_PS", "main", "ps_" + smProfile, psDxil);
     if (!psDxc) {
         return mcdr::err("initBlitPipeline", "blit_ps (DXC): " + firstLine(psDxc.error().message));
     }
@@ -136,12 +105,13 @@ mcdr::Result<void> initBlitPipeline() {
     SIZE_T vsCodeSize = vsDxil.size();
     const void* psCode = psDxil.data();
     SIZE_T psCodeSize = psDxil.size();
-    dbgLogInfo("initBlitPipeline: blit pipeline compiled with DXC SM %s (DXIL vs=%zuB ps=%zuB)", smProfile.c_str(),
+    dbgLogInfo("initBlitPipeline: blit pipeline compiled with DXC SM %s (DXIL vs=%zuB ps=%zuB)",
+               smProfile.c_str(),
                vsDxil.size(), psDxil.size());
 
     std::vector<uint8_t> hdrPsDxil;
-    const std::string hdrSrc(kBlitPSHdr, sizeof(kBlitPSHdr) - 1);
-    auto hdrDxc = compileHlslToDxil(hdrSrc, "main", "ps_" + smProfile, hdrPsDxil);
+
+    auto hdrDxc = compileHlslResource(L"BLIT_HDR_PS", "main", "ps_" + smProfile, hdrPsDxil);
     if (!hdrDxc) {
         return mcdr::err("initBlitPipeline", "blit HDR PS (DXC): " + firstLine(hdrDxc.error().message));
     }
@@ -214,14 +184,15 @@ mcdr::Result<void> initBlitPipeline() {
         psoDesc.BlendState = blendDesc;
         psoDesc.RasterizerState = rasterDesc;
         psoDesc.DepthStencilState = dsDesc;
-        psoDesc.Flags = D3D12_PIPELINE_STATE_FLAGS(0);
+        psoDesc.Flags = static_cast<D3D12_PIPELINE_STATE_FLAGS>(0);
 
         recordPipelineCreation();
-        const HRESULT hr = deviceContext().device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&outPso));
+        const HRESULT hr = deviceContext().device->CreateGraphicsPipelineState(
+            &psoDesc, IID_PPV_ARGS(&outPso));
         if (FAILED(hr)) {
             return mcdr::err("initBlitPipeline",
                              "initBlitPipeline: CreateGraphicsPipelineState(rtv=" +
-                                 std::to_string(static_cast<int>(rtvFormat)) + ") hr=0x" + formatBackendResult(hr));
+                             std::to_string(rtvFormat) + ") hr=0x" + formatBackendResult(hr));
         }
         return {};
     };
@@ -259,11 +230,14 @@ mcdr::Result<void> initBlitPipeline() {
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         rd.Flags = D3D12_RESOURCE_FLAG_NONE;
-        HRESULT hr = deviceContext().device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                          D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        HRESULT hr = frame_calls::createCommittedResource(deviceContext().device, &hp, D3D12_HEAP_FLAG_NONE,
+                                                          &rd,
+                                                          D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                          nullptr,
                                                           IID_PPV_ARGS(&bp->vertBuf));
         if (FAILED(hr)) {
-            return mcdr::err("initBlitPipeline", "initBlitPipeline: vertBuf create hr=0x" + formatBackendResult(hr));
+            return mcdr::err("initBlitPipeline",
+                             "initBlitPipeline: vertBuf create hr=0x" + formatBackendResult(hr));
         }
         void* p = nullptr;
         hr = bp->vertBuf->Map(0, nullptr, &p);
@@ -289,11 +263,14 @@ mcdr::Result<void> initBlitPipeline() {
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         rd.Flags = D3D12_RESOURCE_FLAG_NONE;
-        HRESULT hr = deviceContext().device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                          D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        HRESULT hr = frame_calls::createCommittedResource(deviceContext().device, &hp, D3D12_HEAP_FLAG_NONE,
+                                                          &rd,
+                                                          D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                          nullptr,
                                                           IID_PPV_ARGS(&bp->idxBuf));
         if (FAILED(hr)) {
-            return mcdr::err("initBlitPipeline", "initBlitPipeline: idxBuf create hr=0x" + formatBackendResult(hr));
+            return mcdr::err("initBlitPipeline",
+                             "initBlitPipeline: idxBuf create hr=0x" + formatBackendResult(hr));
         }
         void* p = nullptr;
         hr = bp->idxBuf->Map(0, nullptr, &p);
@@ -317,24 +294,6 @@ mcdr::Result<void> initBlitPipeline() {
 }
 
 const BlitPipeline* getBlitPipeline() { return deviceContext().blitPipeline.get(); }
-
-static const char kSharpenPS[] =
-    "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-    "Texture2D<float4> srcTex : register(t0, space0);\n"
-    "SamplerState sharpenSampler : register(s0, space0);\n"
-    "cbuffer SharpenParams : register(b1, space0) {\n"
-    "    float2 RcpSize;\n"
-    "    float Amount;\n"
-    "    float Pad0;\n"
-    "};\n"
-    "float4 main(VS_OUT IN) : SV_Target {\n"
-    "    float3 c = srcTex.Sample(sharpenSampler, IN.tc).rgb;\n"
-    "    float3 blur = (srcTex.Sample(sharpenSampler, IN.tc + float2( RcpSize.x, 0.0)).rgb\n"
-    "                 + srcTex.Sample(sharpenSampler, IN.tc + float2(-RcpSize.x, 0.0)).rgb\n"
-    "                 + srcTex.Sample(sharpenSampler, IN.tc + float2(0.0,  RcpSize.y)).rgb\n"
-    "                 + srcTex.Sample(sharpenSampler, IN.tc + float2(0.0, -RcpSize.y)).rgb) * 0.25;\n"
-    "    return float4(max(c + (c - blur) * Amount, 0.0), 1.0);\n"
-    "}\n";
 
 mcdr::Result<void> initSharpenPipeline() {
     if (auto d = ensureDevice(); !d) return mcdr::err("initSharpenPipeline", errorMessage(d.error()));
@@ -400,8 +359,9 @@ mcdr::Result<void> initSharpenPipeline() {
             return mcdr::err("initSharpenPipeline",
                              "initSharpenPipeline: SerializeRootSignature hr=0x" + formatBackendResult(hr));
         }
-        hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                                              IID_PPV_ARGS(&rootSig));
+        hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(),
+                                                         rsBlob->GetBufferSize(),
+                                                         IID_PPV_ARGS(&rootSig));
         if (FAILED(hr)) {
             return mcdr::err("initSharpenPipeline",
                              "initSharpenPipeline: CreateRootSignature hr=0x" + formatBackendResult(hr));
@@ -413,13 +373,12 @@ mcdr::Result<void> initSharpenPipeline() {
         return mcdr::err("initSharpenPipeline", "initSharpenPipeline: " + sm69RequirementText());
     }
     std::vector<uint8_t> vsDxil, psDxil;
-    const std::string vsSrc(kBlitVS, sizeof(kBlitVS) - 1);
-    const std::string psSrc(kSharpenPS, sizeof(kSharpenPS) - 1);
-    auto vsDxc = compileHlslToDxil(vsSrc, "main", "vs_" + smProfile, vsDxil);
+
+    auto vsDxc = compileHlslResource(L"BLIT_VS", "main", "vs_" + smProfile, vsDxil);
     if (!vsDxc) {
         return mcdr::err("initSharpenPipeline", "sharpen_vs (DXC): " + firstLine(vsDxc.error().message));
     }
-    auto psDxc = compileHlslToDxil(psSrc, "main", "ps_" + smProfile, psDxil);
+    auto psDxc = compileHlslResource(L"SHARPEN_PS", "main", "ps_" + smProfile, psDxil);
     if (!psDxc) {
         return mcdr::err("initSharpenPipeline", "sharpen_ps (DXC): " + firstLine(psDxc.error().message));
     }
@@ -485,7 +444,8 @@ mcdr::Result<void> initSharpenPipeline() {
         HRESULT hr = deviceContext().device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
         if (FAILED(hr)) {
             return mcdr::err("initSharpenPipeline",
-                             "initSharpenPipeline: CreateGraphicsPipelineState hr=0x" + formatBackendResult(hr));
+                             "initSharpenPipeline: CreateGraphicsPipelineState hr=0x" + formatBackendResult(
+                                 hr));
         }
     }
 
@@ -512,9 +472,11 @@ struct PostprocessTextureInput {
 };
 
 mcdr::Result<void> bindPostprocessTextures(CommandContext* context, ID3D12GraphicsCommandList* commandList,
-    std::initializer_list<PostprocessTextureInput> inputs) {
+                                           std::initializer_list<PostprocessTextureInput> inputs) {
     for (const auto& input : inputs) {
-        if (!input.resource) return mcdr::err("bindPostprocessTextures", "Postprocess texture is unavailable");
+        if (!input.resource)
+            return
+                mcdr::err("bindPostprocessTextures", "Postprocess texture is unavailable");
     }
     auto allocated = allocateDrawDescriptors(context, static_cast<UINT>(inputs.size()));
     if (!allocated) return std::unexpected(allocated.error());
@@ -544,339 +506,20 @@ mcdr::Result<void> blitBindSourceTexture(CommandContext* ctx, Dx12Object* srcTex
     }
     transitionTextureTo(ctx, srcTex,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 
     DXGI_FORMAT viewFmt = srcTex->resource->GetDesc().Format;
     switch (viewFmt) {
-        case DXGI_FORMAT_D32_FLOAT: viewFmt = DXGI_FORMAT_R32_FLOAT; break;
-        case DXGI_FORMAT_D16_UNORM: viewFmt = DXGI_FORMAT_R16_UNORM; break;
+        case DXGI_FORMAT_D32_FLOAT: viewFmt = DXGI_FORMAT_R32_FLOAT;
+            break;
+        case DXGI_FORMAT_D16_UNORM: viewFmt = DXGI_FORMAT_R16_UNORM;
+            break;
         default: break;
     }
     return bindPostprocessTextures(ctx, cmd, {{srcTex->resource.Get(), viewFmt, 0}});
 }
 
 namespace {
-
-const char kSmaaEdgePS[] =
-    "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-    "Texture2D<float4> srcTex : register(t0, space0);\n"
-    "SamplerState smaaSampler : register(s0, space0);\n"
-    "static const float kThreshold = 0.10f;\n"
-    "static const float3 kLumaW = float3(0.2126f, 0.7152f, 0.0722f);\n"
-    "float SmaaLuma(float3 c) { return dot(c, kLumaW); }\n"
-    "float4 main(VS_OUT IN) : SV_Target {\n"
-    "    uint w, h; srcTex.GetDimensions(w, h);\n"
-    "    float2 texel = float2(1.0f / (float)w, 1.0f / (float)h);\n"
-    "    float lc = SmaaLuma(srcTex.SampleLevel(smaaSampler, IN.tc, 0).rgb);\n"
-    "    float ll = SmaaLuma(srcTex.SampleLevel(smaaSampler, IN.tc - float2(texel.x, 0.0f), 0).rgb);\n"
-    "    float lt = SmaaLuma(srcTex.SampleLevel(smaaSampler, IN.tc - float2(0.0f, texel.y), 0).rgb);\n"
-    "    float2 e = step(kThreshold, float2(abs(lc - ll), abs(lc - lt)));\n"
-    "    return float4(e, 0.0f, 0.0f);\n"
-    "}\n";
-
-const char kSmaaWeightPS[] =
-    "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-    "Texture2D<float2> edgesTex : register(t0, space0);\n"
-    "SamplerState smaaSampler : register(s0, space0);\n"
-    "static const int kMaxSearch = 8;\n"
-    "float4 main(VS_OUT IN) : SV_Target {\n"
-    "    uint w, h; edgesTex.GetDimensions(w, h);\n"
-    "    float2 texel = float2(1.0f / (float)w, 1.0f / (float)h);\n"
-    "    float2 e = edgesTex.SampleLevel(smaaSampler, IN.tc, 0).rg;\n"
-    "    float wx = 0.0f, wy = 0.0f;\n"
-    "    if (e.r > 0.5f) {\n"
-    "        int up = 0, down = 0;\n"
-    "        for (int k = 1; k <= kMaxSearch; ++k) {\n"
-    "            float2 n = edgesTex.SampleLevel(smaaSampler, IN.tc - float2(0.0f, texel.y * k), 0).rg;\n"
-    "            if (n.r < 0.5f) { up = (n.g > 0.5f) ? k : 0; break; }\n"
-    "        }\n"
-    "        for (int k = 1; k <= kMaxSearch; ++k) {\n"
-    "            float2 n = edgesTex.SampleLevel(smaaSampler, IN.tc + float2(0.0f, texel.y * k), 0).rg;\n"
-    "            if (n.r < 0.5f) { down = (n.g > 0.5f) ? k : 0; break; }\n"
-    "        }\n"
-    "        int near = (up == 0) ? down : ((down == 0) ? up : min(up, down));\n"
-    "        if (near > 0) wx = saturate(0.5f / (float)near);\n"
-    "    }\n"
-    "    if (e.g > 0.5f) {\n"
-    "        int left = 0, right = 0;\n"
-    "        for (int k = 1; k <= kMaxSearch; ++k) {\n"
-    "            float2 n = edgesTex.SampleLevel(smaaSampler, IN.tc - float2(texel.x * k, 0.0f), 0).rg;\n"
-    "            if (n.g < 0.5f) { left = (n.r > 0.5f) ? k : 0; break; }\n"
-    "        }\n"
-    "        for (int k = 1; k <= kMaxSearch; ++k) {\n"
-    "            float2 n = edgesTex.SampleLevel(smaaSampler, IN.tc + float2(texel.x * k, 0.0f), 0).rg;\n"
-    "            if (n.g < 0.5f) { right = (n.r > 0.5f) ? k : 0; break; }\n"
-    "        }\n"
-    "        int near = (left == 0) ? right : ((right == 0) ? left : min(left, right));\n"
-    "        if (near > 0) wy = saturate(0.5f / (float)near);\n"
-    "    }\n"
-    "    return float4(wx, wy, 0.0f, 1.0f);\n"
-    "}\n";
-
-const char kSmaaWeightLutPS[] =
-    "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-    "Texture2D<float2> edgesTex : register(t0, space0);\n"
-    "Texture2D<float2> areaTex  : register(t1, space0);\n"
-    "Texture2D<float>  searchTex: register(t2, space0);\n"
-    "SamplerState smaaSampler    : register(s0, space0);\n"
-    "SamplerState smaaLutSampler : register(s1, space0);\n"
-    "#define SMAA_THRESHOLD 0.10\n"
-    "#define SMAA_MAX_SEARCH_STEPS 16\n"
-    "#define SMAA_MAX_SEARCH_STEPS_DIAG 8\n"
-    "#define SMAA_CORNER_ROUNDING 25\n"
-    "#define SMAA_CORNER_ROUNDING_NORM 0.25\n"
-    "#define SMAA_AREATEX_MAX_DISTANCE 16\n"
-    "#define SMAA_AREATEX_MAX_DISTANCE_DIAG 20\n"
-    "#define SMAA_AREATEX_SUBTEX_SIZE (1.0 / 7.0)\n"
-    "#define SMAA_SEARCHTEX_SIZE float2(66.0, 33.0)\n"
-    "#define SMAA_SEARCHTEX_PACKED_SIZE float2(64.0, 16.0)\n"
-    "#define SMAASampleLevelZero(tex, coord) tex.SampleLevel(smaaLutSampler, coord, 0)\n"
-    "#define SMAASampleLevelZeroOffset(tex, coord, offset) tex.SampleLevel(smaaLutSampler, coord, 0, offset)\n"
-    "float2 SMAADecodeDiagBilinearAccess(float2 e) {\n"
-    "    e.r = e.r * abs(5.0 * e.r - 5.0 * 0.75);\n"
-    "    return round(e);\n"
-    "}\n"
-    "float4 SMAADecodeDiagBilinearAccess(float4 e) {\n"
-    "    e.rb = e.rb * abs(5.0 * e.rb - 5.0 * 0.75);\n"
-    "    return round(e);\n"
-    "}\n"
-    "void SMAAMovc(bool2 cond, inout float2 variable, float2 value) {\n"
-    "    if (cond.x) variable.x = value.x;\n"
-    "    if (cond.y) variable.y = value.y;\n"
-    "}\n"
-    "float2 SMAASearchDiag1(float2 rt, float2 texcoord, float2 dir, out float2 e) {\n"
-    "    float4 coord = float4(texcoord, -1.0, 1.0);\n"
-    "    float3 t = float3(rt.xy, 1.0);\n"
-    "    for (;;) {\n"
-    "        if (!(coord.z < (float)(SMAA_MAX_SEARCH_STEPS_DIAG - 1) && coord.w > 0.9)) break;\n"
-    "        coord.xyz = mad(t, float3(dir, 1.0), coord.xyz);\n"
-    "        e = SMAASampleLevelZero(edgesTex, coord.xy).rg;\n"
-    "        coord.w = dot(e, float2(0.5, 0.5));\n"
-    "    }\n"
-    "    return coord.zw;\n"
-    "}\n"
-    "float2 SMAASearchDiag2(float2 rt, float2 texcoord, float2 dir, out float2 e) {\n"
-    "    float4 coord = float4(texcoord, -1.0, 1.0);\n"
-    "    coord.x += 0.25 * rt.x;\n"
-    "    float3 t = float3(rt.xy, 1.0);\n"
-    "    for (;;) {\n"
-    "        if (!(coord.z < (float)(SMAA_MAX_SEARCH_STEPS_DIAG - 1) && coord.w > 0.9)) break;\n"
-    "        coord.xyz = mad(t, float3(dir, 1.0), coord.xyz);\n"
-    "        e = SMAASampleLevelZero(edgesTex, coord.xy).rg;\n"
-    "        e = SMAADecodeDiagBilinearAccess(e);\n"
-    "        coord.w = dot(e, float2(0.5, 0.5));\n"
-    "    }\n"
-    "    return coord.zw;\n"
-    "}\n"
-    "float2 SMAAAreaDiag(float2 areaTexel, float2 dist, float2 e, float offset) {\n"
-    "    float2 texcoord = mad(float2(SMAA_AREATEX_MAX_DISTANCE_DIAG, SMAA_AREATEX_MAX_DISTANCE_DIAG), e, dist);\n"
-    "    texcoord = mad(areaTexel, texcoord, 0.5 * areaTexel);\n"
-    "    texcoord.x += 0.5;\n"
-    "    texcoord.y += SMAA_AREATEX_SUBTEX_SIZE * offset;\n"
-    "    return SMAASampleLevelZero(areaTex, texcoord).rg;\n"
-    "}\n"
-    "float2 SMAACalculateDiagWeights(float2 rt, float2 areaTexel, float2 texcoord, float2 e, float4 subsampleIndices) {\n"
-    "    float2 weights = float2(0.0, 0.0);\n"
-    "    float4 d;\n"
-    "    float2 end;\n"
-    "    if (e.r > 0.0) {\n"
-    "        d.xz = SMAASearchDiag1(rt, texcoord, float2(-1.0, 1.0), end);\n"
-    "        d.x += (float)(end.y > 0.9);\n"
-    "    } else {\n"
-    "        d.xz = float2(0.0, 0.0);\n"
-    "    }\n"
-    "    d.yw = SMAASearchDiag1(rt, texcoord, float2(1.0, -1.0), end);\n"
-    "    [branch]\n"
-    "    if (d.x + d.y > 2.0) {\n"
-    "        float4 coords = mad(float4(-d.x + 0.25, d.x, d.y, -d.y - 0.25), rt.xyxy, texcoord.xyxy);\n"
-    "        float4 c;\n"
-    "        c.xy = SMAASampleLevelZeroOffset(edgesTex, coords.xy, int2(-1, 0)).rg;\n"
-    "        c.zw = SMAASampleLevelZeroOffset(edgesTex, coords.zw, int2(1, 0)).rg;\n"
-    "        c.yxwz = SMAADecodeDiagBilinearAccess(c.xyzw);\n"
-    "        float2 cc = mad(float2(2.0, 2.0), c.xz, c.yw);\n"
-    "        SMAAMovc(bool2(step(0.9, d.zw)), cc, float2(0.0, 0.0));\n"
-    "        weights += SMAAAreaDiag(areaTexel, d.xy, cc, subsampleIndices.z);\n"
-    "    }\n"
-    "    d.xz = SMAASearchDiag2(rt, texcoord, float2(-1.0, -1.0), end);\n"
-    "    if (SMAASampleLevelZeroOffset(edgesTex, texcoord, int2(1, 0)).r > 0.0) {\n"
-    "        d.yw = SMAASearchDiag2(rt, texcoord, float2(1.0, 1.0), end);\n"
-    "        d.y += (float)(end.y > 0.9);\n"
-    "    } else {\n"
-    "        d.yw = float2(0.0, 0.0);\n"
-    "    }\n"
-    "    [branch]\n"
-    "    if (d.x + d.y > 2.0) {\n"
-    "        float4 coords = mad(float4(-d.x, -d.x, d.y, d.y), rt.xyxy, texcoord.xyxy);\n"
-    "        float4 c;\n"
-    "        c.x = SMAASampleLevelZeroOffset(edgesTex, coords.xy, int2(-1, 0)).g;\n"
-    "        c.y = SMAASampleLevelZeroOffset(edgesTex, coords.xy, int2(0, -1)).r;\n"
-    "        c.zw = SMAASampleLevelZeroOffset(edgesTex, coords.zw, int2(1, 0)).gr;\n"
-    "        float2 cc = mad(float2(2.0, 2.0), c.xz, c.yw);\n"
-    "        SMAAMovc(bool2(step(0.9, d.zw)), cc, float2(0.0, 0.0));\n"
-    "        weights += SMAAAreaDiag(areaTexel, d.xy, cc, subsampleIndices.w).gr;\n"
-    "    }\n"
-    "    return weights;\n"
-    "}\n"
-    "float SMAASearchLength(float2 searchTexel, float2 e, float offset) {\n"
-    "    float2 scale = SMAA_SEARCHTEX_SIZE * float2(0.5, -1.0);\n"
-    "    float2 bias = SMAA_SEARCHTEX_SIZE * float2(offset, 1.0);\n"
-    "    scale += float2(-1.0, 1.0);\n"
-    "    bias += float2(0.5, -0.5);\n"
-    "    scale *= searchTexel;\n"
-    "    bias *= searchTexel;\n"
-    "    return SMAASampleLevelZero(searchTex, mad(scale, e, bias)).r;\n"
-    "}\n"
-    "float SMAASearchXLeft(float2 rt, float2 searchTexel, float2 texcoord, float end) {\n"
-    "    float2 e = float2(0.0, 1.0);\n"
-    "    for (;;) {\n"
-    "        if (!(texcoord.x > end && e.g > 0.8281 && e.r == 0.0)) break;\n"
-    "        e = SMAASampleLevelZero(edgesTex, texcoord).rg;\n"
-    "        texcoord = mad(-float2(2.0, 0.0), rt.xy, texcoord);\n"
-    "    }\n"
-    "    float offset = mad(-(255.0 / 127.0), SMAASearchLength(searchTexel, e, 0.0), 3.25);\n"
-    "    return mad(rt.x, offset, texcoord.x);\n"
-    "}\n"
-    "float SMAASearchXRight(float2 rt, float2 searchTexel, float2 texcoord, float end) {\n"
-    "    float2 e = float2(0.0, 1.0);\n"
-    "    for (;;) {\n"
-    "        if (!(texcoord.x < end && e.g > 0.8281 && e.r == 0.0)) break;\n"
-    "        e = SMAASampleLevelZero(edgesTex, texcoord).rg;\n"
-    "        texcoord = mad(float2(2.0, 0.0), rt.xy, texcoord);\n"
-    "    }\n"
-    "    float offset = mad(-(255.0 / 127.0), SMAASearchLength(searchTexel, e, 0.5), 3.25);\n"
-    "    return mad(-rt.x, offset, texcoord.x);\n"
-    "}\n"
-    "float SMAASearchYUp(float2 rt, float2 searchTexel, float2 texcoord, float end) {\n"
-    "    float2 e = float2(1.0, 0.0);\n"
-    "    for (;;) {\n"
-    "        if (!(texcoord.y > end && e.r > 0.8281 && e.g == 0.0)) break;\n"
-    "        e = SMAASampleLevelZero(edgesTex, texcoord).rg;\n"
-    "        texcoord = mad(-float2(0.0, 2.0), rt.xy, texcoord);\n"
-    "    }\n"
-    "    float offset = mad(-(255.0 / 127.0), SMAASearchLength(searchTexel, e.gr, 0.0), 3.25);\n"
-    "    return mad(rt.y, offset, texcoord.y);\n"
-    "}\n"
-    "float SMAASearchYDown(float2 rt, float2 searchTexel, float2 texcoord, float end) {\n"
-    "    float2 e = float2(1.0, 0.0);\n"
-    "    for (;;) {\n"
-    "        if (!(texcoord.y < end && e.r > 0.8281 && e.g == 0.0)) break;\n"
-    "        e = SMAASampleLevelZero(edgesTex, texcoord).rg;\n"
-    "        texcoord = mad(float2(0.0, 2.0), rt.xy, texcoord);\n"
-    "    }\n"
-    "    float offset = mad(-(255.0 / 127.0), SMAASearchLength(searchTexel, e.gr, 0.5), 3.25);\n"
-    "    return mad(-rt.y, offset, texcoord.y);\n"
-    "}\n"
-    "float2 SMAAArea(float2 areaTexel, float2 dist, float e1, float e2, float offset) {\n"
-    "    float2 texcoord = mad(float2(SMAA_AREATEX_MAX_DISTANCE, SMAA_AREATEX_MAX_DISTANCE),\n"
-    "                          round(4.0 * float2(e1, e2)), dist);\n"
-    "    texcoord = mad(areaTexel, texcoord, 0.5 * areaTexel);\n"
-    "    texcoord.y = mad(SMAA_AREATEX_SUBTEX_SIZE, offset, texcoord.y);\n"
-    "    return SMAASampleLevelZero(areaTex, texcoord).rg;\n"
-    "}\n"
-    "void SMAADetectHorizontalCornerPattern(inout float2 weights, float4 texcoord, float2 d) {\n"
-    "    float2 leftRight = step(d.xy, d.yx);\n"
-    "    float2 rounding = (1.0 - SMAA_CORNER_ROUNDING_NORM) * leftRight;\n"
-    "    rounding /= leftRight.x + leftRight.y;\n"
-    "    float2 factor = float2(1.0, 1.0);\n"
-    "    factor.x -= rounding.x * SMAASampleLevelZeroOffset(edgesTex, texcoord.xy, int2(0, 1)).r;\n"
-    "    factor.x -= rounding.y * SMAASampleLevelZeroOffset(edgesTex, texcoord.zw, int2(1, 1)).r;\n"
-    "    factor.y -= rounding.x * SMAASampleLevelZeroOffset(edgesTex, texcoord.xy, int2(0, -2)).r;\n"
-    "    factor.y -= rounding.y * SMAASampleLevelZeroOffset(edgesTex, texcoord.zw, int2(1, -2)).r;\n"
-    "    weights *= saturate(factor);\n"
-    "}\n"
-    "void SMAADetectVerticalCornerPattern(inout float2 weights, float4 texcoord, float2 d) {\n"
-    "    float2 leftRight = step(d.xy, d.yx);\n"
-    "    float2 rounding = (1.0 - SMAA_CORNER_ROUNDING_NORM) * leftRight;\n"
-    "    rounding /= leftRight.x + leftRight.y;\n"
-    "    float2 factor = float2(1.0, 1.0);\n"
-    "    factor.x -= rounding.x * SMAASampleLevelZeroOffset(edgesTex, texcoord.xy, int2(1, 0)).g;\n"
-    "    factor.x -= rounding.y * SMAASampleLevelZeroOffset(edgesTex, texcoord.zw, int2(1, 1)).g;\n"
-    "    factor.y -= rounding.x * SMAASampleLevelZeroOffset(edgesTex, texcoord.xy, int2(-2, 0)).g;\n"
-    "    factor.y -= rounding.y * SMAASampleLevelZeroOffset(edgesTex, texcoord.zw, int2(-2, 1)).g;\n"
-    "    weights *= saturate(factor);\n"
-    "}\n"
-    "float4 main(VS_OUT IN) : SV_Target {\n"
-    "    uint w, h; edgesTex.GetDimensions(w, h);\n"
-    "    float2 texelSize = float2(1.0 / (float)w, 1.0 / (float)h);\n"
-    "    float4 rt = float4(texelSize.x, texelSize.y, 1.0 / texelSize.x, 1.0 / texelSize.y);\n"
-    "    uint aw, ah; areaTex.GetDimensions(aw, ah);\n"
-    "    float2 areaTexel = float2(1.0 / (float)aw, 1.0 / (float)ah);\n"
-    "    uint sw, sh; searchTex.GetDimensions(sw, sh);\n"
-    "    float2 searchTexel = float2(1.0 / (float)sw, 1.0 / (float)sh);\n"
-    "    float2 pixcoord = IN.tc * float2((float)w, (float)h);\n"
-    "    float4 offset[3];\n"
-    "    offset[0] = mad(texelSize.xyxy, float4(-0.25, -0.125, 0.25, -0.125), IN.tc.xyxy);\n"
-    "    offset[1] = mad(texelSize.xyxy, float4(-0.125, -0.25, -0.125, 0.25), IN.tc.xyxy);\n"
-    "    offset[2] = mad(texelSize.xyxy, float4(-2.0, -2.0, 2.0, 2.0), IN.tc.xyxy);\n"
-    "    float4 subsampleIndices = float4(0.0, 0.0, 0.0, 0.0);\n"
-    "    float4 weights = float4(0.0, 0.0, 0.0, 0.0);\n"
-    "    float2 e = edgesTex.SampleLevel(smaaSampler, IN.tc, 0).rg;\n"
-    "    [branch]\n"
-    "    if (e.g > 0.0) {\n"
-    "        weights.rg = SMAACalculateDiagWeights(rt.xy, areaTexel, IN.tc, e, subsampleIndices);\n"
-    "        [branch]\n"
-    "        if (weights.r == -weights.g) {\n"
-    "            float2 d;\n"
-    "            float3 coords;\n"
-    "            coords.x = SMAASearchXLeft(rt.xy, areaTexel, offset[0].xy, offset[2].x);\n"
-    "            coords.y = offset[1].y;\n"
-    "            d.x = coords.x;\n"
-    "            float e1 = SMAASampleLevelZero(edgesTex, coords.xy).r;\n"
-    "            coords.z = SMAASearchXRight(rt.xy, areaTexel, offset[0].zw, offset[2].y);\n"
-    "            d.y = coords.z;\n"
-    "            d = abs(round(mad(rt.zz, d, -pixcoord.xx)));\n"
-    "            float2 sqrt_d = sqrt(d);\n"
-    "            float e2 = SMAASampleLevelZeroOffset(edgesTex, coords.zy, int2(1, 0)).r;\n"
-    "            weights.rg = SMAAArea(areaTexel, sqrt_d, e1, e2, subsampleIndices.y);\n"
-    "            coords.y = IN.tc.y;\n"
-    "            SMAADetectHorizontalCornerPattern(weights.rg, coords.xyzy, d);\n"
-    "        } else {\n"
-    "            e.r = 0.0;\n"
-    "        }\n"
-    "    }\n"
-    "    [branch]\n"
-    "    if (e.r > 0.0) {\n"
-    "        float2 d;\n"
-    "        float3 coords;\n"
-    "        coords.y = SMAASearchYUp(rt.xy, areaTexel, offset[1].xy, offset[2].z);\n"
-    "        coords.x = offset[0].x;\n"
-    "        d.x = coords.y;\n"
-    "        float e1 = SMAASampleLevelZero(edgesTex, coords.xy).g;\n"
-    "        coords.z = SMAASearchYDown(rt.xy, areaTexel, offset[1].zw, offset[2].w);\n"
-    "        d.y = coords.z;\n"
-    "        d = abs(round(mad(rt.ww, d, -pixcoord.yy)));\n"
-    "        float2 sqrt_d = sqrt(d);\n"
-    "        float e2 = SMAASampleLevelZeroOffset(edgesTex, coords.xz, int2(0, 1)).g;\n"
-    "        weights.ba = SMAAArea(areaTexel, sqrt_d, e1, e2, subsampleIndices.x);\n"
-    "        coords.x = IN.tc.x;\n"
-    "        SMAADetectVerticalCornerPattern(weights.ba, coords.xyxz, d);\n"
-    "    }\n"
-    "    return weights;\n"
-    "}\n";
-
-const char kSmaaBlendPS[] =
-    "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-    "Texture2D<float4> colorTex : register(t0, space0);\n"
-    "Texture2D<float2> weightsTex : register(t1, space0);\n"
-    "SamplerState smaaSampler : register(s0, space0);\n"
-    "float4 main(VS_OUT IN) : SV_Target {\n"
-    "    uint w, h; weightsTex.GetDimensions(w, h);\n"
-    "    float2 texel = float2(1.0f / (float)w, 1.0f / (float)h);\n"
-    "    float wl = weightsTex.SampleLevel(smaaSampler, IN.tc - float2(texel.x, 0.0f), 0).r;\n"
-    "    float wr = weightsTex.SampleLevel(smaaSampler, IN.tc + float2(texel.x, 0.0f), 0).r;\n"
-    "    float wu = weightsTex.SampleLevel(smaaSampler, IN.tc - float2(0.0f, texel.y), 0).g;\n"
-    "    float wd = weightsTex.SampleLevel(smaaSampler, IN.tc + float2(0.0f, texel.y), 0).g;\n"
-    "    float best = 0.0f;\n"
-    "    float2 dir = float2(0.0f, 0.0f);\n"
-    "    if (wl > best) { best = wl; dir = float2(-1.0f, 0.0f); }\n"
-    "    if (wr > best) { best = wr; dir = float2(1.0f, 0.0f); }\n"
-    "    if (wu > best) { best = wu; dir = float2(0.0f, -1.0f); }\n"
-    "    if (wd > best) { best = wd; dir = float2(0.0f, 1.0f); }\n"
-    "    float3 center = colorTex.SampleLevel(smaaSampler, IN.tc, 0).rgb;\n"
-    "    if (best <= 0.0f) return float4(center, 1.0f);\n"
-    "    float3 blended = colorTex.SampleLevel(smaaSampler, IN.tc + dir * texel * 0.5f, 0).rgb;\n"
-    "    return float4(lerp(center, blended, saturate(best)), 1.0f);\n"
-    "}\n";
 
 bool gSmaaTargetsInSrvState = false;
 
@@ -889,9 +532,11 @@ mcdr::Result<void> smaaEnsureTargets(UINT64 w, UINT64 h) {
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         hd.NumDescriptors = 3;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-        HRESULT hr = deviceContext().device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&deviceContext().smaaRtvHeap));
+        HRESULT hr = deviceContext().device->CreateDescriptorHeap(
+            &hd, IID_PPV_ARGS(&deviceContext().smaaRtvHeap));
         if (FAILED(hr)) {
-            return mcdr::err("smaaEnsureTargets", "CreateDescriptorHeap(RTV 3) hr=0x" + formatBackendResult(hr));
+            return mcdr::err("smaaEnsureTargets",
+                             "CreateDescriptorHeap(RTV 3) hr=0x" + formatBackendResult(hr));
         }
         deviceContext().smaaEdgesRtv = deviceContext().smaaRtvHeap->GetCPUDescriptorHandleForHeapStart();
         deviceContext().smaaWeightsRtv = deviceContext().smaaEdgesRtv;
@@ -916,19 +561,25 @@ mcdr::Result<void> smaaEnsureTargets(UINT64 w, UINT64 h) {
 
     deviceContext().smaaEdges.Reset();
     deviceContext().smaaWeights.Reset();
-    HRESULT hr = deviceContext().device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+    HRESULT hr = frame_calls::createCommittedResource(deviceContext().device, &heap, D3D12_HEAP_FLAG_NONE,
+                                                      &desc,
                                                       D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                       IID_PPV_ARGS(&deviceContext().smaaEdges));
     if (FAILED(hr)) {
-        return mcdr::err("smaaEnsureTargets", "edges CreateCommittedResource hr=0x" + formatBackendResult(hr));
+        return mcdr::err("smaaEnsureTargets",
+                         "edges CreateCommittedResource hr=0x" + formatBackendResult(hr));
     }
-    hr = deviceContext().device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                                             nullptr, IID_PPV_ARGS(&deviceContext().smaaWeights));
+    hr = frame_calls::createCommittedResource(deviceContext().device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                              D3D12_RESOURCE_STATE_COMMON,
+                                              nullptr, IID_PPV_ARGS(&deviceContext().smaaWeights));
     if (FAILED(hr)) {
-        return mcdr::err("smaaEnsureTargets", "weights CreateCommittedResource hr=0x" + formatBackendResult(hr));
+        return mcdr::err("smaaEnsureTargets",
+                         "weights CreateCommittedResource hr=0x" + formatBackendResult(hr));
     }
-    deviceContext().device->CreateRenderTargetView(deviceContext().smaaEdges.Get(), nullptr, deviceContext().smaaEdgesRtv);
-    deviceContext().device->CreateRenderTargetView(deviceContext().smaaWeights.Get(), nullptr, deviceContext().smaaWeightsRtv);
+    deviceContext().device->CreateRenderTargetView(deviceContext().smaaEdges.Get(), nullptr,
+                                                   deviceContext().smaaEdgesRtv);
+    deviceContext().device->CreateRenderTargetView(deviceContext().smaaWeights.Get(), nullptr,
+                                                   deviceContext().smaaWeightsRtv);
     deviceContext().smaaWidth = w;
     deviceContext().smaaHeight = h;
     gSmaaTargetsInSrvState = false;
@@ -962,12 +613,14 @@ mcdr::Result<void> smaaCreateLutTexture(const unsigned char* data, UINT width, U
     D3D12_HEAP_PROPERTIES defaultHeap{};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
     out.Reset();
-    HRESULT hr = deviceContext().device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &texDesc,
+    HRESULT hr = frame_calls::createCommittedResource(deviceContext().device, &defaultHeap,
+                                                      D3D12_HEAP_FLAG_NONE, &texDesc,
                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                       IID_PPV_ARGS(&out));
     if (FAILED(hr)) {
-        return mcdr::err("smaaCreateLutTexture", "CreateCommittedResource(texture " + std::to_string(width) + "x"
-                                                     + std::to_string(height) + ") hr=0x" + formatBackendResult(hr));
+        return mcdr::err("smaaCreateLutTexture",
+                         "CreateCommittedResource(texture " + std::to_string(width) + "x"
+                         + std::to_string(height) + ") hr=0x" + formatBackendResult(hr));
     }
 
     D3D12_RESOURCE_DESC upDesc{};
@@ -982,11 +635,13 @@ mcdr::Result<void> smaaCreateLutTexture(const unsigned char* data, UINT width, U
     D3D12_HEAP_PROPERTIES upHeap{};
     upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
     ComPtr<ID3D12Resource> upload;
-    hr = deviceContext().device->CreateCommittedResource(&upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
-                                              D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload));
+    hr = frame_calls::createCommittedResource(deviceContext().device, &upHeap, D3D12_HEAP_FLAG_NONE, &upDesc,
+                                              D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                              IID_PPV_ARGS(&upload));
     if (FAILED(hr)) {
-        return mcdr::err("smaaCreateLutTexture", "CreateCommittedResource(upload " + std::to_string(uploadBytes)
-                                                     + "B) hr=0x" + formatBackendResult(hr));
+        return mcdr::err("smaaCreateLutTexture",
+                         "CreateCommittedResource(upload " + std::to_string(uploadBytes)
+                         + "B) hr=0x" + formatBackendResult(hr));
     }
     void* mapped = nullptr;
     hr = upload->Map(0, nullptr, &mapped);
@@ -1007,7 +662,7 @@ mcdr::Result<void> smaaCreateLutTexture(const unsigned char* data, UINT width, U
     }
     ComPtr<ID3D12GraphicsCommandList> list;
     hr = deviceContext().device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
-                                        IID_PPV_ARGS(&list));
+                                                   IID_PPV_ARGS(&list));
     if (FAILED(hr)) {
         return mcdr::err("smaaCreateLutTexture", "CreateCommandList hr=0x" + formatBackendResult(hr));
     }
@@ -1031,13 +686,13 @@ mcdr::Result<void> smaaCreateLutTexture(const unsigned char* data, UINT width, U
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     barrier.Transition.StateAfter = kSmaaLutReadyState;
-    list->ResourceBarrier(1, &barrier);
+    frame_calls::resourceBarrier(list, 1, &barrier);
     hr = list->Close();
     if (FAILED(hr)) {
         return mcdr::err("smaaCreateLutTexture", "Close hr=0x" + formatBackendResult(hr));
     }
     ID3D12CommandList* lists[] = {list.Get()};
-    deviceContext().queue->ExecuteCommandLists(1, lists);
+    frame_calls::executeCommandLists(deviceContext().queue, 1, lists);
     if (auto waited = deviceWaitIdle(); !waited) {
         return mcdr::err("smaaCreateLutTexture", "deviceWaitIdle: " + errorMessage(waited.error()));
     }
@@ -1053,13 +708,15 @@ mcdr::Result<void> smaaEnsureLuts() {
     using namespace d3d12_mc::smaa_luts;
     ComPtr<ID3D12Resource> areaTex;
     ComPtr<ID3D12Resource> searchTex;
-    if (auto r = smaaCreateLutTexture(kAreaTex, kAreaTexWidth, kAreaTexHeight, kAreaTexBytesPerPixel * kAreaTexWidth,
+    if (auto r = smaaCreateLutTexture(kAreaTex, kAreaTexWidth, kAreaTexHeight,
+                                      kAreaTexBytesPerPixel * kAreaTexWidth,
                                       DXGI_FORMAT_R8G8_UNORM, areaTex);
         !r) {
         return mcdr::err("smaaEnsureLuts", "AreaTex: " + errorMessage(r.error()));
     }
     if (auto r = smaaCreateLutTexture(kSearchTex, kSearchTexWidth, kSearchTexHeight,
-                                      kSearchTexBytesPerPixel * kSearchTexWidth, DXGI_FORMAT_R8_UNORM, searchTex);
+                                      kSearchTexBytesPerPixel * kSearchTexWidth, DXGI_FORMAT_R8_UNORM,
+                                      searchTex);
         !r) {
         return mcdr::err("smaaEnsureLuts", "SearchTex: " + errorMessage(r.error()));
     }
@@ -1088,13 +745,15 @@ mcdr::Result<void> smaaEnsureWorldResult(const D3D12_RESOURCE_DESC& srcDesc) {
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
     deviceContext().smaaWorldResult.Reset();
-    const HRESULT hr = deviceContext().device->CreateCommittedResource(
-        &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
-        IID_PPV_ARGS(&deviceContext().smaaWorldResult));
+    const HRESULT hr = frame_calls::createCommittedResource(deviceContext().device,
+                                                            &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                            D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                            IID_PPV_ARGS(&deviceContext().smaaWorldResult));
     if (FAILED(hr)) {
         return mcdr::err("smaaEnsureWorldResult", "CreateCommittedResource hr=0x" + formatBackendResult(hr));
     }
-    deviceContext().device->CreateRenderTargetView(deviceContext().smaaWorldResult.Get(), nullptr, deviceContext().smaaWorldResultRtv);
+    deviceContext().device->CreateRenderTargetView(deviceContext().smaaWorldResult.Get(), nullptr,
+                                                   deviceContext().smaaWorldResultRtv);
     deviceContext().smaaWorldResultFormat = srcDesc.Format;
     dbgLogInfo("SMAA in-place result target %llux%llu (fmt=%d) ready",
                static_cast<unsigned long long>(srcDesc.Width),
@@ -1102,15 +761,14 @@ mcdr::Result<void> smaaEnsureWorldResult(const D3D12_RESOURCE_DESC& srcDesc) {
     return {};
 }
 
-mcdr::Result<void> smaaCompilePs(const char* src, const char* debugName, const std::string& smProfile,
+mcdr::Result<void> smaaCompilePs(const wchar_t* shader, const char* debugName, const std::string& smProfile,
                                  std::vector<uint8_t>& dxilOut, const void*& code, SIZE_T& size) {
     code = nullptr;
     size = 0;
     if (smProfile.empty()) {
         return mcdr::err("smaaCompilePs", std::string(debugName) + ": " + sm69RequirementText());
     }
-    const std::string text(src);
-    auto r = compileHlslToDxil(text, "main", "ps_" + smProfile, dxilOut);
+    auto r = compileHlslResource(shader, "main", "ps_" + smProfile, dxilOut);
     if (!r) {
         return mcdr::err("smaaCompilePs", std::string(debugName) + " (DXC): " + firstLine(r.error().message));
     }
@@ -1120,9 +778,9 @@ mcdr::Result<void> smaaCompilePs(const char* src, const char* debugName, const s
 }
 
 mcdr::Result<ComPtr<ID3D12PipelineState>> smaaCreatePso(const ComPtr<ID3D12RootSignature>& rootSig,
-                                                       const void* vsCode, SIZE_T vsCodeSize,
-                                                       const void* psCode, SIZE_T psCodeSize,
-                                                       DXGI_FORMAT rtFormat) {
+                                                        const void* vsCode, SIZE_T vsCodeSize,
+                                                        const void* psCode, SIZE_T psCodeSize,
+                                                        DXGI_FORMAT rtFormat) {
     D3D12_INPUT_ELEMENT_DESC ie[2] = {};
     ie[0].SemanticName = "POSITION";
     ie[0].SemanticIndex = 0;
@@ -1186,7 +844,7 @@ mcdr::Result<ComPtr<ID3D12PipelineState>> smaaCreatePso(const ComPtr<ID3D12RootS
     psoDesc.BlendState = blendDesc;
     psoDesc.RasterizerState = rasterDesc;
     psoDesc.DepthStencilState = dsDesc;
-    psoDesc.Flags = D3D12_PIPELINE_STATE_FLAGS(0);
+    psoDesc.Flags = static_cast<D3D12_PIPELINE_STATE_FLAGS>(0);
 
     ComPtr<ID3D12PipelineState> pso;
     HRESULT hr = deviceContext().device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&pso));
@@ -1261,7 +919,7 @@ mcdr::Result<void> smaaEnsurePipelines(DXGI_FORMAT rtFormat) {
     }
     ComPtr<ID3D12RootSignature> rootSig;
     hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                                          IID_PPV_ARGS(&rootSig));
+                                                     IID_PPV_ARGS(&rootSig));
     if (FAILED(hr)) {
         return mcdr::err("smaaEnsurePipelines", "CreateRootSignature hr=0x" + formatBackendResult(hr));
     }
@@ -1271,8 +929,8 @@ mcdr::Result<void> smaaEnsurePipelines(DXGI_FORMAT rtFormat) {
         return mcdr::err("smaaEnsurePipelines", "smaaEnsurePipelines: " + sm69RequirementText());
     }
     std::vector<uint8_t> vsDxil;
-    const std::string vsSrc(kBlitVS, sizeof(kBlitVS) - 1);
-    auto vsDxc = compileHlslToDxil(vsSrc, "main", "vs_" + smProfile, vsDxil);
+
+    auto vsDxc = compileHlslResource(L"BLIT_VS", "main", "vs_" + smProfile, vsDxil);
     if (!vsDxc) {
         return mcdr::err("smaaEnsurePipelines", "smaa_vs (DXC): " + firstLine(vsDxc.error().message));
     }
@@ -1285,25 +943,29 @@ mcdr::Result<void> smaaEnsurePipelines(DXGI_FORMAT rtFormat) {
     const void* blendCode = nullptr;
     const void* weightLutCode = nullptr;
     SIZE_T edgeSize = 0, weightSize = 0, blendSize = 0, weightLutSize = 0;
-    if (auto r = smaaCompilePs(kSmaaEdgePS, "smaa_edge_ps", smProfile, edgeDxil, edgeCode, edgeSize); !r) {
+    if (auto r = smaaCompilePs(L"SMAA_EDGE_PS", "smaa_edge_ps", smProfile, edgeDxil, edgeCode, edgeSize); !r) {
         return mcdr::err("smaaEnsurePipelines", errorMessage(r.error()));
     }
-    if (auto r = smaaCompilePs(kSmaaWeightPS, "smaa_weight_ps", smProfile, weightDxil, weightCode, weightSize);
+    if (auto r = smaaCompilePs(L"SMAA_WEIGHT_PS", "smaa_weight_ps", smProfile, weightDxil, weightCode,
+                               weightSize);
         !r) {
         return mcdr::err("smaaEnsurePipelines", errorMessage(r.error()));
     }
-    if (auto r = smaaCompilePs(kSmaaWeightLutPS, "smaa_weight_lut_ps", smProfile, weightLutDxil, weightLutCode,
+    if (auto r = smaaCompilePs(L"SMAA_WEIGHT_LUT_PS", "smaa_weight_lut_ps", smProfile, weightLutDxil,
+                               weightLutCode,
                                weightLutSize);
         !r) {
         return mcdr::err("smaaEnsurePipelines", errorMessage(r.error()));
     }
-    if (auto r = smaaCompilePs(kSmaaBlendPS, "smaa_blend_ps", smProfile, blendDxil, blendCode, blendSize); !r) {
+    if (auto r = smaaCompilePs(L"SMAA_BLEND_PS", "smaa_blend_ps", smProfile, blendDxil, blendCode, blendSize); !
+        r) {
         return mcdr::err("smaaEnsurePipelines", errorMessage(r.error()));
     }
 
     auto edgePso = smaaCreatePso(rootSig, vsCode, vsCodeSize, edgeCode, edgeSize, DXGI_FORMAT_R8G8_UNORM);
     if (!edgePso) return mcdr::err("smaaEnsurePipelines", errorMessage(edgePso.error()));
-    auto weightPso = smaaCreatePso(rootSig, vsCode, vsCodeSize, weightCode, weightSize, DXGI_FORMAT_R8G8_UNORM);
+    auto weightPso = smaaCreatePso(rootSig, vsCode, vsCodeSize, weightCode, weightSize,
+                                   DXGI_FORMAT_R8G8_UNORM);
     if (!weightPso) return mcdr::err("smaaEnsurePipelines", errorMessage(weightPso.error()));
     auto weightLutPso =
         smaaCreatePso(rootSig, vsCode, vsCodeSize, weightLutCode, weightLutSize, DXGI_FORMAT_R8G8_UNORM);
@@ -1365,9 +1027,11 @@ int setAntiAliasing(int mode) {
     }
     if (mode != prev) {
         dbgLogInfo("anti-aliasing = %s (%s)", antiAliasingName(mode),
-                   mode == 1 ? "SMAA, three passes in place after the world and before the GUI"
-                   : mode == 2 ? "TAA, resolved natively after the world layer (RGBA16F history)"
-                               : "no post-processing; plain blit");
+                   mode == 1
+                       ? "SMAA, three passes in place after the world and before the GUI"
+                       : mode == 2
+                       ? "TAA, resolved natively after the world layer (RGBA16F history)"
+                       : "no post-processing; plain blit");
     }
     return mode;
 }
@@ -1423,15 +1087,17 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
         auto lut = smaaEnsureLuts();
         if (!lut && !deviceContext().smaaLutFallbackWarned) {
             deviceContext().smaaLutFallbackWarned = true;
-            dbgLogWarn("SMAA falling back to the analytic blending-weight shader; official LUTs unavailable: %s",
-                       firstLine(lut.error().message).c_str());
+            dbgLogWarn(
+                "SMAA falling back to the analytic blending-weight shader; official LUTs unavailable: %s",
+                firstLine(lut.error().message).c_str());
         }
     }
     const bool useLutWeights = deviceContext().smaaLutsReady && deviceContext().smaaWeightLutPso;
     if (!useLutWeights) {
         if (!deviceContext().smaaLutFallbackWarned) {
             deviceContext().smaaLutFallbackWarned = true;
-            dbgLogWarn("SMAA falling back to the analytic blending-weight shader (official LUTs unavailable)");
+            dbgLogWarn(
+                "SMAA falling back to the analytic blending-weight shader (official LUTs unavailable)");
         }
     } else if (deviceContext().smaaAppliedFrames == 0 && !deviceContext().smaaLutReadyLogged) {
         deviceContext().smaaLutReadyLogged = true;
@@ -1451,7 +1117,8 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
         return fail("getBlitPipeline", "blit pipeline unavailable");
     }
 
-    const D3D12_VIEWPORT srcVp{0.0f, 0.0f, static_cast<FLOAT>(srcW64), static_cast<FLOAT>(srcH64), 0.0f, 1.0f};
+    const D3D12_VIEWPORT srcVp{0.0f, 0.0f, static_cast<FLOAT>(srcW64), static_cast<FLOAT>(srcH64), 0.0f,
+                               1.0f};
     const D3D12_RECT srcSc{0, 0, static_cast<LONG>(srcW64), static_cast<LONG>(srcH64)};
 
     cmd->SetGraphicsRootSignature(deviceContext().smaaRootSig.Get());
@@ -1479,13 +1146,19 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
     cmd->OMSetRenderTargets(1, &deviceContext().smaaWeightsRtv, FALSE, nullptr);
     cmd->RSSetViewports(1, &srcVp);
     cmd->RSSetScissorRects(1, &srcSc);
-    cmd->SetPipelineState(useLutWeights ? deviceContext().smaaWeightLutPso.Get() : deviceContext().smaaWeightPso.Get());
+    cmd->SetPipelineState(useLutWeights
+                              ? deviceContext().smaaWeightLutPso.Get()
+                              : deviceContext().smaaWeightPso.Get());
     auto weightBindings = useLutWeights
-        ? bindPostprocessTextures(ctx, cmd, {
-            {deviceContext().smaaEdges.Get(), DXGI_FORMAT_R8G8_UNORM, 0},
-            {deviceContext().smaaAreaTex.Get(), DXGI_FORMAT_R8G8_UNORM, 1},
-            {deviceContext().smaaSearchTex.Get(), DXGI_FORMAT_R8_UNORM, 2}})
-        : bindPostprocessTextures(ctx, cmd, {{deviceContext().smaaEdges.Get(), DXGI_FORMAT_R8G8_UNORM, 0}});
+                              ? bindPostprocessTextures(ctx, cmd, {
+                                                            {deviceContext().smaaEdges.Get(),
+                                                             DXGI_FORMAT_R8G8_UNORM, 0},
+                                                            {deviceContext().smaaAreaTex.Get(),
+                                                             DXGI_FORMAT_R8G8_UNORM, 1},
+                                                            {deviceContext().smaaSearchTex.Get(),
+                                                             DXGI_FORMAT_R8_UNORM, 2}})
+                              : bindPostprocessTextures(
+                                  ctx, cmd, {{deviceContext().smaaEdges.Get(), DXGI_FORMAT_R8G8_UNORM, 0}});
     if (!weightBindings) return fail("pass2.bind", weightBindings.error().message);
     cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);
 
@@ -1499,8 +1172,9 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
     cmd->RSSetScissorRects(1, &srcSc);
     cmd->SetPipelineState(deviceContext().smaaBlendPso.Get());
     if (auto r = bindPostprocessTextures(ctx, cmd, {
-            {tex->resource.Get(), srcFormat, 0},
-            {deviceContext().smaaWeights.Get(), DXGI_FORMAT_R8G8_UNORM, 1}}); !r) {
+                                             {tex->resource.Get(), srcFormat, 0},
+                                             {deviceContext().smaaWeights.Get(), DXGI_FORMAT_R8G8_UNORM,
+                                              1}}); !r) {
         return fail("pass3.bind", r.error().message);
     }
     cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);
@@ -1530,101 +1204,6 @@ constexpr DXGI_FORMAT kTaaHistoryFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr UINT kTaaParam32BitCount = 12;
 
 bool gTaaHistoryInSrvState = false;
-
-static const char kTaaPS[] =
-    "struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };\n"
-    "cbuffer Params : register(b0, space0) {\n"
-    "    float2 ScreenSize;\n"
-    "    float2 RcpScreenSize;\n"
-    "    float Blend;\n"
-    "    float ResetHistory;\n"
-    "    float2 Jitter;\n"
-    "    float2 PrevJitter;\n"
-    "    float2 ParamsPad;\n"
-    "};\n"
-    "Texture2D<float4> Scene : register(t1, space0);\n"
-    "Texture2D<float4> HistoryBuffer : register(t2, space0);\n"
-    "Texture2D<float2> Motion : register(t3, space0);\n"
-    "float3 toYCoCg(float3 c) {\n"
-    "    return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)),\n"
-    "                  dot(c, float3(-0.25, 0.5, -0.25)));\n"
-    "}\n"
-    "float3 fromYCoCg(float3 y) {\n"
-    "    float t = y.x - y.z;\n"
-    "    return float3(t + y.y, y.x + y.z, t - y.y);\n"
-    "}\n"
-    "float3 fetchScene(int2 coord, int2 maxCoord) {\n"
-    "    return Scene.Load(int3(clamp(coord, int2(0, 0), maxCoord), 0)).rgb;\n"
-    "}\n"
-    "float3 fetchHistory(int2 coord, int2 maxCoord) {\n"
-    "    return HistoryBuffer.Load(int3(clamp(coord, int2(0, 0), maxCoord), 0)).rgb;\n"
-    "}\n"
-    "float3 bilinearScene(float2 uv, int2 maxCoord) {\n"
-    "    float2 texel = uv * ScreenSize - 0.5;\n"
-    "    int2 baseCoord = int2(floor(texel));\n"
-    "    float2 f = texel - float2(baseCoord);\n"
-    "    float3 c00 = fetchScene(baseCoord, maxCoord);\n"
-    "    float3 c10 = fetchScene(baseCoord + int2(1, 0), maxCoord);\n"
-    "    float3 c01 = fetchScene(baseCoord + int2(0, 1), maxCoord);\n"
-    "    float3 c11 = fetchScene(baseCoord + int2(1, 1), maxCoord);\n"
-    "    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);\n"
-    "}\n"
-    "float3 bilinearHistory(float2 uv, int2 maxCoord) {\n"
-    "    float2 texel = uv * ScreenSize - 0.5;\n"
-    "    int2 baseCoord = int2(floor(texel));\n"
-    "    float2 f = texel - float2(baseCoord);\n"
-    "    float3 c00 = fetchHistory(baseCoord, maxCoord);\n"
-    "    float3 c10 = fetchHistory(baseCoord + int2(1, 0), maxCoord);\n"
-    "    float3 c01 = fetchHistory(baseCoord + int2(0, 1), maxCoord);\n"
-    "    float3 c11 = fetchHistory(baseCoord + int2(1, 1), maxCoord);\n"
-    "    return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);\n"
-    "}\n"
-    "float4 main(VS_OUT IN) : SV_Target0 {\n"
-    "    int2 size = int2(ScreenSize + 0.5);\n"
-    "    int2 maxCoord = size - 1;\n"
-    "    int2 coord = clamp(int2(IN.pos.xy), int2(0, 0), maxCoord);\n"
-    "    // 累加网格不抖动：本帧颜色按 jitter 的反方向重采样回未抖动网格，历史只按真实运动\n"
-    "    // 矢量取样。jitter 注入的是投影矩阵列 2，内容在 NDC 里往 +2j/尺寸 走；换算成像素\n"
-    "    // 坐标（y 向下）就是内容整体移动 (+J.x, -J.y) ⇒ 要取回 I(c) 得采样 c - (+J.x, -J.y)。\n"
-    "    float2 curUv = (float2(coord) + 0.5 - float2(Jitter.x, -Jitter.y)) * RcpScreenSize;\n"
-    "    float3 currentRgb = bilinearScene(curUv, maxCoord);\n"
-    "    float currentA = Scene.Load(int3(coord, 0)).a;\n"
-    "    // 被拒绝的像素用像素中心的原始样本：重采样在不连续处会按亚像素比例混合前景/背景，\n"
-    "    // 这个比例每帧随 Jitter 变却不随场景移动 ⇒ 边缘看起来不跟随摄像机。\n"
-    "    float3 rawRgb = Scene.Load(int3(coord, 0)).rgb;\n"
-    "    // 运动矢量约定 prevPos - curPos（像素单位，真实运动、不含 jitter）。\n"
-    "    float2 mv = Motion.Load(int3(coord, 0)).xy;\n"
-    "    float2 historyUv = (float2(coord) + 0.5 + mv) * RcpScreenSize;\n"
-    "    // 3x3 邻域的 YCoCg 统计（variance clipping 的包围盒）。邻域样本必须和 currentRgb\n"
-    "    // 处在同一个域（未抖动网格），否则包围盒本身逐帧随 Jitter 抖。\n"
-    "    float3 sum = 0.0;\n"
-    "    float3 sumSq = 0.0;\n"
-    "    [unroll] for (int dy = -1; dy <= 1; ++dy) {\n"
-    "        [unroll] for (int dx = -1; dx <= 1; ++dx) {\n"
-    "            float3 y = toYCoCg(bilinearScene(curUv + float2(dx, dy) * RcpScreenSize, maxCoord));\n"
-    "            sum += y;\n"
-    "            sumSq += y * y;\n"
-    "        }\n"
-    "    }\n"
-    "    const float samples = 9.0;\n"
-    "    float3 mean = sum / samples;\n"
-    "    float3 variance = max(sumSq / samples - mean * mean, 0.0);\n"
-    "    float3 lo = mean - 1.5 * sqrt(variance);\n"
-    "    float3 hi = mean + 1.5 * sqrt(variance);\n"
-    "    float3 history = bilinearHistory(historyUv, maxCoord);\n"
-    "    // variance clipping 只钳不拒，权重恒为 1 - Blend：按「钳掉多少」调制权重会让静态边缘\n"
-    "    // 逐帧跳，用户看到的就是「静止也有随机抖动」。\n"
-    "    float3 clamped = clamp(toYCoCg(history), lo, hi);\n"
-    "    float3 resolved = lerp(fromYCoCg(clamped), currentRgb, Blend);\n"
-    "    float motionLength = length(mv);\n"
-    "    bool outside = (historyUv.x < 0.0) || (historyUv.y < 0.0) || (historyUv.x > 1.0) ||\n"
-    "                   (historyUv.y > 1.0);\n"
-    "    bool absurd = !(motionLength <= 0.25 * max(ScreenSize.x, ScreenSize.y));\n"
-    "    if (ResetHistory > 0.5 || outside || absurd) {\n"
-    "        resolved = rawRgb;\n"
-    "    }\n"
-    "    return float4(resolved, currentA);\n"
-    "}\n";
 
 mcdr::Result<void> taaEnsurePipelines() {
     if (deviceContext().taaRootSig && deviceContext().taaPso) {
@@ -1666,7 +1245,7 @@ mcdr::Result<void> taaEnsurePipelines() {
     }
     ComPtr<ID3D12RootSignature> rootSig;
     hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                                          IID_PPV_ARGS(&rootSig));
+                                                     IID_PPV_ARGS(&rootSig));
     if (FAILED(hr)) {
         return mcdr::err("taaEnsurePipelines", "CreateRootSignature hr=0x" + formatBackendResult(hr));
     }
@@ -1676,8 +1255,8 @@ mcdr::Result<void> taaEnsurePipelines() {
         return mcdr::err("taaEnsurePipelines", "taaEnsurePipelines: " + sm69RequirementText());
     }
     std::vector<uint8_t> vsDxil;
-    const std::string vsSrc(kBlitVS, sizeof(kBlitVS) - 1);
-    auto vsDxc = compileHlslToDxil(vsSrc, "main", "vs_" + smProfile, vsDxil);
+
+    auto vsDxc = compileHlslResource(L"BLIT_VS", "main", "vs_" + smProfile, vsDxil);
     if (!vsDxc) {
         return mcdr::err("taaEnsurePipelines", "taa_vs (DXC): " + firstLine(vsDxc.error().message));
     }
@@ -1687,7 +1266,7 @@ mcdr::Result<void> taaEnsurePipelines() {
     std::vector<uint8_t> psDxil;
     const void* psCode = nullptr;
     SIZE_T psCodeSize = 0;
-    if (auto r = smaaCompilePs(kTaaPS, "taa_ps", smProfile, psDxil, psCode, psCodeSize); !r) {
+    if (auto r = smaaCompilePs(L"TAA_PS", "taa_ps", smProfile, psDxil, psCode, psCodeSize); !r) {
         return mcdr::err("taaEnsurePipelines", errorMessage(r.error()));
     }
 
@@ -1702,7 +1281,8 @@ mcdr::Result<void> taaEnsurePipelines() {
 }
 
 mcdr::Result<void> taaEnsureHistory(UINT64 w, UINT64 h) {
-    if (deviceContext().taaHistory[0] && deviceContext().taaHistory[1] && deviceContext().taaWidth == w && deviceContext().taaHeight == h) {
+    if (deviceContext().taaHistory[0] && deviceContext().taaHistory[1] && deviceContext().taaWidth == w &&
+        deviceContext().taaHeight == h) {
         return {};
     }
     deviceContext().taaHistory[0].Reset();
@@ -1717,11 +1297,13 @@ mcdr::Result<void> taaEnsureHistory(UINT64 w, UINT64 h) {
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
     heapDesc.NumDescriptors = 2;
     heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    HRESULT hr = deviceContext().device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&deviceContext().taaRtvHeap));
+    HRESULT hr = deviceContext().device->CreateDescriptorHeap(
+        &heapDesc, IID_PPV_ARGS(&deviceContext().taaRtvHeap));
     if (FAILED(hr)) {
         return mcdr::err("taaEnsureHistory", "CreateDescriptorHeap(RTV) hr=0x" + formatBackendResult(hr));
     }
-    const UINT rtvInc = deviceContext().device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const UINT rtvInc = deviceContext().device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     D3D12_CPU_DESCRIPTOR_HANDLE handle = deviceContext().taaRtvHeap->GetCPUDescriptorHandleForHeapStart();
 
     D3D12_RESOURCE_DESC texDesc{};
@@ -1745,11 +1327,13 @@ mcdr::Result<void> taaEnsureHistory(UINT64 w, UINT64 h) {
     heapProps.VisibleNodeMask = 1;
 
     for (int i = 0; i < 2; ++i) {
-        hr = deviceContext().device->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &texDesc,
+        hr = frame_calls::createCommittedResource(deviceContext().device, &heapProps, D3D12_HEAP_FLAG_NONE,
+                                                  &texDesc,
                                                   D3D12_RESOURCE_STATE_COMMON, nullptr,
                                                   IID_PPV_ARGS(&deviceContext().taaHistory[i]));
         if (FAILED(hr)) {
-            return mcdr::err("taaEnsureHistory", "CreateCommittedResource(history) hr=0x" + formatBackendResult(hr));
+            return mcdr::err("taaEnsureHistory",
+                             "CreateCommittedResource(history) hr=0x" + formatBackendResult(hr));
         }
         deviceContext().taaHistoryRtv[i] = handle;
         deviceContext().device->CreateRenderTargetView(deviceContext().taaHistory[i].Get(), nullptr, handle);
@@ -1761,6 +1345,7 @@ mcdr::Result<void> taaEnsureHistory(UINT64 w, UINT64 h) {
 }
 
 }
+
 int applyTaaToTexture(CommandContext* ctx, Dx12Object* scene, Dx12Object* motion, float jitterX,
                       float jitterY, float prevJitterX, float prevJitterY, float blend, int reset,
                       float sharpenAmount) {
@@ -1796,7 +1381,7 @@ int applyTaaToTexture(CommandContext* ctx, Dx12Object* scene, Dx12Object* motion
             deviceContext().taaUnavailableLogged = true;
             dbgLogWarn("TAA needs single-sampled 2D scene and motion textures; skipping TAA");
         }
-            return reject("scene and motion must be single-sampled 2D textures");
+        return reject("scene and motion must be single-sampled 2D textures");
     }
     const UINT64 w = sceneDesc.Width;
     const UINT64 h = sceneDesc.Height;
@@ -1859,7 +1444,8 @@ int applyTaaToTexture(CommandContext* ctx, Dx12Object* scene, Dx12Object* motion
     transitionTo(ctx, deviceContext().taaHistory[readIndex].Get(), historyPrev,
                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     transitionTextureTo(ctx, motionTex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    transitionTo(ctx, deviceContext().taaHistory[writeIndex].Get(), historyPrev, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    transitionTo(ctx, deviceContext().taaHistory[writeIndex].Get(), historyPrev,
+                 D3D12_RESOURCE_STATE_RENDER_TARGET);
 
     cmd->SetGraphicsRootSignature(deviceContext().taaRootSig.Get());
     cmd->SetPipelineState(deviceContext().taaPso.Get());
@@ -1885,9 +1471,10 @@ int applyTaaToTexture(CommandContext* ctx, Dx12Object* scene, Dx12Object* motion
     cmd->SetGraphicsRoot32BitConstants(0, kTaaParam32BitCount, params, 0);
 
     if (auto r = bindPostprocessTextures(ctx, cmd, {
-            {scene->resource.Get(), sceneFormat, 1},
-            {deviceContext().taaHistory[readIndex].Get(), kTaaHistoryFormat, 2},
-            {motionTex->resource.Get(), motionTex->dxgiFormat, 3}}); !r) {
+                                             {scene->resource.Get(), sceneFormat, 1},
+                                             {deviceContext().taaHistory[readIndex].Get(), kTaaHistoryFormat,
+                                              2},
+                                             {motionTex->resource.Get(), motionTex->dxgiFormat, 3}}); !r) {
         return fail("pass1.bind", r.error().message);
     }
     cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);

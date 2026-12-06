@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 
 module mcdr.d3d12.async_descriptor;
 
@@ -16,19 +17,19 @@ mcdr::Result<void> PartitionedDescriptorAllocator::init(ID3D12Device* device, ID
     if (workerCount == 0 || workerCount > kMaxAsyncWorkers)
         return mcdr::err("PartitionedDescriptorAllocator::init",
                          "workerCount out of range (1.." + std::to_string(kMaxAsyncWorkers) +
-                             "): " + std::to_string(workerCount));
+                         "): " + std::to_string(workerCount));
 
     const UINT sectionSize = heapSize / kAsyncFrameSlots;
     if (sectionSize == 0 || reservedPerSection >= sectionSize)
         return mcdr::err("PartitionedDescriptorAllocator::init",
                          "reservedPerSection >= sectionSize (heapSize=" + std::to_string(heapSize) +
-                             " reservedPerSection=" + std::to_string(reservedPerSection) + ")");
+                         " reservedPerSection=" + std::to_string(reservedPerSection) + ")");
 
     const UINT slotsPerRegion = (sectionSize - reservedPerSection) / workerCount;
     if (slotsPerRegion == 0)
         return mcdr::err("PartitionedDescriptorAllocator::init",
                          "slotsPerRegion == 0 (descriptor heap too small for " + std::to_string(workerCount) +
-                             " workers)");
+                         " workers)");
 
     m_device = device;
     m_heap = heap;
@@ -109,7 +110,8 @@ bool PartitionedDescriptorAllocator::writeCBV(UINT slot, ID3D12Resource* buffer,
 bool PartitionedDescriptorAllocator::writeDescriptor(UINT slot, D3D12_CPU_DESCRIPTOR_HANDLE src) {
     if (!m_device || !m_heap || src.ptr == 0) return false;
     if (slot >= m_heapSize) return false;
-    m_device->CopyDescriptorsSimple(1, cpuHandle(slot), src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    frame_calls::copyDescriptorsSimple(m_device, 1, cpuHandle(slot), src,
+                                       D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     return true;
 }
 

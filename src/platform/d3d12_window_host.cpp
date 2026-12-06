@@ -36,16 +36,16 @@ HDC gSavedDc = nullptr;
 HGLRC gSavedGlrc = nullptr;
 
 struct GlApi {
-    BOOL(WINAPI* makeCurrent)(HDC, HGLRC) = nullptr;
-    HDC(WINAPI* getCurrentDC)(void) = nullptr;
-    HGLRC(WINAPI* getCurrentContext)(void) = nullptr;
+    BOOL (WINAPI*makeCurrent)(HDC, HGLRC) = nullptr;
+    HDC (WINAPI*getCurrentDC)(void) = nullptr;
+    HGLRC (WINAPI*getCurrentContext)(void) = nullptr;
 };
 
 // GetProcAddress returns a FARPROC, and /Wall reports any direct FARPROC-to-typed-pointer
 // cast as C4191. Round-tripping through void* keeps the same value without the diagnostic.
 template <typename Fn>
 Fn procAddress(HMODULE module, const char* name) {
-    return reinterpret_cast<Fn>(::GetProcAddress(module, name));
+    return reinterpret_cast<Fn>(GetProcAddress(module, name));
 }
 
 // Win32 wndproc slots store a function pointer as an integer; /Wall reports passing a
@@ -58,8 +58,8 @@ LONG_PTR windowProcValue(WNDPROC proc) {
 const GlApi& glApi() {
     static const GlApi api = []() {
         GlApi a{};
-        HMODULE mod = ::GetModuleHandleW(L"opengl32.dll");
-        if (mod == nullptr) mod = ::LoadLibraryW(L"opengl32.dll");
+        HMODULE mod = GetModuleHandleW(L"opengl32.dll");
+        if (mod == nullptr) mod = LoadLibraryW(L"opengl32.dll");
         if (mod != nullptr) {
             a.makeCurrent = procAddress<BOOL(WINAPI*)(HDC, HGLRC)>(mod, "wglMakeCurrent");
             a.getCurrentDC = procAddress<HDC(WINAPI*)(void)>(mod, "wglGetCurrentDC");
@@ -75,81 +75,75 @@ void resizeChild(MCDR_WindowHost* host, int width, int height) {
     if (width <= 0 || height <= 0) return;
     host->width = width;
     host->height = height;
-    ::SetWindowPos(host->child, nullptr, 0, 0, width, height,
-                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_DEFERERASE);
+    SetWindowPos(host->child, nullptr, 0, 0, width, height,
+                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_DEFERERASE);
 }
 
 void paintParentBlack(HWND child) {
     if (child == nullptr) return;
-    HWND parent = ::GetParent(child);
-    if (parent == nullptr || ::IsWindow(parent) == 0) return;
-    HDC dc = ::GetDC(parent);
+    HWND parent = GetParent(child);
+    if (parent == nullptr || IsWindow(parent) == 0) return;
+    HDC dc = GetDC(parent);
     if (dc == nullptr) return;
     RECT client{};
-    ::GetClientRect(parent, &client);
-    ::FillRect(dc, &client, static_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH)));
-    ::ReleaseDC(parent, dc);
-    ::GdiFlush();
+    GetClientRect(parent, &client);
+    FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    ReleaseDC(parent, dc);
+    GdiFlush();
 }
 
 LRESULT CALLBACK hostChildProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
     switch (msg) {
-    case WM_NCHITTEST:
-        return HTTRANSPARENT;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;
-    case WM_PAINT: {
-        PAINTSTRUCT ps{};
-        ::BeginPaint(hwnd, &ps);
-        ::EndPaint(hwnd, &ps);
-        return 0;
-    }
-    case kMsgReveal: {
-        MCDR_WindowHost* host = gHost;
-        if (host != nullptr && host->child == hwnd && host->revealed.exchange(1) == 0) {
-            ::ShowWindow(hwnd, SW_SHOWNA);
-            ::SetWindowPos(hwnd, HWND_TOP, 0, 0, host->width, host->height,
-                           SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        case WM_NCHITTEST: return HTTRANSPARENT;
+        case WM_ERASEBKGND: return 1;
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            EndPaint(hwnd, &ps);
+            return 0;
         }
-        return 0;
-    }
-    default:
-        return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+        case kMsgReveal: {
+            MCDR_WindowHost* host = gHost;
+            if (host != nullptr && host->child == hwnd && host->revealed.exchange(1) == 0) {
+                ShowWindow(hwnd, SW_SHOWNA);
+                SetWindowPos(hwnd, HWND_TOP, 0, 0, host->width, host->height,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            return 0;
+        }
+        default: return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 }
 
 LRESULT CALLBACK hostParentProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept {
-    MCDR_WindowHost* host = static_cast<MCDR_WindowHost*>(::GetPropW(hwnd, kHostProp));
-    if (host == nullptr) return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+    auto host = static_cast<MCDR_WindowHost*>(GetPropW(hwnd, kHostProp));
+    if (host == nullptr) return DefWindowProcW(hwnd, msg, wParam, lParam);
     switch (msg) {
-    case WM_SIZE:
-        if (wParam == SIZE_MINIMIZED) {
-            host->minimized.store(1, std::memory_order_relaxed);
-        } else {
-            host->minimized.store(0, std::memory_order_relaxed);
-            resizeChild(host, LOWORD(lParam), HIWORD(lParam));
+        case WM_SIZE: if (wParam == SIZE_MINIMIZED) {
+                host->minimized.store(1, std::memory_order_relaxed);
+            } else {
+                host->minimized.store(0, std::memory_order_relaxed);
+                resizeChild(host, LOWORD(lParam), HIWORD(lParam));
+            }
+            break;
+        case WM_SHOWWINDOW: host->minimized.store(wParam != 0 ? 0 : 1, std::memory_order_relaxed);
+            break;
+        case WM_NCDESTROY: {
+            WNDPROC prev = host->parentProc;
+            RemovePropW(hwnd, kHostProp);
+            host->parentProc = nullptr;
+            host->parent = nullptr;
+            if (prev != nullptr)
+                return CallWindowProcW(reinterpret_cast<WNDPROC>(reinterpret_cast<void*>(prev)),
+                                       hwnd, msg, wParam, lParam);
+            break;
         }
-        break;
-    case WM_SHOWWINDOW:
-        host->minimized.store(wParam != 0 ? 0 : 1, std::memory_order_relaxed);
-        break;
-    case WM_NCDESTROY: {
-        WNDPROC prev = host->parentProc;
-        ::RemovePropW(hwnd, kHostProp);
-        host->parentProc = nullptr;
-        host->parent = nullptr;
-        if (prev != nullptr) return ::CallWindowProcW(reinterpret_cast<WNDPROC>(reinterpret_cast<void*>(prev)),
-                                                     hwnd, msg, wParam, lParam);
-        break;
+        default: break;
     }
-    default:
-        break;
-    }
-    if (host->parentProc == nullptr) return ::DefWindowProcW(hwnd, msg, wParam, lParam);
-    return ::CallWindowProcW(reinterpret_cast<WNDPROC>(reinterpret_cast<void*>(host->parentProc)),
-                             hwnd, msg, wParam, lParam);
+    if (host->parentProc == nullptr) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    return CallWindowProcW(reinterpret_cast<WNDPROC>(reinterpret_cast<void*>(host->parentProc)),
+                           hwnd, msg, wParam, lParam);
 }
 
 bool registerHostClass() {
@@ -158,12 +152,12 @@ bool registerHostClass() {
         wc.cbSize = sizeof(wc);
         wc.style = CS_HREDRAW | CS_VREDRAW;
         wc.lpfnWndProc = hostChildProc;
-        wc.hInstance = ::GetModuleHandleW(nullptr);
-        wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = nullptr;
         wc.lpszClassName = kHostClass;
-        if (::RegisterClassExW(&wc) != 0) return true;
-        return ::GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        if (RegisterClassExW(&wc) != 0) return true;
+        return GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
     }();
     return registered;
 }
@@ -171,13 +165,13 @@ bool registerHostClass() {
 void teardownHost(MCDR_WindowHost* host) {
     if (host == nullptr) return;
     if (host->parent != nullptr && host->parentProc != nullptr &&
-        ::IsWindow(host->parent) != 0) {
-        ::SetWindowLongPtrW(host->parent, GWLP_WNDPROC, windowProcValue(host->parentProc));
-        ::RemovePropW(host->parent, kHostProp);
+        IsWindow(host->parent) != 0) {
+        SetWindowLongPtrW(host->parent, GWLP_WNDPROC, windowProcValue(host->parentProc));
+        RemovePropW(host->parent, kHostProp);
     }
     host->parentProc = nullptr;
-    if (host->child != nullptr && ::IsWindow(host->child) != 0) {
-        ::DestroyWindow(host->child);
+    if (host->child != nullptr && IsWindow(host->child) != 0) {
+        DestroyWindow(host->child);
     }
     host->child = nullptr;
 }
@@ -188,35 +182,35 @@ extern "C" {
 
 MCDR_WindowHost* mcdr_host_create(void* parentHwnd, int32_t width, int32_t height) {
     const auto parent = static_cast<HWND>(parentHwnd);
-    if (parent == nullptr || ::IsWindow(parent) == 0) return nullptr;
+    if (parent == nullptr || IsWindow(parent) == 0) return nullptr;
     if (gHost != nullptr) {
         if (gHost->parent == parent && gHost->child != nullptr) {
             gHost->refs.fetch_add(1, std::memory_order_relaxed);
-            resizeChild(gHost, static_cast<int>(width), static_cast<int>(height));
+            resizeChild(gHost, width, height);
             return gHost;
         }
         return nullptr;
     }
     if (!registerHostClass()) return nullptr;
 
-    MCDR_WindowHost* host = new MCDR_WindowHost();
+    auto host = new MCDR_WindowHost();
     host->parent = parent;
-    host->width = width > 0 ? static_cast<int>(width) : 1;
-    host->height = height > 0 ? static_cast<int>(height) : 1;
-    host->child = ::CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY, kHostClass,
-                                    L"MCDR D3D12 seamless host", WS_CHILD | WS_CLIPSIBLINGS, 0, 0,
-                                    host->width, host->height, parent, nullptr,
-                                    ::GetModuleHandleW(nullptr), nullptr);
+    host->width = width > 0 ? width : 1;
+    host->height = height > 0 ? height : 1;
+    host->child = CreateWindowExW(WS_EX_TRANSPARENT | WS_EX_NOPARENTNOTIFY, kHostClass,
+                                  L"MCDR D3D12 seamless host", WS_CHILD | WS_CLIPSIBLINGS, 0, 0,
+                                  host->width, host->height, parent, nullptr,
+                                  GetModuleHandleW(nullptr), nullptr);
     if (host->child == nullptr) {
         delete host;
         return nullptr;
     }
-    ::SetPropW(parent, kHostProp, reinterpret_cast<HANDLE>(host));
+    SetPropW(parent, kHostProp, host);
     host->parentProc = reinterpret_cast<WNDPROC>(
-        ::SetWindowLongPtrW(parent, GWLP_WNDPROC, windowProcValue(&hostParentProc)));
+        SetWindowLongPtrW(parent, GWLP_WNDPROC, windowProcValue(&hostParentProc)));
     if (host->parentProc == nullptr) {
-        ::RemovePropW(parent, kHostProp);
-        ::DestroyWindow(host->child);
+        RemovePropW(parent, kHostProp);
+        DestroyWindow(host->child);
         delete host;
         return nullptr;
     }
@@ -230,29 +224,29 @@ void* mcdr_host_child(MCDR_WindowHost* host) {
 }
 
 void mcdr_host_resize(MCDR_WindowHost* host, int32_t width, int32_t height) {
-    resizeChild(host, static_cast<int>(width), static_cast<int>(height));
+    resizeChild(host, width, height);
 }
 
 void mcdr_host_reveal(MCDR_WindowHost* host) {
     if (host == nullptr || host->child == nullptr) return;
-    ::PostMessageW(host->child, kMsgReveal, 0, 0);
+    PostMessageW(host->child, kMsgReveal, 0, 0);
 }
 
 int32_t mcdr_host_prepare_release(MCDR_WindowHost* host) {
     if (host == nullptr || host->refs.load(std::memory_order_acquire) != 1) return 0;
-    if (host->child != nullptr && ::IsWindow(host->child) != 0) {
+    if (host->child != nullptr && IsWindow(host->child) != 0) {
         paintParentBlack(host->child);
-        HWND parent = ::GetParent(host->child);
-        if (parent != nullptr && ::IsWindow(parent) != 0) {
-            ::ShowWindow(parent, SW_HIDE);
-            ::SetWindowPos(parent, HWND_BOTTOM, 0, 0, 0, 0,
-                           SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING |
-                               SWP_HIDEWINDOW);
+        HWND parent = GetParent(host->child);
+        if (parent != nullptr && IsWindow(parent) != 0) {
+            ShowWindow(parent, SW_HIDE);
+            SetWindowPos(parent, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING |
+                         SWP_HIDEWINDOW);
         }
-        ::ShowWindow(host->child, SW_HIDE);
-        ::SetWindowPos(host->child, HWND_BOTTOM, 0, 0, 0, 0,
-                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING |
-                           SWP_HIDEWINDOW);
+        ShowWindow(host->child, SW_HIDE);
+        SetWindowPos(host->child, HWND_BOTTOM, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING |
+                     SWP_HIDEWINDOW);
     }
     return 1;
 }

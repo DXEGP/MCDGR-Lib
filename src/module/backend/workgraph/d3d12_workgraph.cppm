@@ -26,22 +26,23 @@ struct ProgramDescription {
     uint32_t bindingCount;
     uint64_t backingBudget;
     uint64_t backingInstanceBudget = 0;
+    bool resourceHeapDirectlyIndexed = false;
 };
 
-mcdr::Result<void*> createProgram(const ProgramDescription& description);
+Result<void*> createProgram(const ProgramDescription& description);
 void destroyProgram(void* program);
-mcdr::Result<void> dispatch(void* context, void* program, const void* records,
-                           uint32_t recordCount, uint32_t recordStride,
-                           const uint64_t* rootAddresses, uint32_t addressCount);
-mcdr::Result<void> dispatchGpu(void* context, void* program, uint64_t inputAddress,
-                              const uint64_t* rootAddresses, uint32_t addressCount);
-mcdr::Result<void> dispatchGpuBuffers(void* context, void* program, uint32_t inputSchema,
-                                     void* inputBuffer, uint64_t inputOffset, uint64_t inputBytes,
-                                     void* const* buffers, const uint64_t* offsets,
-                                     const uint64_t* lengths, uint32_t bindingCount);
-mcdr::Result<void> dispatchBuffers(void* context, void* program, const void* records,
-                                  uint32_t recordCount, uint32_t recordStride,
-                                  void* const* buffers, const uint64_t* offsets,
-                                  const uint64_t* lengths, uint32_t bindingCount);
+Result<void> dispatch(void* context, void* program, const void* records,
+                      uint32_t recordCount, uint32_t recordStride,
+                      const uint64_t* rootAddresses, uint32_t addressCount);
+Result<void> dispatchGpu(void* context, void* program, uint64_t inputAddress,
+                         const uint64_t* rootAddresses, uint32_t addressCount);
+Result<void> dispatchGpuBuffers(void* context, void* program, uint32_t inputSchema,
+                                void* inputBuffer, uint64_t inputOffset, uint64_t inputBytes,
+                                void* const* buffers, const uint64_t* offsets,
+                                const uint64_t* lengths, uint32_t bindingCount);
+Result<void> dispatchBuffers(void* context, void* program, const void* records,
+                             uint32_t recordCount, uint32_t recordStride,
+                             void* const* buffers, const uint64_t* offsets,
+                             const uint64_t* lengths, uint32_t bindingCount);
 
 }

@@ -37,8 +37,8 @@ int32_t mcdr_dlss_available(void);
 
 void mcdr_dlss_set_fg_mode(int32_t mode, int32_t numFrames);
 int32_t mcdr_dlss_prepare_fg(int32_t mode, int32_t numFrames, uint32_t displayWidth,
-    uint32_t displayHeight, uint32_t guideWidth, uint32_t guideHeight,
-    uint32_t* maxGeneratedFrames);
+                             uint32_t displayHeight, uint32_t guideWidth, uint32_t guideHeight,
+                             uint32_t* maxGeneratedFrames);
 int32_t mcdr_dlss_fg_after_present(void);
 
 int32_t mcdr_dlss_fg_presented(void);
@@ -59,11 +59,13 @@ void mcdr_dlss_clear_camera_constants(void);
 using DlssTransitionFn = void (*)(void* ctx, void* resource, int32_t toState) noexcept;
 using DlssQueryStateFn = int32_t (*)(void* ctx, void* resource) noexcept;
 int32_t mcdr_dlss_submit_display_frame(void* commandList, const mcdr_dlss_input* input,
-    const mcdr_dlss_constants* camera, int32_t colorState, int32_t depthState,
-    int32_t motionState, void* ui, int32_t uiState, uint64_t realFrameId, uint32_t guidesDilated,
-    float frameTimeDeltaMs,
-    DlssTransitionFn transitionFn, void* transitionContext);
-typedef struct DlssTextureDesc {
+                                       const mcdr_dlss_constants* camera, int32_t colorState,
+                                       int32_t depthState,
+                                       int32_t motionState, void* ui, int32_t uiState, uint64_t realFrameId,
+                                       uint32_t guidesDilated,
+                                       float frameTimeDeltaMs,
+                                       DlssTransitionFn transitionFn, void* transitionContext);
+using DlssTextureDesc = struct DlssTextureDesc {
     uint32_t width;
     uint32_t height;
     uint32_t dxgiFormat;
@@ -71,10 +73,10 @@ typedef struct DlssTextureDesc {
     uint32_t arraySize;
     uint32_t sampleCount;
     uint32_t flags;
-} DlssTextureDesc;
+};
 
 using DlssCreateTextureFn = int32_t (*)(void* ctx, const DlssTextureDesc* desc, void** outObject,
-                                       void** outResource);
+                                        void** outResource);
 using DlssDestroyTextureFn = void (*)(void* ctx, void* object);
 int32_t mcdr_dlss_install_texture_ops(void* createFn, void* destroyFn);
 int32_t mcdr_dlss_install_recording_pin(void* pinFn);
@@ -85,8 +87,8 @@ int32_t mcdr_dlss_inputs_ready_for_present(void);
 int32_t mcdr_dlss_create(void* commandList, const mcdr_dlss_input* in, DlssTransitionFn tl,
                          void* tlCtx);
 int32_t mcdr_dlss_prepare_sr(void* commandList, const mcdr_dlss_input* seed,
-    const mcdr_raster_camera* camera, int32_t tier, int32_t preset,
-    const int32_t resourceStates[5], void** retainedCandidateToken);
+                             const mcdr_raster_camera* camera, int32_t tier, int32_t preset,
+                             const int32_t resourceStates[5], void** retainedCandidateToken);
 void mcdr_dlss_commit_sr(void* candidateToken, void** retiredToken);
 int32_t mcdr_dlss_abort_sr(void* candidateToken);
 int32_t mcdr_dlss_evaluate(void* commandList, const mcdr_dlss_input* in, DlssTransitionFn tl,
@@ -107,4 +109,3 @@ int32_t mcdr_sl_upgrade_interface(void** baseInterface);
 #endif
 
 #endif
-

@@ -1,11 +1,15 @@
 # 地形 Work Graph 与 meshlet 驻留
 
-不透明、镂空和 OIT 地形的生产路径是 `prepareTerrainWorkGraph` → `drawTerrainWorkGraph`。
-JVM 按压缩顶点页生成 section 范围。Resource Binding Tier 3 通过页表把同一地形层的候选页交给一次
-`DispatchGraph`。候选和 atlas 共用 SRV 表，可见列表使用独立 UAV 表。低于 Tier 3 时，按根签名可用槽位分组，每组最多四页。
-`SectionEntry` 筛区段，`MeshletRange` 按 wave 汇总可见 meshlet。
-每页独立生成间接参数并按页顺序调用 `ExecuteIndirect` 绘制 visible MS。普通有序混合管线保持 indexed indirect 顺序。
-visible MS 通过 t14 的 root SRV 直接读取页顶点。提交前只需声明这段 shader 读取。
+不透明、镂空和 OIT 地形在 Resource Binding Tier 3 使用 `mcdr_dx12PrepareTerrainWorkGraphLayerV2` →
+`mcdr_dx12DrawTerrainWorkGraphLayer`。每个非空图层提交一个句柄，由 GPU 追加非空页的 dispatch 命令。
+JVM 按压缩顶点页发布 section 范围。Resource Binding Tier 3 通过页表把同一地形层的驻留页交给一次
+`DispatchGraph`。V6 模式 2 在 backing buffer 创建时写入持久 SRV/UAV。根 SRV `t18` 指向本次录制的页元数据。
+每页 56 B，按候选、atlas、BFS 和可见输出的顺序存四个堆索引、四个字节偏移、四个长度，末尾为 section 数和 meshlet 容量。
+模式 3 的记录在同一布局后追加顶点 SRV 索引、顶点起始偏移、顶点字节数和可见表 SRV 索引，
+每页共 72 B。WG 通过 `ResourceDescriptorHeap` 读取各页切片，空图层直接返回。输入、输出和元数据随提交租约保活至 Fence 完成。
+`SectionEntry` 跳过 BFS 位图为空的 region，再用视锥和可用的同帧 Hi-Z 筛选。`SectionRange` 只读取命中的 section，
+`MeshletRange` 按 wave 汇总可见 meshlet。低于 Tier 3 时，按根签名可用槽位分组，每组最多四页。
+模式 3 为整层生成一份间接参数和计数，调用一次 `ExecuteIndirect`。普通有序混合管线保持 indexed indirect 顺序。
 
 ## 资源布局
 
@@ -16,15 +20,27 @@ visible MS 通过 t14 的 root SRV 直接读取页顶点。提交前只需声明
 输出缓冲从当前程序的空闲批次中选择可容纳请求的最小可见表，只有在预算不足时释放闲置缓冲。
 
 每批候选为 40 B/section，GPU 输出为 32 B 表头 + 32 B/section + 8 B/可见 meshlet。
-mesh root bindings 是 t14 顶点流、t15 GPU 可见表、t16 静态 atlas、b8 globals 和 b9 可见切片起点。外部根签名的 binding type/register 顺序与 push constants 大小必须匹配管线。
-每个间接切片至多 `2^22` 个 meshlet，以最多 256 列派发；尾组在 MS 中检查 GPU 可见数。
-零可见的间接参数 X=0，不产生几何；GPU 容量错误将本批间接计数置零。
+V6 按空间分组，在驻留 section 行后追加每组一个 32 B region 记录。前四个 32 位字为最小 section 原点和首行下标，
+后四个字为最大 section 原点和组内行数。行数最高位为整体剔除许可，每组最多 64 行。驻留行不随 BFS 或 fade 改写。
+每帧单独上传 12 B/region 的 BFS 记录，依次为两个 32 位位图和 fade 起始下标，后接所有命中位的 float fade。
+GPU 用位图计算组内排序，读取 fade 并写回原 section 可见行的相同字段。失效的范围或越界的 fade 不产生工作。
+V6 的层输入按每页的 uniforms、globals、驻留表、atlas、BFS 数据排列，传入驻留行数和本帧命中项的 meshlet 容量。
+V5 在 40 B 的 section 行后追加每 64 行一个 32 B 的 region 记录。记录由最小 section 原点、
+可剔除位、最大 section 原点和保留字组成。JVM 按已冻结的页内候选顺序缓存该范围，保留原 section 下标。
+不足 16 个 section 或包含越界几何的 region 跳过整体剔除。GPU 测试覆盖最后一行的 16 格边界。
+region 被遮挡时不写对应输出 section 行，可见 meshlet 只引用本次已写的行。
+整层 mesh root bindings 使用 `t18` 页元数据、`b8` globals 和 `b9` 的页号与可见切片起点。
+外部根签名的 binding type/register 顺序与 push constants 大小必须匹配管线。
+一条整层间接命令为 20 B，最多派发 `256 × 16383` 个 meshlet。尾组在 MS 中检查 GPU 可见数。
+非空页才追加命令。有容量错误的页跳过。整层参数缓冲偏移 0 存计数，偏移 4 存命令记录。
 native 在计算切片数量前拒绝会使 `uint32_t` 向上取整加法回绕的容量，避免生成零长度间接参数。
 
 ## 录制与寿命
 
 prepare/draw 在 native 内通过 `beginDeclaredPass`/`finishDeclaredPass` 导入资源，继承实际附件的父 token。
-prepare 一次声明公共 uniform 及组内各页的 globals、候选范围、atlas、visible 和 arguments。组内共享一次图完成 UAV barrier。
+整层 prepare 声明公共 uniform、各页 globals、候选范围、atlas、BFS 数据、顶点范围和可见表，以及整层参数缓冲。
+初始化清零计数和可见表头，UAV barrier 后派发 WG。WG 的 UAV barrier 保护随后的参数生成，最后将可见表转成 SRV，
+计数和命令一起转成 `INDIRECT_ARGUMENT`。
 draw 同时导入几何读取和
 当前 mesh pipeline 实际绑定的材质 CBV/SRV，纹理保留真实 subresource 范围。mesh descriptor 与
 root signature 必须传递同一组常规 binding 类型与顺序；JVM Prepared.draw 只调用一次 native 绘制。
@@ -51,7 +67,9 @@ OIT 三道可以复用透明地形的可见列表和间接参数。复用前检�
 Hi-Z 从当前 D32 深度附件复制第 0 级，后续各级按 2×2 取反向 Z 最小值。页表 ABI 的 `ReduceTerrainDepthMips` 每次派发归约最多四级，
 线程组之间的层级依赖用 UAV 屏障同步。根描述符分组 ABI 使用 `ReduceTerrainDepth` 逐级派发。两种入口生成相同字节布局。
 
-`TerrainRecordingLease` 把 program 和 batch 保留到当前 context slot 的 fence 完成，program 同时持有间接命令签名。
+`TerrainRecordingLease` 把元数据、整层间接参数和所有页输出保留到当前 context slot 的 Fence 完成。
+整层材质 SRV 表和驻留地形 SRV/UAV 共用一个 shader-visible 堆。每个 context 的三个材质分段分别在对应 Fence 完成后复用。
+图形管线持有与其根签名配套的整层间接命令签名。
 声明入口为整个录制列表保活地形输入和 vertex，设置图形管线时为同一列表保活 PSO 和 root signature。
 JVM 关闭 Prepared 仅释放外部 batch 句柄，frame reset 不撤销 context 中尚未完成的录制租约。
 

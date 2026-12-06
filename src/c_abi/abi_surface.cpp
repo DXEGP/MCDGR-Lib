@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 
 module mcdr.abi.common;
 
@@ -66,9 +67,10 @@ int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FO
         desc.Flags = D3D12_RESOURCE_FLAG_NONE;
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_READBACK;
-        if (FAILED(ctx.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
-                                                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                       IID_PPV_ARGS(&staging)))) {
+        if (FAILED(
+            d3d12_mc::frame_calls::createCommittedResource(ctx.device, &hp, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                IID_PPV_ARGS(&staging)))) {
             err = "readback staging create failed";
             return 0;
         }
@@ -90,7 +92,7 @@ int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FO
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     b.Transition.StateBefore = fromState;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    cl->ResourceBarrier(1, &b);
+    frame_calls::resourceBarrier(cl, 1, &b);
 
     D3D12_TEXTURE_COPY_LOCATION src{};
     src.pResource = res;
@@ -109,7 +111,7 @@ int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FO
 
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = finalState;
-    cl->ResourceBarrier(1, &b);
+    frame_calls::resourceBarrier(cl, 1, &b);
     const HRESULT closeHr = cl->Close();
     if (FAILED(closeHr)) {
         dbgLogError("readbackSamples36: Close hr=0x%08X fmt=%d %ux%u", static_cast<unsigned>(closeHr),
@@ -117,7 +119,7 @@ int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FO
     }
 
     ID3D12CommandList* lists[] = {cl.Get()};
-    ctx.queue->ExecuteCommandLists(1, lists);
+    frame_calls::executeCommandLists(ctx.queue, 1, lists);
     const UINT64 fv = ++ctx.queueFenceValue;
     ctx.queue->Signal(ctx.queueFence.Get(), fv);
     if (const auto r = waitForQueueFenceValue(fv, 5'000'000'000ULL); !bindErr(r, err)) {
@@ -127,12 +129,13 @@ int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FO
     void* ptr = nullptr;
     if (FAILED(staging->Map(0, nullptr, &ptr))) {
         const HRESULT rr2 = ctx.device ? ctx.device->GetDeviceRemovedReason() : E_FAIL;
-        dbgLogError("readbackSamples36: Map failed fmt=%d %ux%u removedReason=0x%08X", static_cast<int>(fbFmt),
+        dbgLogError("readbackSamples36: Map failed fmt=%d %ux%u removedReason=0x%08X",
+                    static_cast<int>(fbFmt),
                     w, h, static_cast<unsigned>(rr2));
         err = "staging Map failed";
         return 0;
     }
-    const uint8_t* base = static_cast<const uint8_t*>(ptr);
+    auto base = static_cast<const uint8_t*>(ptr);
     const int xs[3] = {0, static_cast<int>(w) / 2, static_cast<int>(w) - 1};
     const int ys[3] = {0, static_cast<int>(h) / 2, static_cast<int>(h) - 1};
     for (int yi = 0; yi < 3; ++yi) {
@@ -156,11 +159,11 @@ extern "C" {
 mcdr_surface* MCDR_CALL mcdr_dx12CreateSurface(uint64_t hwnd) {
     dbgLogDebug("dx12CreateSurface: hwnd=0x%llx (long=%lld)", static_cast<unsigned long long>(hwnd),
                 static_cast<long long>(hwnd));
-    const auto r = createSurface(static_cast<uintptr_t>(hwnd));
+    const auto r = createSurface(hwnd);
     if (!r) {
         return mcdr::abi::failWithPtr<Dx12Surface>("mcdr_dx12CreateSurface", r.error().message);
     }
-    return static_cast<Dx12Surface*>(*r);
+    return static_cast<mcdr_surface*>(*r);
 }
 
 int32_t MCDR_CALL mcdr_dx12SurfacePresentModes(int32_t* out, int32_t cap) {
@@ -179,10 +182,10 @@ int32_t MCDR_CALL mcdr_dx12ConfigureSurface(mcdr_surface* surface, int32_t width
                                             int32_t presentMode) {
     if (const auto r = configureSurface(surface, width, height, presentMode); !r) {
         d3d12_mc::dbgLogError("dx12ConfigureSurface FAILED %dx%d mode=%d: %s", width, height, presentMode,
-                         r.error().message.c_str());
+                              r.error().message.c_str());
         return mcdr::abi::failWith("mcdr_dx12ConfigureSurface", r.error().message);
     }
-    d3d12_mc::dbgLogInfo("dx12ConfigureSurface: ok %dx%d mode=%d", width, height, presentMode);
+    dbgLogInfo("dx12ConfigureSurface: ok %dx%d mode=%d", width, height, presentMode);
     return 1;
 }
 
@@ -209,14 +212,14 @@ void MCDR_CALL mcdr_dx12BlitSurface(mcdr_command_ctx* ctx, mcdr_surface* surface
         ++blitFailures;
         mcdr::abi::failVoid("mcdr_dx12BlitSurface", r.error().message);
         if (blitFailures <= 5 || blitFailures % 60 == 0) {
-            d3d12_mc::dbgLogWarn(
+            dbgLogWarn(
                 "dx12BlitSurface: failure #%llu — present will be skipped for this frame",
                 blitFailures);
         }
         return;
     }
     d3d12_mc::dbgLogDebug("blitSurface: ok ctx=%p surface=%p texture=%p", static_cast<void*>(ctx),
-                         static_cast<void*>(surface), static_cast<void*>(texture));
+                          static_cast<void*>(surface), static_cast<void*>(texture));
 }
 
 void MCDR_CALL mcdr_dx12PresentSurface(mcdr_surface* surface) {
@@ -233,7 +236,7 @@ void MCDR_CALL mcdr_dx12PresentSurface(mcdr_surface* surface) {
 }
 
 uint64_t MCDR_CALL mcdr_dx12GetBackBufferHandle(mcdr_surface* surface) {
-    return static_cast<uint64_t>(getBackBufferHandle(surface));
+    return getBackBufferHandle(surface);
 }
 
 static int32_t readbackTexturePixelsCore(mcdr_object* texture, int32_t* out, int32_t fromState,
@@ -251,7 +254,7 @@ static int32_t readbackTexturePixelsCore(mcdr_object* texture, int32_t* out, int
     ID3D12Resource* r = tex->resource.Get();
     const D3D12_RESOURCE_DESC td = r->GetDesc();
     const UINT w = static_cast<UINT>(td.Width);
-    const UINT h = static_cast<UINT>(td.Height);
+    const UINT h = td.Height;
     if (w == 0 || h == 0 || w > 16384 || h > 16384) {
         return mcdr::abi::failWith(fn,
                                    "bad dims " + std::to_string(w) + "x" + std::to_string(h));
@@ -263,26 +266,22 @@ static int32_t readbackTexturePixelsCore(mcdr_object* texture, int32_t* out, int
         case DXGI_FORMAT_R8G8B8A8_UINT:
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_R8G8B8A8_SNORM:
-        case DXGI_FORMAT_R8G8B8A8_SINT:
-            bpp = 4;
+        case DXGI_FORMAT_R8G8B8A8_SINT: bpp = 4;
             fbFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             break;
         case DXGI_FORMAT_R16G16B16A16_UNORM:
         case DXGI_FORMAT_R16G16B16A16_SNORM:
         case DXGI_FORMAT_R16G16B16A16_UINT:
         case DXGI_FORMAT_R16G16B16A16_SINT:
-        case DXGI_FORMAT_R16G16B16A16_FLOAT:
-            bpp = 8;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: bpp = 8;
             fbFmt = DXGI_FORMAT_R16G16B16A16_UNORM;
             break;
         case DXGI_FORMAT_R32G32B32A32_FLOAT:
         case DXGI_FORMAT_R32G32B32A32_UINT:
-        case DXGI_FORMAT_R32G32B32A32_SINT:
-            bpp = 16;
+        case DXGI_FORMAT_R32G32B32A32_SINT: bpp = 16;
             fbFmt = DXGI_FORMAT_R32G32_FLOAT;
             break;
-        default:
-            bpp = 4;
+        default: bpp = 4;
             fbFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             break;
     }

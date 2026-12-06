@@ -24,19 +24,21 @@ constexpr int32_t kMaxPipelineBindings = 64;
 
 constexpr int32_t kMaxSourceBytes = 4 * 1024 * 1024;
 
-constexpr const char* kCompile = "mcdr_dx12CompileShaderDxc";
-constexpr const char* kCreateMesh = "mcdr_dx12CreateMeshPipeline";
-constexpr const char* kDispatch = "mcdr_dx12DispatchMesh";
+constexpr auto kCompile = "mcdr_dx12CompileShaderDxc";
+constexpr auto kCreateMesh = "mcdr_dx12CreateMeshPipeline";
+constexpr auto kDispatch = "mcdr_dx12DispatchMesh";
 
-using PipelinePtr = d3d12_mc::Dx12Pipeline;
+using PipelinePtr = Dx12Pipeline;
 
 }
 
 extern "C" {
 
 void* MCDR_CALL mcdr_dx12CreateWorkGraph(uint32_t schemaVersion, const void* dxil,
-    int32_t dxilSize, const char* programName, const char* entryName, uint32_t recordSize,
-    const uint32_t* bindingTriples, uint32_t bindingCount, uint64_t backingBudget) {
+                                         int32_t dxilSize, const char* programName, const char* entryName,
+                                         uint32_t recordSize,
+                                         const uint32_t* bindingTriples, uint32_t bindingCount,
+                                         uint64_t backingBudget) {
     if (schemaVersion != 1 || dxilSize <= 0 || !programName || !entryName ||
         bindingCount > 32 || (bindingCount != 0 && !bindingTriples)) {
         mcdr::abi::failWith("mcdr_dx12CreateWorkGraph", "Invalid schema or description");
@@ -48,10 +50,13 @@ void* MCDR_CALL mcdr_dx12CreateWorkGraph(uint32_t schemaVersion, const void* dxi
     const std::wstring entryWide(entryText.begin(), entryText.end());
     std::vector<mcdr::workgraph::RootBinding> bindings;
     for (uint32_t index = 0; index < bindingCount; ++index) {
-        bindings.push_back({bindingTriples[index * 3], bindingTriples[index * 3 + 1], bindingTriples[index * 3 + 2]});
+        bindings.push_back({bindingTriples[index * 3], bindingTriples[index * 3 + 1],
+                            bindingTriples[index * 3 + 2]});
     }
     const mcdr::workgraph::ProgramDescription description{dxil, static_cast<size_t>(dxilSize),
-        programWide.c_str(), entryWide.c_str(), 0, recordSize, bindings.data(), bindingCount, backingBudget};
+                                                          programWide.c_str(), entryWide.c_str(), 0,
+                                                          recordSize, bindings.data(), bindingCount,
+                                                          backingBudget};
     auto result = mcdr::workgraph::createProgram(description);
     if (!result) {
         mcdr::abi::failWith("mcdr_dx12CreateWorkGraph", result.error().message);
@@ -61,24 +66,36 @@ void* MCDR_CALL mcdr_dx12CreateWorkGraph(uint32_t schemaVersion, const void* dxi
 }
 
 void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraph(const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget) {
-    return mcdr_dx12CreateTerrainWorkGraphV2(nodes, nodesBytes, initialize, initializeBytes, finalize, finalizeBytes,
-        uniformRegisters, uniformCount, budget, nullptr, 0);
+                                                const void* initialize, int32_t initializeBytes,
+                                                const void* finalize, int32_t finalizeBytes,
+                                                const uint32_t* uniformRegisters, int32_t uniformCount,
+                                                uint64_t budget) {
+    return mcdr_dx12CreateTerrainWorkGraphV2(nodes, nodesBytes, initialize, initializeBytes, finalize,
+                                             finalizeBytes,
+                                             uniformRegisters, uniformCount, budget, nullptr, 0);
 }
 
-static void* createTerrainGraphFromAbi(TerrainEntryRecords entryRecords, const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes) {
-    if (reduceBytes < 0 || (reduce == nullptr) != (reduceBytes == 0) || !nodes || nodesBytes <= 0 || !initialize || initializeBytes <= 0 || !finalize ||
+static void* createTerrainGraphFromAbi(TerrainEntryRecords entryRecords, const void* nodes,
+                                       int32_t nodesBytes,
+                                       const void* initialize, int32_t initializeBytes, const void* finalize,
+                                       int32_t finalizeBytes,
+                                       const uint32_t* uniformRegisters, int32_t uniformCount,
+                                       uint64_t budget, const void* reduce, int32_t reduceBytes,
+                                       TerrainCandidateLayout candidateLayout =
+                                           TerrainCandidateLayout::Sections) {
+    if (reduceBytes < 0 || (reduce == nullptr) != (reduceBytes == 0) || !nodes || nodesBytes <= 0 || !
+        initialize || initializeBytes <= 0 || !finalize ||
         finalizeBytes <= 0 || uniformCount < 0 || uniformCount > 28 ||
         (uniformCount != 0 && !uniformRegisters)) {
         mcdr::abi::failWith("mcdr_dx12CreateTerrainWorkGraph", "Invalid program description");
         return nullptr;
     }
     TerrainProgramDescription description{nodes, static_cast<size_t>(nodesBytes),
-        initialize, static_cast<size_t>(initializeBytes), finalize, static_cast<size_t>(finalizeBytes),
-        uniformRegisters, static_cast<uint32_t>(uniformCount), budget, reduce, static_cast<size_t>(reduceBytes), entryRecords};
+                                          initialize, static_cast<size_t>(initializeBytes), finalize,
+                                          static_cast<size_t>(finalizeBytes),
+                                          uniformRegisters, static_cast<uint32_t>(uniformCount), budget,
+                                          reduce, static_cast<size_t>(reduceBytes),
+                                          entryRecords, candidateLayout};
     auto result = createTerrainWorkGraph(description);
     if (!result) {
         mcdr::abi::failWith("mcdr_dx12CreateTerrainWorkGraph", result.error().message);
@@ -88,24 +105,68 @@ static void* createTerrainGraphFromAbi(TerrainEntryRecords entryRecords, const v
 }
 
 void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV2(const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes) {
+                                                  const void* initialize, int32_t initializeBytes,
+                                                  const void* finalize, int32_t finalizeBytes,
+                                                  const uint32_t* uniformRegisters, int32_t uniformCount,
+                                                  uint64_t budget, const void* reduce, int32_t reduceBytes) {
     return createTerrainGraphFromAbi(TerrainEntryRecords::SinglePage, nodes, nodesBytes, initialize,
-        initializeBytes, finalize, finalizeBytes, uniformRegisters, uniformCount, budget, reduce, reduceBytes);
+                                     initializeBytes, finalize, finalizeBytes, uniformRegisters, uniformCount,
+                                     budget, reduce, reduceBytes);
 }
 
 void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV3(const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes) {
+                                                  const void* initialize, int32_t initializeBytes,
+                                                  const void* finalize, int32_t finalizeBytes,
+                                                  const uint32_t* uniformRegisters, int32_t uniformCount,
+                                                  uint64_t budget, const void* reduce, int32_t reduceBytes) {
     return createTerrainGraphFromAbi(TerrainEntryRecords::PageGroup, nodes, nodesBytes, initialize,
-        initializeBytes, finalize, finalizeBytes, uniformRegisters, uniformCount, budget, reduce, reduceBytes);
+                                     initializeBytes, finalize, finalizeBytes, uniformRegisters, uniformCount,
+                                     budget, reduce, reduceBytes);
 }
 
 void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV4(const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes) {
+                                                  const void* initialize, int32_t initializeBytes,
+                                                  const void* finalize, int32_t finalizeBytes,
+                                                  const uint32_t* uniformRegisters, int32_t uniformCount,
+                                                  uint64_t budget, const void* reduce, int32_t reduceBytes) {
     return createTerrainGraphFromAbi(TerrainEntryRecords::PageTable, nodes, nodesBytes, initialize,
-        initializeBytes, finalize, finalizeBytes, uniformRegisters, uniformCount, budget, reduce, reduceBytes);
+                                     initializeBytes, finalize, finalizeBytes, uniformRegisters, uniformCount,
+                                     budget, reduce, reduceBytes);
+}
+
+void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV5(const void* nodes, int32_t nodesBytes,
+                                                  const void* initialize, int32_t initializeBytes,
+                                                  const void* finalize, int32_t finalizeBytes,
+                                                  const uint32_t* uniformRegisters, int32_t uniformCount,
+                                                  uint64_t budget, const void* reduce, int32_t reduceBytes,
+                                                  uint32_t bindingMode) {
+    if (bindingMode > 1 || !reduce) {
+        mcdr::abi::failWith("mcdr_dx12CreateTerrainWorkGraphV5", "Invalid region program description");
+        return nullptr;
+    }
+    const auto entries = bindingMode == 1 ? TerrainEntryRecords::PageTable : TerrainEntryRecords::PageGroup;
+    return createTerrainGraphFromAbi(entries, nodes, nodesBytes, initialize, initializeBytes, finalize,
+                                     finalizeBytes, uniformRegisters, uniformCount, budget, reduce,
+                                     reduceBytes, TerrainCandidateLayout::Regions);
+}
+
+void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV6(const void* nodes, int32_t nodesBytes,
+                                                  const void* initialize, int32_t initializeBytes,
+                                                  const void* finalize, int32_t finalizeBytes,
+                                                  const uint32_t* uniformRegisters, int32_t uniformCount,
+                                                  uint64_t budget, const void* reduce, int32_t reduceBytes,
+                                                  uint32_t bindingMode) {
+    if (bindingMode < 1 || bindingMode > 3) {
+        mcdr::abi::failWith("mcdr_dx12CreateTerrainWorkGraphV6",
+                            "Resident regions require a terrain page table");
+        return nullptr;
+    }
+    constexpr TerrainEntryRecords layouts[]{TerrainEntryRecords::PageTable, TerrainEntryRecords::DirectHeap,
+                                             TerrainEntryRecords::DirectHeapLayer};
+    const auto entries = layouts[bindingMode - 1];
+    return createTerrainGraphFromAbi(entries, nodes, nodesBytes, initialize, initializeBytes,
+                                     finalize, finalizeBytes, uniformRegisters, uniformCount, budget, reduce,
+                                     reduceBytes, TerrainCandidateLayout::ResidentRegions);
 }
 
 void MCDR_CALL mcdr_dx12DestroyTerrainWorkGraph(void* program) {
@@ -113,28 +174,41 @@ void MCDR_CALL mcdr_dx12DestroyTerrainWorkGraph(void* program) {
 }
 
 void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraph(void* context, void* program,
-    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths,
-    int32_t bindingCount, uint32_t sectionCount, uint32_t meshletCapacity) {
-    return mcdr_dx12PrepareTerrainWorkGraphV2(context, program, buffers, offsets, lengths, bindingCount, sectionCount, meshletCapacity, 0);
+                                                 void* const* buffers, const uint64_t* offsets,
+                                                 const uint64_t* lengths,
+                                                 int32_t bindingCount, uint32_t sectionCount,
+                                                 uint32_t meshletCapacity) {
+    return mcdr_dx12PrepareTerrainWorkGraphV2(context, program, buffers, offsets, lengths, bindingCount,
+                                              sectionCount, meshletCapacity, 0);
 }
 
 void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphV2(void* context, void* program,
-    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths,
-    int32_t bindingCount, uint32_t sectionCount, uint32_t meshletCapacity, uint64_t layerScope) {
+                                                   void* const* buffers, const uint64_t* offsets,
+                                                   const uint64_t* lengths,
+                                                   int32_t bindingCount, uint32_t sectionCount,
+                                                   uint32_t meshletCapacity, uint64_t layerScope) {
     if (bindingCount < 0 || bindingCount > 32) {
         mcdr::abi::failWith("mcdr_dx12PrepareTerrainWorkGraph", "Invalid binding count");
         return nullptr;
     }
     void* batch = nullptr;
     const auto prepared = mcdr_dx12PrepareTerrainWorkGraphBatches(context, program, buffers, offsets, lengths,
-        static_cast<uint32_t>(bindingCount), &sectionCount, &meshletCapacity, 1, layerScope, &batch);
+                                                                  static_cast<uint32_t>(bindingCount),
+                                                                  &sectionCount, &meshletCapacity, 1,
+                                                                  layerScope, &batch);
     return prepared == 1 ? batch : nullptr;
 }
 
 static int32_t prepareTerrainFromAbi(void* context, void* program,
-    const TerrainBatchInputs& inputs, void** outBatches, const char* operation) {
-    const auto maxPages = inputs.submission == TerrainPageSubmission::Layer ?
-        maxTerrainWorkGraphLayerPages : maxTerrainWorkGraphBatches;
+                                     const TerrainBatchInputs& inputs, void** outBatches,
+                                     const char* operation) {
+    const auto maxPages = inputs.submission == TerrainPageSubmission::Layer
+                              ? maxTerrainWorkGraphLayerPages
+                              : maxTerrainWorkGraphBatches;
+    if (inputs.batchCount == 0 && inputs.submission == TerrainPageSubmission::Layer) {
+        const auto result = prepareTerrainWorkGraph(context, program, inputs, outBatches);
+        return result ? 1 : mcdr::abi::failWith(operation, result.error().message);
+    }
     if (!outBatches || inputs.batchCount == 0 || inputs.batchCount > maxPages) {
         return mcdr::abi::failWith(operation, "Invalid batch count or output array");
     }
@@ -144,39 +218,69 @@ static int32_t prepareTerrainFromAbi(void* context, void* program,
 }
 
 int32_t MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphBatches(void* context, void* program,
-    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths, uint32_t bindingCount,
-    const uint32_t* sectionCounts, const uint32_t* meshletCapacities, uint32_t batchCount,
-    uint64_t layerScope, void** outBatches) {
+                                                          void* const* buffers, const uint64_t* offsets,
+                                                          const uint64_t* lengths, uint32_t bindingCount,
+                                                          const uint32_t* sectionCounts,
+                                                          const uint32_t* meshletCapacities,
+                                                          uint32_t batchCount,
+                                                          uint64_t layerScope, void** outBatches) {
     const TerrainBatchInputs inputs{buffers, offsets, lengths, bindingCount, sectionCounts,
-        meshletCapacities, batchCount, layerScope, TerrainPageSubmission::Batches};
-    return prepareTerrainFromAbi(context, program, inputs, outBatches, "mcdr_dx12PrepareTerrainWorkGraphBatches");
+                                    meshletCapacities, batchCount, layerScope,
+                                    TerrainPageSubmission::Batches};
+    return prepareTerrainFromAbi(context, program, inputs, outBatches,
+                                 "mcdr_dx12PrepareTerrainWorkGraphBatches");
 }
 
 int32_t MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayer(void* context, void* program,
-    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths, uint32_t bindingCount,
-    const uint32_t* sectionCounts, const uint32_t* meshletCapacities, uint32_t batchCount,
-    uint64_t layerScope, void** outBatches) {
+                                                        void* const* buffers, const uint64_t* offsets,
+                                                        const uint64_t* lengths, uint32_t bindingCount,
+                                                        const uint32_t* sectionCounts,
+                                                        const uint32_t* meshletCapacities,
+                                                        uint32_t batchCount,
+                                                        uint64_t layerScope, void** outBatches) {
     const TerrainBatchInputs inputs{buffers, offsets, lengths, bindingCount, sectionCounts,
-        meshletCapacities, batchCount, layerScope, TerrainPageSubmission::Layer};
-    return prepareTerrainFromAbi(context, program, inputs, outBatches, "mcdr_dx12PrepareTerrainWorkGraphLayer");
+                                    meshletCapacities, batchCount, layerScope, TerrainPageSubmission::Layer};
+    return prepareTerrainFromAbi(context, program, inputs, outBatches,
+                                 "mcdr_dx12PrepareTerrainWorkGraphLayer");
 }
 
 int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraph(void* context, void* batch,
-    void* vertexBuffer, uint64_t vertexOffset) {
+                                                void* vertexBuffer, uint64_t vertexOffset) {
     auto result = drawTerrainWorkGraph(context, batch, vertexBuffer, vertexOffset);
     if (!result) return mcdr::abi::failWith("mcdr_dx12DrawTerrainWorkGraph", result.error().message);
     return 1;
 }
 
+void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayerV2(
+    void* context, void* program, void* const* buffers, const uint64_t* offsets,
+    const uint64_t* lengths, uint32_t bindingCount, const uint32_t* sectionCounts,
+    const uint32_t* meshletCapacities, uint32_t batchCount, uint64_t layerScope,
+    void* const* vertexBuffers, const uint64_t* vertexOffsets, const uint64_t* vertexLengths) {
+    const TerrainBatchInputs inputs{buffers, offsets, lengths, bindingCount, sectionCounts, meshletCapacities,
+                                    batchCount, layerScope, TerrainPageSubmission::IndirectLayer,
+                                    vertexBuffers, vertexOffsets, vertexLengths};
+    void* layer = nullptr;
+    const auto result = prepareTerrainWorkGraph(context, program, inputs, &layer);
+    if (!result) mcdr::abi::failWith("mcdr_dx12PrepareTerrainWorkGraphLayerV2", result.error().message);
+    return layer;
+}
+
+int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraphLayer(void* context, void* batch) {
+    const auto result = drawTerrainWorkGraphLayer(context, batch);
+    return result ? 1 : mcdr::abi::failWith("mcdr_dx12DrawTerrainWorkGraphLayer", result.error().message);
+}
+
 int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraphV2(void* context, void* batch,
-    void* vertexBuffer, uint64_t vertexOffset, uint64_t vertexBytes) {
-    constexpr const char* operation = "mcdr_dx12DrawTerrainWorkGraphV2";
+                                                  void* vertexBuffer, uint64_t vertexOffset,
+                                                  uint64_t vertexBytes) {
+    constexpr auto operation = "mcdr_dx12DrawTerrainWorkGraphV2";
     if (!vertexBytes) return mcdr::abi::failWith(operation, "Missing vertex range");
     auto result = drawTerrainWorkGraph(context, batch, vertexBuffer, vertexOffset, vertexBytes);
     return result ? 1 : mcdr::abi::failWith(operation, result.error().message);
 }
 
-int32_t MCDR_CALL mcdr_dx12CopyTerrainVisibilityCounts(mcdr_command_ctx* context, void* batch, mcdr_object* readback, uint64_t offset) {
+int32_t MCDR_CALL mcdr_dx12CopyTerrainVisibilityCounts(mcdr_command_ctx* context, void* batch,
+                                                       mcdr_object* readback, uint64_t offset) {
     const auto result = copyTerrainVisibilityCounts(context, batch, readback, offset);
     if (!result) return mcdr::abi::failResult("mcdr_dx12CopyTerrainVisibilityCounts", result.error());
     return 1;
@@ -191,29 +295,34 @@ void MCDR_CALL mcdr_dx12DestroyWorkGraph(void* program) {
 }
 
 int32_t MCDR_CALL mcdr_dx12DispatchWorkGraph(mcdr_command_ctx* ctx, void* program,
-    const void* records, uint32_t recordCount, uint32_t recordStride,
-    mcdr_object* const* buffers, const uint64_t* offsets, const uint64_t* lengths, uint32_t bindingCount) {
+                                             const void* records, uint32_t recordCount, uint32_t recordStride,
+                                             mcdr_object* const* buffers, const uint64_t* offsets,
+                                             const uint64_t* lengths, uint32_t bindingCount) {
     if (bindingCount > 32 || (bindingCount != 0 && !buffers)) {
         return mcdr::abi::failWith("mcdr_dx12DispatchWorkGraph", "Invalid binding count");
     }
     std::array<void*, 32> handles{};
     for (uint32_t index = 0; index < bindingCount; ++index) handles[index] = buffers[index];
     auto result = mcdr::workgraph::dispatchBuffers(ctx, program, records, recordCount,
-        recordStride, handles.data(), offsets, lengths, bindingCount);
+                                                   recordStride, handles.data(), offsets, lengths,
+                                                   bindingCount);
     if (!result) return mcdr::abi::failWith("mcdr_dx12DispatchWorkGraph", result.error().message);
     return 1;
 }
 
 int32_t MCDR_CALL mcdr_dx12DispatchWorkGraphGpuBuffers(mcdr_command_ctx* ctx, void* program,
-    uint32_t inputSchema, mcdr_object* inputBuffer, uint64_t inputOffset, uint64_t inputBytes,
-    mcdr_object* const* buffers, const uint64_t* offsets, const uint64_t* lengths, uint32_t bindingCount) {
+                                                       uint32_t inputSchema, mcdr_object* inputBuffer,
+                                                       uint64_t inputOffset, uint64_t inputBytes,
+                                                       mcdr_object* const* buffers, const uint64_t* offsets,
+                                                       const uint64_t* lengths, uint32_t bindingCount) {
     if (bindingCount > 32 || (bindingCount != 0 && !buffers)) {
         return mcdr::abi::failWith("mcdr_dx12DispatchWorkGraphGpuBuffers", "Invalid binding count");
     }
     std::array<void*, 32> handles{};
     for (uint32_t index = 0; index < bindingCount; ++index) handles[index] = buffers[index];
     auto result = mcdr::workgraph::dispatchGpuBuffers(ctx, program, inputSchema, inputBuffer,
-        inputOffset, inputBytes, handles.data(), offsets, lengths, bindingCount);
+                                                      inputOffset, inputBytes, handles.data(), offsets,
+                                                      lengths, bindingCount);
     if (!result) return mcdr::abi::failWith("mcdr_dx12DispatchWorkGraphGpuBuffers", result.error().message);
     return 1;
 }
@@ -222,7 +331,7 @@ int32_t MCDR_CALL mcdr_dx12QueryMeshSupport(char* outReason, int32_t capacity) {
     if (capacity < 0 || (!outReason && capacity != 0))
         return mcdr::abi::failWith("mcdr_dx12QueryMeshSupport", "invalid reason buffer/capacity");
     std::string reason;
-    const bool supported = d3d12_mc::meshPipelineSupported(&reason);
+    const bool supported = meshPipelineSupported(&reason);
     if (outReason && capacity > 0) {
         const size_t count = (std::min)(reason.size(), static_cast<size_t>(capacity - 1));
         std::memcpy(outReason, reason.data(), count);
@@ -258,12 +367,13 @@ int32_t MCDR_CALL mcdr_dx12CompileShaderDxc(const char* source, int32_t sourceLe
     const std::string entryPoint =
         (entry != nullptr && entry[0] != '\0') ? std::string(entry) : std::string("main");
 
-    if (const auto r = d3d12_mc::compileHlslToDxil(std::string(source, static_cast<size_t>(sourceLen)),
-                                                   entryPoint, profile, dxil);
+    if (const auto r = compileHlslToDxil(std::string(source, static_cast<size_t>(sourceLen)),
+                                         entryPoint, profile, dxil);
         !r) {
         return failWith(kCompile,
-                        r.error().message.empty() ? std::string("DXC produced no bytecode")
-                                                  : r.error().message);
+                        r.error().message.empty()
+                            ? std::string("DXC produced no bytecode")
+                            : r.error().message);
     }
 
     const auto size = static_cast<int32_t>(dxil.size());
@@ -274,7 +384,8 @@ int32_t MCDR_CALL mcdr_dx12CompileShaderDxc(const char* source, int32_t sourceLe
     return size;
 }
 
-static PipelinePtr* createMeshPipelineErased(const mcdr_mesh_pipeline_desc* desc, uint64_t rootSignature, int32_t byteSize = 0) {
+static PipelinePtr* createMeshPipelineErased(const mcdr_mesh_pipeline_desc* desc, uint64_t rootSignature,
+                                             int32_t byteSize = 0) {
     using mcdr::abi::failWithPtr;
     using mcdr::abi::setLastErrorf;
 
@@ -282,7 +393,7 @@ static PipelinePtr* createMeshPipelineErased(const mcdr_mesh_pipeline_desc* desc
         return failWithPtr<PipelinePtr>(kCreateMesh, "descriptor is null");
     }
 
-    d3d12_mc::MeshPipelineDesc d;
+    MeshPipelineDesc d;
     if (byteSize < 0 || byteSize > 128 || byteSize % 4 != 0) {
         return mcdr::abi::failWithPtr<PipelinePtr>(kCreateMesh, "invalid root constant size");
     }
@@ -325,7 +436,7 @@ static PipelinePtr* createMeshPipelineErased(const mcdr_mesh_pipeline_desc* desc
     d.colorTargets.resize(static_cast<size_t>(desc->colorCount));
     for (int32_t i = 0; i < desc->colorCount; ++i) {
         const mcdr_color_target_desc& src = desc->colorTargets[i];
-        d3d12_mc::PipelineDesc::ColorTarget& dst = d.colorTargets[static_cast<size_t>(i)];
+        PipelineDesc::ColorTarget& dst = d.colorTargets[static_cast<size_t>(i)];
         dst.format = src.format;
         dst.writeMask = src.writeMask;
         dst.blendEnabled = src.blendEnabled != 0;
@@ -360,8 +471,9 @@ static PipelinePtr* createMeshPipelineErased(const mcdr_mesh_pipeline_desc* desc
         d.bindings[static_cast<size_t>(i)].reg = desc->bindings[i].reg;
     }
 
-    auto r = rootSignature == 0 ? d3d12_mc::createMeshPipeline(d)
-                               : d3d12_mc::createMeshPipeline(d, rootSignature);
+    auto r = rootSignature == 0
+                 ? createMeshPipeline(d)
+                 : createMeshPipeline(d, rootSignature);
     if (!r) {
         return mcdr::abi::failResultPtr<PipelinePtr>(kCreateMesh, r.error());
     }
@@ -372,11 +484,13 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateMeshPipeline(const mcdr_mesh_pipeline_desc
     return createMeshPipelineErased(desc, 0);
 }
 
-PipelinePtr* MCDR_CALL mcdr_dx12CreateMeshPipelineWithConstants(const mcdr_mesh_pipeline_desc* desc, int32_t byteSize) {
+PipelinePtr* MCDR_CALL mcdr_dx12CreateMeshPipelineWithConstants(const mcdr_mesh_pipeline_desc* desc,
+                                                                int32_t byteSize) {
     return createMeshPipelineErased(desc, 0, byteSize);
 }
 
-PipelinePtr* MCDR_CALL mcdr_dx12CreateMeshPipelineWithRootConstants(const mcdr_mesh_pipeline_desc* desc, uint64_t rootSignature, int32_t byteSize) {
+PipelinePtr* MCDR_CALL mcdr_dx12CreateMeshPipelineWithRootConstants(
+    const mcdr_mesh_pipeline_desc* desc, uint64_t rootSignature, int32_t byteSize) {
     return createMeshPipelineErased(desc, rootSignature, byteSize);
 }
 
@@ -386,21 +500,30 @@ uint64_t MCDR_CALL mcdr_dx12CreateMeshRootSignature(const mcdr_pipeline_binding_
 }
 
 uint64_t MCDR_CALL mcdr_dx12CreateMeshRootSignatureWithConstants(const mcdr_pipeline_binding_desc* bindings,
-                                                    int32_t count, int32_t meshExtras, int32_t byteSize) {
+                                                                 int32_t count, int32_t meshExtras,
+                                                                 int32_t byteSize) {
     using mcdr::abi::setLastErrorf;
-    if (count < 0 || (count > 0 && bindings == nullptr) || byteSize < 0 || byteSize > 128 || byteSize % 4 != 0) {
-        setLastErrorf("mcdr_dx12CreateMeshRootSignature", "bad binding list (count=%d)", static_cast<int>(count));
+    if (count < 0 || (count > 0 && bindings == nullptr) || byteSize < 0 || byteSize > 128 || byteSize % 4 !=
+        0) {
+        setLastErrorf("mcdr_dx12CreateMeshRootSignature", "bad binding list (count=%d)",
+                      static_cast<int>(count));
         return 0;
     }
-    std::vector<d3d12_mc::PipelineDesc::Binding> list;
+    std::vector<PipelineDesc::Binding> list;
     list.reserve(static_cast<size_t>(count));
     for (int32_t i = 0; i < count; ++i) {
-        d3d12_mc::PipelineDesc::Binding b{};
+        PipelineDesc::Binding b{};
         b.type = bindings[i].type;
         b.reg = bindings[i].reg;
         list.push_back(b);
     }
-    auto r = d3d12_mc::createMeshRootSignature(list, meshExtras != 0, meshExtras == 2, static_cast<uint32_t>(byteSize));
+    constexpr MeshRootLayout layouts[]{MeshRootLayout::Standard, MeshRootLayout::GeometryTable,
+                                       MeshRootLayout::VisiblePage, MeshRootLayout::VisibleLayer};
+    if (meshExtras < 0 || meshExtras > 3) {
+        mcdr::abi::failWith("mcdr_dx12CreateMeshRootSignature", "Invalid mesh root layout");
+        return 0;
+    }
+    auto r = createMeshRootSignature(list, layouts[meshExtras], static_cast<uint32_t>(byteSize));
     if (!r) {
         setLastErrorf("mcdr_dx12CreateMeshRootSignature", "%s", r.error().message.c_str());
         return 0;
@@ -409,7 +532,7 @@ uint64_t MCDR_CALL mcdr_dx12CreateMeshRootSignatureWithConstants(const mcdr_pipe
 }
 
 void MCDR_CALL mcdr_dx12ReleaseRootSignature(uint64_t rootSignature) {
-    d3d12_mc::releaseMeshRootSignature(rootSignature);
+    releaseMeshRootSignature(rootSignature);
 }
 
 PipelinePtr* MCDR_CALL mcdr_dx12CreateMeshPipelineWithRootSignature(
@@ -431,7 +554,7 @@ int32_t MCDR_CALL mcdr_dx12DispatchMesh(mcdr_command_ctx* ctx, int32_t x, int32_
         return failWith(kDispatch, "thread group counts exceed 65535");
     }
 
-    if (auto r = d3d12_mc::dispatchMesh(ctx, x, y, z); !r) {
+    if (auto r = dispatchMesh(ctx, x, y, z); !r) {
         return mcdr::abi::failResult(kDispatch, r.error());
     }
     return 1;
@@ -442,7 +565,7 @@ int32_t MCDR_CALL mcdr_dx12MeshDrawMeshlets(
     int64_t sectionsOffset, int64_t sectionsLength, mcdr_object* meshlets, int64_t meshletsOffset,
     int64_t meshletsLength, mcdr_object* globals, int64_t globalsOffset, int32_t meshletCount) {
     using mcdr::abi::failWith;
-    constexpr const char* kMeshlets = "mcdr_dx12MeshDrawMeshlets";
+    constexpr auto kMeshlets = "mcdr_dx12MeshDrawMeshlets";
 
     if (ctx == nullptr) {
         return failWith(kMeshlets, "command context is null");
@@ -453,12 +576,12 @@ int32_t MCDR_CALL mcdr_dx12MeshDrawMeshlets(
     if (meshletCount <= 0) {
         return failWith(kMeshlets, "meshletCount must be positive");
     }
-    if (auto r = d3d12_mc::drawMeshlets(ctx, vertexBuffer, static_cast<long long>(vertexOffset), sections,
-                                        static_cast<long long>(sectionsOffset),
-                                        static_cast<long long>(sectionsLength), meshlets,
-                                        static_cast<long long>(meshletsOffset),
-                                        static_cast<long long>(meshletsLength), globals,
-                                        static_cast<long long>(globalsOffset), static_cast<int>(meshletCount));
+    if (auto r = drawMeshlets(ctx, vertexBuffer, vertexOffset, sections,
+                              sectionsOffset,
+                              sectionsLength, meshlets,
+                              meshletsOffset,
+                              meshletsLength, globals,
+                              globalsOffset, meshletCount);
         !r) {
         return mcdr::abi::failResult(kMeshlets, r.error());
     }

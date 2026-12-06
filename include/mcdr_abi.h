@@ -29,7 +29,7 @@ extern "C" {
 // Bumped whenever ANY struct layout or signature below changes; the Java side asserts equality at load
 // time and aborts backend creation on mismatch. Any new aggregate or signature must update the matching
 // Kotlin mirrors and native metadata; the loader rejects a partial update before device creation.
-#define MCDR_ABI_VERSION 36u
+#define MCDR_ABI_VERSION 37u
 
 // The same value at runtime, so a stale Java-side constant cannot be optimised away and a mismatched
 // pair fails at load time rather than at first draw.
@@ -47,13 +47,13 @@ struct CommandContext;
 struct Dx12Pipeline;
 struct Dx12Surface;
 struct QueryPool;
-}  // namespace d3d12_mc
+} // namespace d3d12_mc
 
-typedef d3d12_mc::Dx12Object mcdr_object;       // texture / buffer / sampler / texture view
-typedef d3d12_mc::CommandContext mcdr_command_ctx;  // one command encoder (3-deep list ring)
-typedef d3d12_mc::Dx12Pipeline mcdr_pipeline;
-typedef d3d12_mc::Dx12Surface mcdr_surface;
-typedef d3d12_mc::QueryPool mcdr_query_pool;
+using mcdr_object = d3d12_mc::Dx12Object; // texture / buffer / sampler / texture view
+using mcdr_command_ctx = d3d12_mc::CommandContext; // one command encoder (3-deep list ring)
+using mcdr_pipeline = d3d12_mc::Dx12Pipeline;
+using mcdr_surface = d3d12_mc::Dx12Surface;
+using mcdr_query_pool = d3d12_mc::QueryPool;
 #else
 typedef struct mcdr_object mcdr_object;
 typedef struct mcdr_command_ctx mcdr_command_ctx;
@@ -62,77 +62,77 @@ typedef struct mcdr_surface mcdr_surface;
 typedef struct mcdr_query_pool mcdr_query_pool;
 #endif
 
-typedef struct mcdr_desc_alloc mcdr_desc_alloc;
-typedef struct mcdr_bundle_pool mcdr_bundle_pool;
-typedef struct mcdr_executor mcdr_executor;
-typedef struct mcdr_fence_mgr mcdr_fence_mgr;
+using mcdr_desc_alloc = struct mcdr_desc_alloc;
+using mcdr_bundle_pool = struct mcdr_bundle_pool;
+using mcdr_executor = struct mcdr_executor;
+using mcdr_fence_mgr = struct mcdr_fence_mgr;
 
 // Every struct below has an exact Java mirror built from MemoryLayout; offsets and sizes are asserted
 // at runtime by mcdrABILayout(), never by hand.
 
 // One pipeline binding slot, shared by mcdr_dx12PushDescriptors and the bundle recorder.
-typedef struct mcdr_binding_slot {
-    int32_t type;          // 0 = CBV, 1 = SRV (texture view), 2 = SRV (texel buffer)
-    int32_t texelFormat;   // type 2: GpuFormat ordinal, -1 = RAW SRV (offset aligned to 4 bytes)
-    mcdr_object* buffer;        // type 0/2 only
-    mcdr_object* view;          // type 1 only
-    int64_t offset;        // type 0/2 only
-    int64_t length;        // type 0/2 only
-} mcdr_binding_slot;
+using mcdr_binding_slot = struct mcdr_binding_slot {
+    int32_t type; // 0 = CBV, 1 = SRV (texture view), 2 = SRV (texel buffer)
+    int32_t texelFormat; // type 2: GpuFormat ordinal, -1 = RAW SRV (offset aligned to 4 bytes)
+    mcdr_object* buffer; // type 0/2 only
+    mcdr_object* view; // type 1 only
+    int64_t offset; // type 0/2 only
+    int64_t length; // type 0/2 only
+};
 
 // One draw's index/vertex geometry, used by the bundle recorder.
-typedef struct mcdr_partition_draw {
+using mcdr_partition_draw = struct mcdr_partition_draw {
     mcdr_object* indexBuffer;
     mcdr_object* vertexBuffer;
     int64_t vertexOffset;
-    int32_t indexType;     // 0 = SHORT (R16_UINT), 1 = INT (R32_UINT)
+    int32_t indexType; // 0 = SHORT (R16_UINT), 1 = INT (R32_UINT)
     int32_t indexCount;
     int32_t firstIndex;
     int32_t baseVertex;
     int32_t vertexSlot;
     int32_t vertexStride;
     int32_t _pad0;
-} mcdr_partition_draw;
+};
 
 // One colour target of a graphics pipeline. format == -1 means "unused slot" (DXGI_FORMAT_UNKNOWN).
-typedef struct mcdr_color_target_desc {
-    int32_t format;             // GpuFormat ordinal, or -1
+using mcdr_color_target_desc = struct mcdr_color_target_desc {
+    int32_t format; // GpuFormat ordinal, or -1
     uint8_t writeMask;
     uint8_t blendEnabled;
-    uint8_t srcColor;           // BlendFactor ordinal
-    uint8_t dstColor;           // BlendFactor ordinal
-    uint8_t colorOp;            // BlendOp ordinal
-    uint8_t srcAlpha;           // BlendFactor ordinal
-    uint8_t dstAlpha;           // BlendFactor ordinal
-    uint8_t alphaOp;            // BlendOp ordinal
-} mcdr_color_target_desc;
+    uint8_t srcColor; // BlendFactor ordinal
+    uint8_t dstColor; // BlendFactor ordinal
+    uint8_t colorOp; // BlendOp ordinal
+    uint8_t srcAlpha; // BlendFactor ordinal
+    uint8_t dstAlpha; // BlendFactor ordinal
+    uint8_t alphaOp; // BlendOp ordinal
+};
 
-typedef struct mcdr_depth_state_desc {
-    int32_t depthFormat;        // GpuFormat ordinal
+using mcdr_depth_state_desc = struct mcdr_depth_state_desc {
+    int32_t depthFormat; // GpuFormat ordinal
     uint8_t depthWrite;
-    uint8_t depthCompareOp;     // CompareOp ordinal
-} mcdr_depth_state_desc;
+    uint8_t depthCompareOp; // CompareOp ordinal
+};
 
 // HLSL input element. `semanticName` is a NUL-terminated ASCII string.
-typedef struct mcdr_input_element_desc {
+using mcdr_input_element_desc = struct mcdr_input_element_desc {
     int32_t location;
     int32_t binding;
-    int32_t format;         // GpuFormat ordinal
+    int32_t format; // GpuFormat ordinal
     int32_t offset;
     int32_t stride;
-    int32_t stepRate;       // 0 = per-vertex, 1 = per-instance
+    int32_t stepRate; // 0 = per-vertex, 1 = per-instance
     int32_t _pad0;
-    const char* semanticName;   // NUL-terminated; NULL or "" -> "TEXCOORD"
-} mcdr_input_element_desc;
+    const char* semanticName; // NUL-terminated; NULL or "" -> "TEXCOORD"
+};
 
-typedef struct mcdr_pipeline_binding_desc {
-    uint8_t type;               // 0 = CBV, 1 = SRV + static sampler, 2 = SRV
+using mcdr_pipeline_binding_desc = struct mcdr_pipeline_binding_desc {
+    uint8_t type; // 0 = CBV, 1 = SRV + static sampler, 2 = SRV
     uint8_t reg;
-} mcdr_pipeline_binding_desc;
+};
 
 // Full graphics-pipeline description. `vsData`/`psData` point at HLSL source with entry `main`
 // (not NUL-terminated).
-typedef struct mcdr_pipeline_desc {
+using mcdr_pipeline_desc = struct mcdr_pipeline_desc {
     const void* vsData;
     int32_t vsLen;
     int32_t _pad0;
@@ -143,15 +143,15 @@ typedef struct mcdr_pipeline_desc {
     int32_t hasDepth;
     uint32_t pipelineFlags;
     mcdr_depth_state_desc depth;
-    int32_t topology;       // PrimitiveTopology ordinal
+    int32_t topology; // PrimitiveTopology ordinal
     int32_t cullEnabled;
-    int32_t polygonMode;    // PolygonMode ordinal
+    int32_t polygonMode; // PolygonMode ordinal
     int32_t inputElementCount;
     const mcdr_input_element_desc* inputElements;
     int32_t bindingCount;
     int32_t _pad2;
     const mcdr_pipeline_binding_desc* bindings;
-} mcdr_pipeline_desc;
+};
 
 
 // Mesh-shader (amplification / mesh) pipeline description. `asData`/`msData`/`psData` point at DXIL
@@ -160,36 +160,36 @@ typedef struct mcdr_pipeline_desc {
 // `psData` may be NULL/0 (no pixel shader, in which case nothing is written to the colour targets).
 // Bindings reuse mcdr_pipeline_binding_desc with the SAME layout contract as mcdr_pipeline_desc
 // (CBV -> root descriptor, SRV -> the single descriptor table at root index cbvCount).
-typedef struct mcdr_mesh_pipeline_desc {
-    const void* asData;         // DXIL amplification shader bytecode, or NULL
+using mcdr_mesh_pipeline_desc = struct mcdr_mesh_pipeline_desc {
+    const void* asData; // DXIL amplification shader bytecode, or NULL
     int32_t asLen;
     int32_t _pad0;
-    const void* msData;         // DXIL mesh shader bytecode (required)
+    const void* msData; // DXIL mesh shader bytecode (required)
     int32_t msLen;
     int32_t _pad1;
-    const void* psData;         // DXIL pixel shader bytecode, or NULL
+    const void* psData; // DXIL pixel shader bytecode, or NULL
     int32_t psLen;
     int32_t colorCount;
     const mcdr_color_target_desc* colorTargets;
-    int32_t hasDepth;               // same meaning as mcdr_pipeline_desc::hasDepth
+    int32_t hasDepth; // same meaning as mcdr_pipeline_desc::hasDepth
     int32_t _pad2;
-    mcdr_depth_state_desc depth;    // same layout as mcdr_pipeline_desc::depth
+    mcdr_depth_state_desc depth; // same layout as mcdr_pipeline_desc::depth
     int32_t cullEnabled;
-    int32_t polygonMode;            // PolygonMode ordinal
+    int32_t polygonMode; // PolygonMode ordinal
     int32_t bindingCount;
     int32_t _pad3;
     const mcdr_pipeline_binding_desc* bindings;
     int32_t rasterMotion;
     int32_t _pad4;
-} mcdr_mesh_pipeline_desc;
+};
 
 // ABI self-check: the native side publishes one entry per mirrored struct field and the Java side walks
 // the same list from its own MemoryLayouts, failing fast on the first mismatch.
-typedef struct mcdr_abi_field {
-    const char* name;   // "mcdr_binding_slot.buffer"
+using mcdr_abi_field = struct mcdr_abi_field {
+    const char* name; // "mcdr_binding_slot.buffer"
     uint64_t offset;
     uint64_t size;
-} mcdr_abi_field;
+};
 
 MCDR_API void MCDR_CALL mcdrABILayout(const mcdr_abi_field** fields, int32_t* count);
 
@@ -201,10 +201,15 @@ MCDR_API int32_t MCDR_CALL mcdrLastError(char* buf, int32_t cap);
 MCDR_API void MCDR_CALL mcdrSetLogVerbose(int32_t enabled);
 // Renders a diagnostics panel into width * height * 4 caller-owned bytes in top-down RGBA8 order.
 // Accepts up to 4096 UTF-8 bytes, width 1..1024 and height 1..512. Returns 1 or -1 with mcdrLastError().
-MCDR_API int32_t MCDR_CALL mcdr_debugPanelRenderV1(const char* utf8, void* rgba, uint32_t width, uint32_t height);
+MCDR_API int32_t MCDR_CALL mcdr_debugPanelRenderV1(const char* utf8, void* rgba, uint32_t width,
+                                                   uint32_t height);
 
 // Native log level: 0=error, 1=warning, 2=info, 3=debug.
 MCDR_API void MCDR_CALL mcdrSetLogLevel(int32_t level);
+
+// Enable per-Present counts for D3D12 calls issued by MCDR.
+MCDR_API void MCDR_CALL mcdr_dx12SetFrameCallCounters(int32_t enabled);
+MCDR_API uint64_t MCDR_CALL mcdr_dx12TerrainDescriptorWriteCountV1(void);
 
 // Progress markers on the shutdown path (destroySurface/destroyDevice) are INFO lines: 1 (default) keeps
 // them visible at any log level, 0 makes them plain INFO (filtered by the level). Config: `[logging] shutdownTrace`.
@@ -347,31 +352,31 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12SetDlssOutput(mcdr_object* tex);
 // _pad0 covers the four bytes the compiler would otherwise insert between depthFormatOrdinal and the first
 // pointer; it is a named field on purpose — binary layout checks can only see named members, so do not
 // remove it.
-typedef struct mcdr_dlss_input {
-    int32_t renderWidth;   // INPUT size, px = window * dxrMcRenderScale (the DLSS render size)
-    int32_t renderHeight;  // INPUT size, px
-    int32_t targetWidth;   // OUTPUT size, px = window size = GUI target = swapchain (DLSS target size)
-    int32_t targetHeight;  // OUTPUT size, px
-    float jitterOffsetX;   // pixels, RENDER space, not normalised and NOT negated (Halton(2,3), [-0.5,+0.5))
+using mcdr_dlss_input = struct mcdr_dlss_input {
+    int32_t renderWidth; // INPUT size, px = window * dxrMcRenderScale (the DLSS render size)
+    int32_t renderHeight; // INPUT size, px
+    int32_t targetWidth; // OUTPUT size, px = window size = GUI target = swapchain (DLSS target size)
+    int32_t targetHeight; // OUTPUT size, px
+    float jitterOffsetX; // pixels, RENDER space, not normalised and NOT negated (Halton(2,3), [-0.5,+0.5))
     float jitterOffsetY;
-    float mvScaleX;        // multiplies the raw MV texture; D3D12Velocity.kt writes pixels, so 1.0/1.0
+    float mvScaleX; // multiplies the raw MV texture; D3D12Velocity.kt writes pixels, so 1.0/1.0
     float mvScaleY;
-    float preExposure;     // scales the rendering before DLSS; constant exposure means keep 1.0
-    float exposureScale;   // read only when exposureMode == MCDR_DLSS_EXPOSURE_NONE; 1.0 = already exposed
-    uint32_t exposureMode;     // MCDR_DLSS_EXPOSURE_NONE (0) or _AUTO (1)
-    uint32_t alphaUpscaling;   // 1 = upscale alpha too. False for the Minecraft world layer.
-    float nearZ;               // camera near plane, from Projection.zNear()
-    float farZ;                // camera far plane, from Projection.zFar()
-    uint32_t depthInverted;    // 1 = reverse-Z (this renderer). Must stay 1.
-    uint32_t reset;            // 1 = drop history this frame (first frame, resize, world switch)
-    int32_t depthFormatOrdinal;  // GpuFormat ordinal of the depth attachment (diagnostics)
+    float preExposure; // scales the rendering before DLSS; constant exposure means keep 1.0
+    float exposureScale; // read only when exposureMode == MCDR_DLSS_EXPOSURE_NONE; 1.0 = already exposed
+    uint32_t exposureMode; // MCDR_DLSS_EXPOSURE_NONE (0) or _AUTO (1)
+    uint32_t alphaUpscaling; // 1 = upscale alpha too. False for the Minecraft world layer.
+    float nearZ; // camera near plane, from Projection.zNear()
+    float farZ; // camera far plane, from Projection.zFar()
+    uint32_t depthInverted; // 1 = reverse-Z (this renderer). Must stay 1.
+    uint32_t reset; // 1 = drop history this frame (first frame, resize, world switch)
+    int32_t depthFormatOrdinal; // GpuFormat ordinal of the depth attachment (diagnostics)
     int32_t _pad0;
-    mcdr_object* pInColor;          // world layer, render size, colour (SRGB or UNORM)
-    mcdr_object* pInDepth;          // main render target depth, render size, D32_FLOAT
-    mcdr_object* pInMotionVectors;  // D3D12Velocity.kt output, render size, RG16_FLOAT
-    mcdr_object* pInOutput;         // target-size colour target (the GUI's own target)
+    mcdr_object* pInColor; // world layer, render size, colour (SRGB or UNORM)
+    mcdr_object* pInDepth; // main render target depth, render size, D32_FLOAT
+    mcdr_object* pInMotionVectors; // D3D12Velocity.kt output, render size, RG16_FLOAT
+    mcdr_object* pInOutput; // target-size colour target (the GUI's own target)
     mcdr_object* pInExposure;
-} mcdr_dlss_input;
+};
 
 // One-line DLSS availability/state query for the UI and the log. `note` receives a NUL-terminated
 // human-readable status (the reason when DLSS cannot run); NULL is fine.
@@ -409,22 +414,22 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12SetDlssVendorDir(const char* utf8Dir);
 
 // 后端能力面。sizeof = 80、align = 4（Kotlin 侧镜像见 MCDR_Layout.kt 的 SR_CAPS）；
 // note 是给 UI 与日志的短原因（UTF-8，NUL 结尾），不是给机器判断的。
-typedef struct mcdr_sr_caps {
-    int32_t backend;         // MCDR_SR_BACKEND_*
-    int32_t available;       // 1 = 本机此刻可用
-    int32_t coupledDenoise;  // 1 = 该后端自带降噪（DLSS-D / FSR4 ML）
-    int32_t needsExposure;   // 1 = 需要曝光纹理
-    int32_t takesMasks;      // MCDR_SR_MASK_* 位集
-    int32_t externalHeap;    // 1 = 接受调用方提供的临时堆
-    int32_t jitterPhaseCount;// 0 = 无意见（沿用 D3D12Temporal 的 8）
+using mcdr_sr_caps = struct mcdr_sr_caps {
+    int32_t backend; // MCDR_SR_BACKEND_*
+    int32_t available; // 1 = 本机此刻可用
+    int32_t coupledDenoise; // 1 = 该后端自带降噪（DLSS-D / FSR4 ML）
+    int32_t needsExposure; // 1 = 需要曝光纹理
+    int32_t takesMasks; // MCDR_SR_MASK_* 位集
+    int32_t externalHeap; // 1 = 接受调用方提供的临时堆
+    int32_t jitterPhaseCount; // 0 = 无意见（沿用 D3D12Temporal 的 8）
     int32_t minRenderWidth;
     int32_t minRenderHeight;
     int32_t maxRenderWidth;
     int32_t maxRenderHeight;
-    int32_t nativeAA;        // 1 = 允许 1.0x（DLAA 式）
-    int32_t reserved;        // 保留，必须为 0（给后续 flags 留位，不动 sizeof）
-    char note[28];           // 短原因，NUL 结尾
-} mcdr_sr_caps;
+    int32_t nativeAA; // 1 = 允许 1.0x（DLAA 式）
+    int32_t reserved; // 保留，必须为 0（给后续 flags 留位，不动 sizeof）
+    char note[28]; // 短原因，NUL 结尾
+};
 
 // 与厂商无关的每帧载荷。sizeof = 144、align = 8（composition mask 是末尾追加字段），Kotlin 侧镜像见 SR_DISPATCH。
 // 约定（与 mcdr_dlss_input 一致，别改）：渲染尺寸是**渲染目标**尺寸，显示尺寸是**窗口**尺寸；jitter 是
@@ -434,7 +439,7 @@ typedef struct mcdr_sr_caps {
 // `cameraFovAngleVertical`（弧度），两处必须同源：取 `GameRenderer.getFov` 的实际值，不用视场设置的标称值。
 struct mcdr_raster_camera;
 
-typedef struct mcdr_sr_dispatch {
+using mcdr_sr_dispatch = struct mcdr_sr_dispatch {
     int32_t renderWidth;
     int32_t renderHeight;
     int32_t displayWidth;
@@ -447,25 +452,25 @@ typedef struct mcdr_sr_dispatch {
     float frameTimeDeltaMs;
     float cameraNear;
     float cameraFar;
-    float cameraVerticalFov;      // 弧度
-    float sharpness;              // 0 = 不锐化
-    int32_t reset;                // 1 = 丢弃历史
-    int32_t hdrInput;             // 1 = 输入是 HDR 线性色
-    int32_t backend;              // MCDR_SR_BACKEND_*（0 = 用 SrPick 选的那个）
-    int32_t flags;                // 保留，必须为 0
-    void* pColorInput;            // 渲染尺寸颜色
-    void* pColorOutput;           // 显示尺寸颜色（UAV 写）
-    void* pDepth;                 // 渲染尺寸深度
-    void* pMotionVectors;         // 渲染尺寸 RG16F
-    void* pReactiveMask;          // R8，可 0
-    void* pExposure;              // R32F，可 0
-    int32_t depthFormatOrdinal;   // 与 mcdr_dlss_input 的同名字段同义
-    float cameraAspectRatio;      // 显示尺寸的宽高比（FSR 可选）
-    float viewSpaceToMetersFactor;// 1.0 = 一个世界单位算 1 米；0 = 未填（后端按 1.0 处理）
-    int32_t _pad2;                // 补到 136 = align 8 的整数倍
+    float cameraVerticalFov; // 弧度
+    float sharpness; // 0 = 不锐化
+    int32_t reset; // 1 = 丢弃历史
+    int32_t hdrInput; // 1 = 输入是 HDR 线性色
+    int32_t backend; // MCDR_SR_BACKEND_*（0 = 用 SrPick 选的那个）
+    int32_t flags; // 保留，必须为 0
+    void* pColorInput; // 渲染尺寸颜色
+    void* pColorOutput; // 显示尺寸颜色（UAV 写）
+    void* pDepth; // 渲染尺寸深度
+    void* pMotionVectors; // 渲染尺寸 RG16F
+    void* pReactiveMask; // R8，可 0
+    void* pExposure; // R32F，可 0
+    int32_t depthFormatOrdinal; // 与 mcdr_dlss_input 的同名字段同义
+    float cameraAspectRatio; // 显示尺寸的宽高比（FSR 可选）
+    float viewSpaceToMetersFactor; // 1.0 = 一个世界单位算 1 米；0 = 未填（后端按 1.0 处理）
+    int32_t _pad2; // 补到 136 = align 8 的整数倍
     void* pTransparencyAndComposition; // FSR transparency-and-composition mask，可 0
     const struct mcdr_raster_camera* pCamera;
-} mcdr_sr_dispatch;
+};
 
 // 记录期望后端。纯记录：不建、不销毁、不重建（重建在下一帧帧首）。返回 1 = 已记录，0 = 后端编号未知，
 // -1 = 参数非法。Never throws.
@@ -479,25 +484,25 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12SrQueryCaps(int32_t backend, mcdr_sr_caps* o
 // 要不要重建），displayWidth/Height 是本帧的窗口尺寸。
 // 返回 1 = 就绪（可以接着 Evaluate），0 = 本机不可用（已 log 一次），-1 = 参数非法。
 MCDR_API int32_t MCDR_CALL mcdr_dx12SrCreate(mcdr_command_ctx* ctx, int32_t backend,
-                                              int32_t maxRenderWidth, int32_t maxRenderHeight,
-                                              int32_t displayWidth, int32_t displayHeight);
+                                             int32_t maxRenderWidth, int32_t maxRenderHeight,
+                                             int32_t displayWidth, int32_t displayHeight);
 
 // 尺寸变化通知。返回 1 = 已接受，0 = 后端未就绪（忽略），-1 = 参数非法。
 MCDR_API int32_t MCDR_CALL mcdr_dx12SrResize(mcdr_command_ctx* ctx, int32_t renderWidth,
-                                              int32_t renderHeight, int32_t displayWidth,
-                                              int32_t displayHeight);
-typedef enum mcdr_sr_prepare_result {
+                                             int32_t renderHeight, int32_t displayWidth,
+                                             int32_t displayHeight);
+using mcdr_sr_prepare_result = enum mcdr_sr_prepare_result {
     MCDR_SR_PREPARE_READY = 1,
     MCDR_SR_PREPARE_NOT_READY = 0,
     MCDR_SR_PREPARE_INVALID_ARGUMENT = -1,
     MCDR_SR_PREPARE_REJECTED = -2,
     MCDR_SR_PREPARE_COMPLETION_UNKNOWN = -3
-} mcdr_sr_prepare_result;
+};
 
 MCDR_API int32_t MCDR_CALL mcdr_dx12SrPrepare(mcdr_command_ctx* ctx,
-                                               const mcdr_sr_dispatch* description,
-                                               int32_t dlssQuality, int32_t dlssPreset,
-                                               uint64_t* token);
+                                              const mcdr_sr_dispatch* description,
+                                              int32_t dlssQuality, int32_t dlssPreset,
+                                              uint64_t* token);
 MCDR_API int32_t MCDR_CALL mcdr_dx12SrCommit(uint64_t token);
 MCDR_API int32_t MCDR_CALL mcdr_dx12SrAbort(uint64_t token);
 
@@ -508,7 +513,7 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12SrJitter(int32_t frameIndex, float* outX, fl
 // 该后端期望的 jitter 相位长度（0 = 不适用），参数非法返回 -1。
 // DLSS / XeSS 报 8；FSR 报 `8 * (displayWidth / renderWidth)^2` 并夹到 [1, 256]。
 MCDR_API int32_t MCDR_CALL mcdr_dx12SrJitterPhaseCount(int32_t backend, int32_t renderWidth,
-                                                      int32_t displayWidth);
+                                                       int32_t displayWidth);
 
 // 释放后端资源。只允许在没有打开命令列表时调用（帧首）；重复调用安全。
 MCDR_API void MCDR_CALL mcdr_dx12SrDestroy(void);
@@ -542,22 +547,22 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12SrQuery(char* note, int32_t noteCap);
 
 // 后端能力面。sizeof = 80、align = 4（Kotlin 侧镜像见 MCDR_Layout.kt 的 FG_CAPS）；
 // 与 mcdr_sr_caps 一样：note 是给 UI 与日志的短原因（UTF-8，NUL 结尾），机器判断只看数值。
-typedef struct mcdr_fg_caps {
-    int32_t backend;            // MCDR_FG_BACKEND_*
-    int32_t available;          // 1 = 本机此刻可启用（唯一结论位）
-    int32_t runtimeLoaded;      // 运行库已加载（头文件在 ≠ 这个）
-    int32_t deviceSupported;    // 设备/驱动支持
-    int32_t chainCompatible;    // 当前呈现链兼容
-    int32_t needsReflex;        // 1 = 必须 Reflex 开（DLSS-G 恒 1）
-    int32_t needsUiResource;    // 1 = 需要独立 UI 资源（FSR/XeSS）
-    int32_t needsHudless;       // 1 = 需要独立 HUDless（FSR/XeSS）
-    int32_t transitionsInputs;  // 1 = provider 自己转输入输出屏障
+using mcdr_fg_caps = struct mcdr_fg_caps {
+    int32_t backend; // MCDR_FG_BACKEND_*
+    int32_t available; // 1 = 本机此刻可启用（唯一结论位）
+    int32_t runtimeLoaded; // 运行库已加载（头文件在 ≠ 这个）
+    int32_t deviceSupported; // 设备/驱动支持
+    int32_t chainCompatible; // 当前呈现链兼容
+    int32_t needsReflex; // 1 = 必须 Reflex 开（DLSS-G 恒 1）
+    int32_t needsUiResource; // 1 = 需要独立 UI 资源（FSR/XeSS）
+    int32_t needsHudless; // 1 = 需要独立 HUDless（FSR/XeSS）
+    int32_t transitionsInputs; // 1 = provider 自己转输入输出屏障
     int32_t maxGeneratedFrames; // 1..N（DLSS-G 当前 5）
-    int32_t chainOwner;         // MCDR_FG_CHAIN_*（当前实际状态，不是期望）
-    int32_t reserved;           // 保留，必须为 0
-    char note[28];              // 短原因，NUL 结尾
-    int32_t latencyProvider;    // MCDR_FG_LATENCY_*：架构上该配哪个，不是「能不能用」（看 available / note）
-} mcdr_fg_caps;
+    int32_t chainOwner; // MCDR_FG_CHAIN_*（当前实际状态，不是期望）
+    int32_t reserved; // 保留，必须为 0
+    char note[28]; // 短原因，NUL 结尾
+    int32_t latencyProvider; // MCDR_FG_LATENCY_*：架构上该配哪个，不是「能不能用」（看 available / note）
+};
 
 // 与厂商无关的"设期望值"载荷。sizeof = 96、align = 8，Kotlin 侧镜像见 MCDR_Layout.kt 的 FG_DISPATCH。
 // mode 与 mcdr_dx12SetDlssgMode 完全一致：0=off 1=固定倍率 2=dynamic；numFrames 只在 mode=1 时有意义，
@@ -567,8 +572,7 @@ typedef struct mcdr_fg_caps {
 // （DLSS-G 复用 SR 的输出当 HUDless），只有 FSR/XeSS 才需要外部喂。
 // 帧常量（View/Projection 是 XeSS-FG 的必需输入）：归属 FG 抽象层自己，不去翻 DLSS 的
 // mcdr_dlss_constants；矩阵按行主序（与 XeSS-FG 的 `xefg_swapchain_frame_constant_data_t` 一致）。
-typedef struct mcdr_fg_constants
-{
+using mcdr_fg_constants = struct mcdr_fg_constants {
     float view[16];
     float projection[16];
     float jitterX;
@@ -577,24 +581,24 @@ typedef struct mcdr_fg_constants
     float mvScaleY;
     int32_t resetHistory;
     float frameRenderTime;
-} mcdr_fg_constants;
-typedef struct mcdr_fg_dispatch {
-    int32_t displayWidth;    // 0
-    int32_t displayHeight;   // 4
-    int32_t backend;         // 8  MCDR_FG_BACKEND_*（0 = 用 FgPick 记下的那个）
-    int32_t mode;            // 12 0/1/2
-    int32_t numFrames;       // 16 仅 mode=1 有意义
-    int32_t reset;           // 20 1 = 丢弃历史
-    uint64_t appFrameId;     // 24
+};
+using mcdr_fg_dispatch = struct mcdr_fg_dispatch {
+    int32_t displayWidth; // 0
+    int32_t displayHeight; // 4
+    int32_t backend; // 8  MCDR_FG_BACKEND_*（0 = 用 FgPick 记下的那个）
+    int32_t mode; // 12 0/1/2
+    int32_t numFrames; // 16 仅 mode=1 有意义
+    int32_t reset; // 20 1 = 丢弃历史
+    uint64_t appFrameId; // 24
     uint64_t backendFrameId; // 32
-    uint64_t presentId;      // 40
-    void* pBackbuffer;       // 48
-    void* pHudlessColor;     // 56 可 0
-    void* pDepth;            // 64
-    void* pMotionVectors;    // 72
-    void* pUiColor;          // 80 可 0
-    int32_t _pad2[2];        // 88 / 92：align 8 要显式填满（只留一个 int32 会多出 4 B 尾填充）
-} mcdr_fg_dispatch;
+    uint64_t presentId; // 40
+    void* pBackbuffer; // 48
+    void* pHudlessColor; // 56 可 0
+    void* pDepth; // 64
+    void* pMotionVectors; // 72
+    void* pUiColor; // 80 可 0
+    int32_t _pad2[2]; // 88 / 92：align 8 要显式填满（只留一个 int32 会多出 4 B 尾填充）
+};
 
 // 记录期望后端。纯记录：不建、不销毁（与 SrPick 一致）。返回 1 = 已记录，0 = 未知编号。
 MCDR_API int32_t MCDR_CALL mcdr_dx12FgPick(int32_t backend);
@@ -606,19 +610,19 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12FgQueryCaps(int32_t backend, mcdr_fg_caps* o
 // 下一次 present 前下发，这样跨线程调用不会落到不确定的那次 Present 上。
 // 返回 1 = 已记录 0 = 后端不可用（原因进 FgStatus）-1 = 参数非法。
 MCDR_API int32_t MCDR_CALL mcdr_dx12FgSetMode(const mcdr_fg_dispatch* desc);
-typedef enum mcdr_fg_prepare_result {
+using mcdr_fg_prepare_result = enum mcdr_fg_prepare_result {
     MCDR_FG_PREPARE_READY = 1,
     MCDR_FG_PREPARE_NOT_READY = 0,
     MCDR_FG_PREPARE_INVALID_ARGUMENT = -1,
     MCDR_FG_PREPARE_RESTART_REQUIRED = -2,
     MCDR_FG_PREPARE_REJECTED = -3
-} mcdr_fg_prepare_result;
+};
 
 // NOT_READY 仅用于未结束的帧、录制或 GPU 工作；SDK/设备不支持请求时返回 REJECTED。
 // 成功返回非零 token；调用方必须提交或中止，其他结果不会转移已生效配置的所有权。
 MCDR_API int32_t MCDR_CALL mcdr_dx12FgPrepare(const mcdr_fg_dispatch* description, uint64_t* token);
 MCDR_API int32_t MCDR_CALL mcdr_dx12CommitPreparedConfiguration(uint64_t srToken,
-    uint64_t fgToken, int32_t antiAliasing);
+                                                                uint64_t fgToken, int32_t antiAliasing);
 MCDR_API int32_t MCDR_CALL mcdr_dx12FgAbort(uint64_t token);
 
 // 上一次 Present 真正提交的帧数（1 = 没插帧，与 mcdr_dx12GetDlssgPresented 同义）。
@@ -656,7 +660,7 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12FgUiCompositionReady(void);
 // viewProjection/prevViewProjection 是同一相对原点的 world->clip（含相机平移，原点差在 double 里算完再写
 // float）；projection 是 view->clip 本身，塞 VP 会让 SL 的反投影多带一层世界平移。
 // `motionVectors3D` 必须是 0：本项目 MV 是屏幕空间像素位移，不是 3D 世界速度。
-typedef struct mcdr_dlss_constants {
+using mcdr_dlss_constants = struct mcdr_dlss_constants {
     float viewProjection[16];
     float prevViewProjection[16];
     float jitterOffsetX;
@@ -690,7 +694,7 @@ typedef struct mcdr_dlss_constants {
     uint32_t renderingGameFrames;
     uint32_t motionVectorsJittered;
     float projection[16];
-} mcdr_dlss_constants;
+};
 
 // PCL stats —— 帧开始（建本帧 token + eSimulationStart）与通用标记（eSimulationEnd=1 /
 // eRenderSubmitStart=2 等，取值见 sl::PCLMarker）。
@@ -771,12 +775,12 @@ MCDR_API int64_t MCDR_CALL MCDR_D3D12_get_timestamp_frequency(void);
 
 MCDR_API mcdr_command_ctx* MCDR_CALL MCDR_D3D12_create_command_encoder(void);
 MCDR_API void MCDR_CALL mcdr_dx12DestroyCommandEncoder(mcdr_command_ctx* ctx);
-typedef enum mcdr_command_destroy_result_v1 {
+using mcdr_command_destroy_result_v1 = enum mcdr_command_destroy_result_v1 {
     MCDR_COMMAND_DESTROY_INVALID = -1,
     MCDR_COMMAND_DESTROY_DESTROYED = 1,
     MCDR_COMMAND_DESTROY_OWNERSHIP_PENDING = 2,
     MCDR_COMMAND_DESTROY_SUBMISSION_UNKNOWN = 3
-} mcdr_command_destroy_result_v1;
+};
 MCDR_API int32_t MCDR_CALL mcdr_dx12DestroyCommandEncoderCheckedV1(mcdr_command_ctx* ctx);
 MCDR_API void MCDR_CALL mcdr_dx12BeginCommandList(mcdr_command_ctx* ctx);
 MCDR_API void MCDR_CALL mcdr_dx12BeginCommandListWithWait(mcdr_command_ctx* ctx, uint64_t waitForValue);
@@ -785,18 +789,18 @@ MCDR_API void MCDR_CALL mcdr_dx12EndCommandList(mcdr_command_ctx* ctx);
 // mcdr_dx12WaitForFence 只等该 ctx 自己的提交，mcdr_dx12Submit 返回的也是同一条时间线上的序号 ——
 // 帧 encoder 的 fence token 不会被一次性 encoder（createBuffer(data) 的临时上传）提前满足。
 MCDR_API uint64_t MCDR_CALL mcdr_dx12Submit(mcdr_command_ctx* ctx);
-typedef enum mcdr_command_outcome_v1 {
+using mcdr_command_outcome_v1 = enum mcdr_command_outcome_v1 {
     MCDR_COMMAND_OUTCOME_INVALID = -1,
     MCDR_COMMAND_OUTCOME_READY = 0,
     MCDR_COMMAND_OUTCOME_SUBMITTED = 1,
     MCDR_COMMAND_OUTCOME_RECORDING_REJECTED = 2,
     MCDR_COMMAND_OUTCOME_OWNERSHIP_PENDING = 3,
     MCDR_COMMAND_OUTCOME_SUBMISSION_UNKNOWN = 4
-} mcdr_command_outcome_v1;
+};
 MCDR_API int32_t MCDR_CALL mcdr_dx12CommandRecordingStatusV1(mcdr_command_ctx* ctx);
 MCDR_API int32_t MCDR_CALL mcdr_dx12SubmitV1(mcdr_command_ctx* ctx, uint64_t* submittedFence);
 MCDR_API int32_t MCDR_CALL mcdr_dx12SettleCommandSubmissionV1(mcdr_command_ctx* ctx,
-    uint64_t timeoutMs, uint64_t* submittedFence);
+                                                              uint64_t timeoutMs, uint64_t* submittedFence);
 MCDR_API int32_t MCDR_CALL mcdr_dx12WaitForFence(mcdr_command_ctx* ctx, uint64_t value, int64_t timeoutNs);
 MCDR_API uint64_t MCDR_CALL mcdr_dx12GetFenceValue(mcdr_command_ctx* ctx);
 MCDR_API int64_t MCDR_CALL mcdr_dx12GetTimestampNow(mcdr_command_ctx* ctx);
@@ -805,15 +809,18 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12IsListOpen(mcdr_command_ctx* ctx);
 MCDR_API void MCDR_CALL mcdr_dx12CopyBuffer(mcdr_command_ctx* ctx, mcdr_object* src, int64_t srcOffset,
                                             mcdr_object* dst, int64_t dstOffset, int64_t size);
 MCDR_API int32_t MCDR_CALL mcdr_dx12CopyBufferChecked(mcdr_command_ctx* ctx, mcdr_object* src,
-    int64_t srcOffset, mcdr_object* dst, int64_t dstOffset, int64_t size);
+                                                      int64_t srcOffset, mcdr_object* dst, int64_t dstOffset,
+                                                      int64_t size);
 
 MCDR_API void MCDR_CALL mcdr_dx12WriteToTexture(mcdr_command_ctx* ctx, mcdr_object* stagingBuffer,
                                                 int64_t stagingOffset, int32_t width, int32_t height,
                                                 mcdr_object* dstTexture, int32_t mip, int32_t layer,
                                                 int32_t dstX, int32_t dstY);
 MCDR_API int32_t MCDR_CALL mcdr_dx12WriteToTextureChecked(mcdr_command_ctx* ctx, mcdr_object* stagingBuffer,
-    int64_t stagingOffset, int32_t width, int32_t height, mcdr_object* dstTexture,
-    int32_t mip, int32_t layer, int32_t dstX, int32_t dstY);
+                                                          int64_t stagingOffset, int32_t width,
+                                                          int32_t height, mcdr_object* dstTexture,
+                                                          int32_t mip, int32_t layer, int32_t dstX,
+                                                          int32_t dstY);
 
 MCDR_API void MCDR_CALL mcdr_dx12CopyBufferToTexture(mcdr_command_ctx* ctx, mcdr_object* srcBuffer,
                                                      int64_t srcOffset, int32_t srcWidth, int32_t srcHeight,
@@ -821,8 +828,10 @@ MCDR_API void MCDR_CALL mcdr_dx12CopyBufferToTexture(mcdr_command_ctx* ctx, mcdr
                                                      int32_t dstX, int32_t dstY, int32_t width,
                                                      int32_t height);
 MCDR_API int32_t MCDR_CALL mcdr_dx12CopyBufferToTextureChecked(mcdr_command_ctx* ctx, mcdr_object* srcBuffer,
-    int64_t srcOffset, int32_t srcWidth, int32_t srcHeight, mcdr_object* dstTexture,
-    int32_t mip, int32_t layer, int32_t dstX, int32_t dstY, int32_t width, int32_t height);
+                                                               int64_t srcOffset, int32_t srcWidth,
+                                                               int32_t srcHeight, mcdr_object* dstTexture,
+                                                               int32_t mip, int32_t layer, int32_t dstX,
+                                                               int32_t dstY, int32_t width, int32_t height);
 
 MCDR_API void MCDR_CALL mcdr_dx12CopyTextureToBuffer(mcdr_command_ctx* ctx, mcdr_object* srcTexture,
                                                      int32_t mip, int32_t layer, int32_t srcX, int32_t srcY,
@@ -833,9 +842,12 @@ MCDR_API void MCDR_CALL mcdr_dx12CopyTextureToTexture(mcdr_command_ctx* ctx, mcd
                                                       mcdr_object* dstTexture, int32_t mip, int32_t layer,
                                                       int32_t srcX, int32_t srcY, int32_t dstX, int32_t dstY,
                                                       int32_t width, int32_t height);
-MCDR_API int32_t MCDR_CALL mcdr_dx12CopyTextureToTextureChecked(mcdr_command_ctx* ctx, mcdr_object* srcTexture,
-    mcdr_object* dstTexture, int32_t mip, int32_t layer, int32_t srcX, int32_t srcY,
-    int32_t dstX, int32_t dstY, int32_t width, int32_t height);
+MCDR_API int32_t MCDR_CALL mcdr_dx12CopyTextureToTextureChecked(mcdr_command_ctx* ctx,
+                                                                mcdr_object* srcTexture,
+                                                                mcdr_object* dstTexture, int32_t mip,
+                                                                int32_t layer, int32_t srcX, int32_t srcY,
+                                                                int32_t dstX, int32_t dstY, int32_t width,
+                                                                int32_t height);
 
 MCDR_API void MCDR_CALL mcdr_dx12ClearColorTexture(mcdr_command_ctx* ctx, mcdr_object* texture, float r,
                                                    float g, float b, float a);
@@ -866,7 +878,7 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12BlitTextureToTexture(mcdr_command_ctx* ctx, 
 // 后置锐化（TAA / DLAA / DLSS 共用）：src -> dst 的 5-tap unsharp，amount 取 [0,1]；
 // src == dst 会被拒绝（返回 0），调用方需准备第二张同尺寸纹理。
 MCDR_API int32_t MCDR_CALL mcdr_dx12SharpenTextureToTexture(mcdr_command_ctx* ctx, mcdr_object* src,
-                                                        mcdr_object* dst, float amount);
+                                                            mcdr_object* dst, float amount);
 
 // `colorTextures` 里可以有 NULL（未使用的 attachment），会被跳过；`colorMips` 是每个 attachment 的 RTV
 // mip slice；`colorClearFlags` 0 = load、1 = clear；`clearColors` 每个 attachment 占 4 个 float。
@@ -878,6 +890,30 @@ MCDR_API void MCDR_CALL mcdr_dx12BeginRenderPass(mcdr_command_ctx* ctx, mcdr_obj
                                                  int32_t y, int32_t width, int32_t height);
 
 MCDR_API void MCDR_CALL mcdr_dx12EndRenderPass(mcdr_command_ctx* ctx);
+
+// Render pass stream V1. Each command starts with two uint32_t values (opcode, payload bytes).
+// Headers and payloads start on 8-byte boundaries. Payload bytes exclude trailing alignment.
+// The caller keeps opaque handles alive and owns the stream; no bytes are retained on return.
+enum mcdr_render_pass_opcode_v1 : uint32_t {
+    MCDR_PASS_PIPELINE_V1 = 1,       // uint64_t handle, int32_t hasDepth
+    MCDR_PASS_SCISSOR_V1 = 2,        // int32_t x, y, width, height
+    MCDR_PASS_VIEWPORT_V1 = 3,       // int32_t x, y, width, height
+    MCDR_PASS_VERTEX_BUFFER_V1 = 4,  // uint64_t handle, int64_t offset, length, int32_t slot, stride
+    MCDR_PASS_INDEX_BUFFER_V1 = 5,   // uint64_t handle, int32_t indexType
+    MCDR_PASS_DESCRIPTORS_V1 = 6,    // mcdr_binding_slot array
+    MCDR_PASS_CONSTANTS_V1 = 7,      // raw root constants bytes
+    MCDR_PASS_DRAW_V1 = 8,           // int32_t count, instances, first, firstInstance
+    MCDR_PASS_DRAW_INDEXED_V1 = 9,   // int32_t count, instances, first, baseVertex, firstInstance
+    MCDR_PASS_INDIRECT_V1 = 10,      // uint64_t handle, int64_t offset, int32_t count, indexed
+    MCDR_PASS_MULTI_DRAW_V1 = 11,    // int32_t instances, firstInstance, indexed, then packed draws
+};
+enum mcdr_render_pass_replay_v1 : uint32_t {
+    MCDR_PASS_CONTINUE_V1 = 0,
+    MCDR_PASS_END_V1 = 1,
+};
+// Returns 1 on success. A replay error rejects the command list; END also closes its attachments.
+MCDR_API int32_t MCDR_CALL mcdr_dx12ReplayRenderPassV1(
+    mcdr_command_ctx* ctx, const void* commands, uint32_t bytes, uint32_t replay, void* declaredPass);
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12GetActiveColorTexture(mcdr_command_ctx* ctx);
 
 MCDR_API mcdr_query_pool* MCDR_CALL mcdr_dx12CreateQueryPool(int32_t size);
@@ -897,8 +933,10 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12AsyncSendCommandsReady(mcdr_command_ctx* ctx
 MCDR_API void MCDR_CALL mcdr_dx12ClearAsyncRenderCtx(void);
 
 MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateGraphicsPipeline(const mcdr_pipeline_desc* desc);
-MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(const mcdr_pipeline_desc* desc, int32_t byteSize);
-MCDR_API int32_t MCDR_CALL mcdr_dx12PushGraphicsConstants(mcdr_command_ctx* context, const void* data, int32_t byteSize);
+MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(
+    const mcdr_pipeline_desc* desc, int32_t byteSize);
+MCDR_API int32_t MCDR_CALL mcdr_dx12PushGraphicsConstants(mcdr_command_ctx* context, const void* data,
+                                                          int32_t byteSize);
 MCDR_API int32_t MCDR_CALL mcdr_dx12EnsureGraphicsState(mcdr_command_ctx* context);
 MCDR_API void MCDR_CALL mcdr_dx12DestroyPipeline(mcdr_pipeline* pipeline);
 
@@ -918,8 +956,8 @@ MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipeline(const void* dxil,
 // （跨列表的后续拷贝因此仍按 COMMON 处理）。
 // 返回 1=已派发 0=参数或资源状态不对（会写一条 ERROR 说明是哪一条） -2=没有打开的命令列表。
 MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchCompute(mcdr_command_ctx* ctx, mcdr_object* pipeline,
-                                                     mcdr_object* uavTexture, const int32_t* constants,
-                                                     int32_t constantCount, int32_t x, int32_t y, int32_t z);
+                                                    mcdr_object* uavTexture, const int32_t* constants,
+                                                    int32_t constantCount, int32_t x, int32_t y, int32_t z);
 
 // Mesh shaders (amplification/mesh pipeline + HLSL->DXIL compilation)。mesh 走不到 D3DCompile
 // （SM 5.1 上限），native 侧从 MCDR.dll 同目录加载随包部署的 DXC。
@@ -939,9 +977,12 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12QueryMeshSupport(char* outReason, int32_t ca
 // Creates an amplification/mesh pipeline from DXIL bytecode. Returns NULL and sets the last error
 // when the device does not support mesh shaders (tier 0).
 MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateMeshPipeline(const mcdr_mesh_pipeline_desc* desc);
-MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateMeshPipelineWithConstants(const mcdr_mesh_pipeline_desc* desc, int32_t byteSize);
-MCDR_API uint64_t MCDR_CALL mcdr_dx12CreateMeshRootSignatureWithConstants(const mcdr_pipeline_binding_desc* bindings, int32_t count, int32_t meshExtras, int32_t byteSize);
-MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateMeshPipelineWithRootConstants(const mcdr_mesh_pipeline_desc* desc, uint64_t rootSignature, int32_t byteSize);
+MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateMeshPipelineWithConstants(
+    const mcdr_mesh_pipeline_desc* desc, int32_t byteSize);
+MCDR_API uint64_t MCDR_CALL mcdr_dx12CreateMeshRootSignatureWithConstants(
+    const mcdr_pipeline_binding_desc* bindings, int32_t count, int32_t meshExtras, int32_t byteSize);
+MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateMeshPipelineWithRootConstants(
+    const mcdr_mesh_pipeline_desc* desc, uint64_t rootSignature, int32_t byteSize);
 
 // 与 mcdr_dx12CreateMeshPipeline 相同，但复用调用方提供的根签名（ID3D12RootSignature* 的地址值，
 // 0 = 退回内部按 bindings 新建）。地形 mesh 变体要复用现有地形的绑定点布局（b0..b3 / t4 / t5），再由
@@ -1043,7 +1084,8 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12SetViewport(mcdr_command_ctx* ctx, int32_t x
 MCDR_API int32_t MCDR_CALL mcdr_dx12SetVertexBuffer(mcdr_command_ctx* ctx, int32_t slot, mcdr_object* buffer,
                                                     int64_t offset, int32_t stride);
 MCDR_API int32_t MCDR_CALL mcdr_dx12SetVertexBufferRangeV1(mcdr_command_ctx* ctx, int32_t slot,
-    mcdr_object* buffer, int64_t offset, int64_t length, int32_t stride);
+                                                           mcdr_object* buffer, int64_t offset,
+                                                           int64_t length, int32_t stride);
 MCDR_API int32_t MCDR_CALL mcdr_dx12SetIndexBuffer(mcdr_command_ctx* ctx, mcdr_object* buffer,
                                                    int32_t indexType);
 
@@ -1145,7 +1187,7 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12AsyncExecutorWaitFrame(mcdr_executor* execut
 // reference is ever retained here. The callback is invoked OUTSIDE the registry lock, so it may
 // re-register or unregister. `timeoutMs == 0` means wait forever.
 
-typedef void(MCDR_CALL* mcdr_fence_callback_fn)(int64_t userHandle, uint64_t value, int32_t completed);
+using mcdr_fence_callback_fn = void(MCDR_CALL*)(int64_t userHandle, uint64_t value, int32_t completed);
 
 MCDR_API mcdr_fence_mgr* MCDR_CALL mcdr_dx12AsyncFenceCreate(void);
 MCDR_API void MCDR_CALL mcdr_dx12AsyncFenceDestroy(mcdr_fence_mgr* manager);
@@ -1161,7 +1203,7 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12AsyncFenceRegisterCallback(mcdr_fence_mgr* m
 // 每个 texel 管一整块 tile，值是 D3D12_SHADING_RATE_* 的枚举（0=1X1 … 0xA=4X4）。图像尺寸是 **tile 数**
 // （宽高各自 ceil(pixel / tile)），tile 边长看设备能力（NVIDIA 16、AMD 8）。
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipelineShadingRate(const void* dxil,
-                                                                         int32_t dxilSize);
+    int32_t dxilSize);
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateShadingRateImage(int32_t width, int32_t height);
 
 // 在已打开的命令列表上生成一次。srvDepth/srvMotion/srvPrevious 是 TextureView 句柄
@@ -1180,7 +1222,7 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchComputeShadingRate(
 // image 必须带 usage 位 32（ALLOW_UNORDERED_ACCESS），否则返回 0。srv0/srv1/srv2 必须是带 CPU 描述符句柄的
 // TextureView，用不到的槽传同一张有效视图（着色器不读即可）—— 三张都必须有，这是固定根签名。
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipelineTexture3(const void* dxil,
-                                                                     int32_t dxilSize);
+                                                                       int32_t dxilSize);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchComputeTexture3(
     mcdr_command_ctx* ctx, mcdr_object* pipeline, mcdr_object* srv0, mcdr_object* srv1,
     mcdr_object* srv2, mcdr_object* image, const int32_t* constants, int32_t constantCount,
@@ -1192,18 +1234,28 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchComputeTexture3(
 MCDR_API int32_t MCDR_CALL mcdr_dx12SetShadingRateImage(mcdr_command_ctx* ctx, mcdr_object* image);
 
 MCDR_API int32_t MCDR_CALL mcdr_dx12MultiDrawIndexedPacked(mcdr_command_ctx* ctx,
-    const int32_t* drawParameters, int32_t instanceCount, int32_t firstInstance, int32_t drawCount);
+                                                           const int32_t* drawParameters,
+                                                           int32_t instanceCount, int32_t firstInstance,
+                                                           int32_t drawCount);
 MCDR_API int32_t MCDR_CALL mcdr_dx12MultiDrawIndexedSeparate(mcdr_command_ctx* ctx,
-    const int32_t* firstIndices, const int32_t* indexCounts, const int32_t* baseVertices,
-    int32_t instanceCount, int32_t firstInstance, int32_t drawCount);
+                                                             const int32_t* firstIndices,
+                                                             const int32_t* indexCounts,
+                                                             const int32_t* baseVertices,
+                                                             int32_t instanceCount, int32_t firstInstance,
+                                                             int32_t drawCount);
 MCDR_API int32_t MCDR_CALL mcdr_dx12MultiDrawPacked(mcdr_command_ctx* ctx,
-    const int32_t* drawParameters, int32_t instanceCount, int32_t firstInstance, int32_t drawCount);
+                                                    const int32_t* drawParameters, int32_t instanceCount,
+                                                    int32_t firstInstance, int32_t drawCount);
 MCDR_API int32_t MCDR_CALL mcdr_dx12MultiDrawSeparate(mcdr_command_ctx* ctx,
-    const int32_t* firstVertices, const int32_t* vertexCounts, int32_t drawCount);
+                                                      const int32_t* firstVertices,
+                                                      const int32_t* vertexCounts, int32_t drawCount);
 MCDR_API int32_t MCDR_CALL mcdr_dx12MultiDrawBound(mcdr_command_ctx* ctx, int32_t indexed,
-    const int32_t* drawParameters, int32_t instanceCount, int32_t firstInstance, int32_t drawCount,
-    const mcdr_binding_slot* sharedBindings, int32_t bindingCount, const int32_t* overrideIndices,
-    int32_t overrideCount, const mcdr_binding_slot* drawBindings);
+                                                   const int32_t* drawParameters, int32_t instanceCount,
+                                                   int32_t firstInstance, int32_t drawCount,
+                                                   const mcdr_binding_slot* sharedBindings,
+                                                   int32_t bindingCount, const int32_t* overrideIndices,
+                                                   int32_t overrideCount,
+                                                   const mcdr_binding_slot* drawBindings);
 
 MCDR_API void* MCDR_CALL mcdr_dx12CreateWorkGraph(
     uint32_t schemaVersion, const void* dxil, int32_t dxilSize, const char* programName,
@@ -1211,21 +1263,22 @@ MCDR_API void* MCDR_CALL mcdr_dx12CreateWorkGraph(
     uint32_t bindingCount, uint64_t backingBudget);
 MCDR_API void MCDR_CALL mcdr_dx12DestroyWorkGraph(void* program);
 #define MCDR_VANILLA_FRAME_SCHEMA_VERSION 2u
-typedef struct mcdr_frame_identity {
+using mcdr_frame_identity = struct mcdr_frame_identity {
     uint64_t worldEpoch;
     uint64_t realFrameId;
     uint64_t configVersion;
     uint64_t resourceVersion;
-} mcdr_frame_identity;
+};
 
-typedef struct mcdr_prepared_binding {
+using mcdr_prepared_binding = struct mcdr_prepared_binding {
     mcdr_object* object;
     uint32_t firstSubresource;
     uint32_t subresourceCount;
-} mcdr_prepared_binding;
+};
 
 
 #define MCDR_PRESENT_RECEIPT_SCHEMA_VERSION 1u
+
 enum {
     MCDR_DISPLAY_SETTLE_EMPTY = 0,
     MCDR_DISPLAY_SETTLE_COMPLETE = 1,
@@ -1233,6 +1286,7 @@ enum {
     MCDR_DISPLAY_SETTLE_SUBMISSION_UNKNOWN = -2,
     MCDR_DISPLAY_SETTLE_INVALID_REQUEST = -3
 };
+
 enum {
     MCDR_SUBMISSION_NONE = 0,
     MCDR_SUBMISSION_QUEUED = 1,
@@ -1240,6 +1294,7 @@ enum {
     MCDR_SUBMISSION_FAILED = 3,
     MCDR_SUBMISSION_UNKNOWN = 4
 };
+
 enum {
     MCDR_PRESENT_PENDING = 0,
     MCDR_PRESENT_SUCCEEDED = 1,
@@ -1250,17 +1305,20 @@ enum {
     MCDR_PRESENT_CANCELLED = 6,
     MCDR_PRESENT_UNKNOWN = 7
 };
+
 enum {
     MCDR_PRESENT_RETIREMENT_PENDING = 0,
     MCDR_PRESENT_RETIREMENT_SIGNALLED = 1,
     MCDR_PRESENT_RETIREMENT_NOT_REQUIRED = 2,
     MCDR_PRESENT_RETIREMENT_UNKNOWN = 3
 };
+
 enum {
     MCDR_PRESENT_FG_CAMERA_PUBLISHED = 2u,
     MCDR_PRESENT_DXGI_STATUS_VALID = 4u
 };
-typedef struct mcdr_present_receipt_v1 {
+
+using mcdr_present_receipt_v1 = struct mcdr_present_receipt_v1 {
     uint32_t schemaVersion, structSize;
     uint64_t serial;
     mcdr_frame_identity identity;
@@ -1270,10 +1328,10 @@ typedef struct mcdr_present_receipt_v1 {
     int32_t dxgiStatus;
     uint32_t flags, outputFrameCount;
     uint32_t retirementState;
-} mcdr_present_receipt_v1;
+};
 MCDR_API int32_t MCDR_CALL mcdr_dx12SettleDisplayFrameV1(
     mcdr_command_ctx* context, uint64_t timeoutMs, mcdr_present_receipt_v1* receipt);
-typedef struct mcdr_raster_camera {
+using mcdr_raster_camera = struct mcdr_raster_camera {
     double origin[3];
     double jitterX;
     double jitterY;
@@ -1286,8 +1344,8 @@ typedef struct mcdr_raster_camera {
     uint32_t flags;
     float yaw;
     float pitch;
-} mcdr_raster_camera;
-typedef struct mcdr_frame_settings {
+};
+using mcdr_frame_settings = struct mcdr_frame_settings {
     uint32_t antiAliasing;
     uint32_t reconstructionBackend;
     uint32_t renderScalePercent;
@@ -1302,8 +1360,8 @@ typedef struct mcdr_frame_settings {
     uint32_t frameGenerationFrames;
     float taaBlend;
     float taaSharpness;
-} mcdr_frame_settings;
-typedef struct mcdr_vanilla_frame_input {
+};
+using mcdr_vanilla_frame_input = struct mcdr_vanilla_frame_input {
     uint32_t schemaVersion;
     uint32_t structSize;
     mcdr_frame_identity identity;
@@ -1328,9 +1386,9 @@ typedef struct mcdr_vanilla_frame_input {
     mcdr_frame_settings settings;
     mcdr_raster_camera current;
     mcdr_raster_camera previous;
-} mcdr_vanilla_frame_input;
+};
 #define MCDR_DISPLAY_FRAME_SCHEMA_VERSION 2u
-typedef struct mcdr_display_layer_input {
+using mcdr_display_layer_input = struct mcdr_display_layer_input {
     uint32_t structSize;
     uint32_t kind;
     uint32_t flags;
@@ -1342,16 +1400,16 @@ typedef struct mcdr_display_layer_input {
     mcdr_prepared_binding coverage;
     mcdr_raster_camera current;
     mcdr_raster_camera previous;
-} mcdr_display_layer_input;
-typedef struct mcdr_display_post_input {
+};
+using mcdr_display_post_input = struct mcdr_display_post_input {
     uint32_t structSize;
     uint32_t kind;
     uint32_t flags;
     uint32_t reserved;
     float current[16];
     float previous[16];
-} mcdr_display_post_input;
-typedef struct mcdr_display_frame_input {
+};
+using mcdr_display_frame_input = struct mcdr_display_frame_input {
     uint32_t schemaVersion;
     uint32_t structSize;
     mcdr_frame_identity identity;
@@ -1377,8 +1435,8 @@ typedef struct mcdr_display_frame_input {
     uint32_t postCount;
     uint32_t postStride;
     const mcdr_display_post_input* posts;
-} mcdr_display_frame_input;
-typedef struct mcdr_vanilla_resource_use {
+};
+using mcdr_vanilla_resource_use = struct mcdr_vanilla_resource_use {
     void* object;
     uint64_t version;
     uint32_t firstSubresource;
@@ -1387,12 +1445,15 @@ typedef struct mcdr_vanilla_resource_use {
     uint32_t requiredState;
     uint32_t finalState;
     uint32_t externalState;
-} mcdr_vanilla_resource_use;
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaBeginFrame(mcdr_command_ctx* context, const mcdr_vanilla_frame_input* input);
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaWorldReady(mcdr_command_ctx* context, const mcdr_frame_identity* input);
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaGuiReady(mcdr_command_ctx* context, const mcdr_frame_identity* input);
+};
+MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaBeginFrame(mcdr_command_ctx* context,
+                                                      const mcdr_vanilla_frame_input* input);
+MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaWorldReady(mcdr_command_ctx* context,
+                                                      const mcdr_frame_identity* input);
+MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaGuiReady(mcdr_command_ctx* context,
+                                                    const mcdr_frame_identity* input);
 #define MCDR_PREPARED_FRAME_SCHEMA_VERSION 2u
-typedef struct mcdr_prepared_frame {
+using mcdr_prepared_frame = struct mcdr_prepared_frame {
     uint32_t schemaVersion;
     uint32_t structSize;
     mcdr_frame_identity identity;
@@ -1410,24 +1471,28 @@ typedef struct mcdr_prepared_frame {
     mcdr_prepared_binding reactive;
     mcdr_prepared_binding composition;
     mcdr_prepared_binding responsive;
-} mcdr_prepared_frame;
-typedef struct mcdr_reconstruction_request {
+};
+using mcdr_reconstruction_request = struct mcdr_reconstruction_request {
     uint32_t schemaVersion;
     uint32_t structSize;
     mcdr_frame_identity identity;
     uint32_t consumer;
     uint32_t flags;
     mcdr_prepared_binding output;
-} mcdr_reconstruction_request;
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaPublishPreparedFrame(mcdr_command_ctx* context, const mcdr_prepared_frame* input);
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaEvaluateReconstruction(mcdr_command_ctx* context, const mcdr_reconstruction_request* input);
+};
+MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaPublishPreparedFrame(mcdr_command_ctx* context,
+                                                                const mcdr_prepared_frame* input);
+MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaEvaluateReconstruction(mcdr_command_ctx* context,
+                                                                  const mcdr_reconstruction_request* input);
 MCDR_API int32_t MCDR_CALL mcdr_dx12BeginDisplayFrame(mcdr_command_ctx* context);
 MCDR_API int32_t MCDR_CALL mcdr_dx12BeginIndependentDisplayFrame(mcdr_command_ctx* context);
 MCDR_API int32_t MCDR_CALL mcdr_dx12AbortDisplayFrame(mcdr_command_ctx* context);
 MCDR_API int32_t MCDR_CALL mcdr_dx12PrepareDisplayFrame(mcdr_command_ctx* context,
-    const mcdr_display_frame_input* input);
-MCDR_API int32_t MCDR_CALL mcdr_dx12SubmitDisplayFrame(mcdr_command_ctx* context, const mcdr_display_frame_input* input);
+                                                        const mcdr_display_frame_input* input);
+MCDR_API int32_t MCDR_CALL mcdr_dx12SubmitDisplayFrame(mcdr_command_ctx* context,
+                                                       const mcdr_display_frame_input* input);
 MCDR_API int32_t MCDR_CALL mcdr_dx12PrewarmDisplayFrame(mcdr_command_ctx* context, uint64_t generation);
+
 enum {
     MCDR_FRAME_PROGRAMS_SUCCESS = 1,
     MCDR_FRAME_PROGRAMS_INVALID_REQUEST = 0,
@@ -1437,11 +1502,13 @@ enum {
     MCDR_FRAME_PROGRAMS_INVALID_CONTEXT = -4,
     MCDR_FRAME_PROGRAMS_SUBMISSION_UNKNOWN = -5
 };
+
 // 每个 context 只允许一个控制调用方；prepare 与 commit 之间不得录制。Prepare 失败时清空输出且不动已生效
 // 程序；Commit 成功时消费 candidate、失败时保留它。Abort 接受 null，每个非 null candidate 必须恰好被消费
 // 一次；Abort 不访问 context，context 销毁后仍可用。
 MCDR_API int32_t MCDR_CALL mcdr_dx12PrepareFramePrograms(mcdr_command_ctx* context,
-    uint64_t generation, uint32_t flags, void** candidate);
+                                                         uint64_t generation, uint32_t flags,
+                                                         void** candidate);
 MCDR_API int32_t MCDR_CALL mcdr_dx12CommitFramePrograms(mcdr_command_ctx* context, void* candidate);
 MCDR_API void MCDR_CALL mcdr_dx12AbortFramePrograms(void* candidate);
 MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaResetFrame(mcdr_command_ctx* context);
@@ -1461,13 +1528,15 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12ProduceProviderMasks(
     mcdr_command_ctx* context, mcdr_object* source0, mcdr_object* source1, mcdr_object* output,
     mcdr_object* compositionOutput, int32_t width, int32_t height, uint32_t outputFlags,
     uint64_t worldEpoch, uint64_t realFrameId, uint64_t sourceVersion, uint64_t viewportVersion);
+
 enum {
     MCDR_PROVIDER_MASK_SCHEMA_VERSION = 2,
     MCDR_PROVIDER_MASK_FRAME_INPUTS = 1,
     MCDR_PROVIDER_MASK_OIT_INPUTS = 2,
     MCDR_PROVIDER_MASK_HISTORY_COMPATIBLE = 4
 };
-typedef struct mcdr_provider_mask_input {
+
+using mcdr_provider_mask_input = struct mcdr_provider_mask_input {
     uint32_t schemaVersion;
     uint32_t structSize;
     mcdr_frame_identity identity;
@@ -1487,11 +1556,11 @@ typedef struct mcdr_provider_mask_input {
     float historyJitterX;
     float historyJitterY;
     float currentToPrevious[16];
-} mcdr_provider_mask_input;
+};
 #define MCDR_WORLD_OUTPUT_SCHEMA_VERSION 3u
 #define MCDR_WORLD_SOURCE_COMPLETE_WORLD 0u
 #define MCDR_WORLD_SOURCE_OPAQUE_BEFORE_COMPOSITE 1u
-typedef struct mcdr_world_output_input {
+using mcdr_world_output_input = struct mcdr_world_output_input {
     uint32_t schemaVersion;
     uint32_t structSize;
     mcdr_frame_identity identity;
@@ -1508,8 +1577,9 @@ typedef struct mcdr_world_output_input {
     uint32_t reserved;
     uint32_t sourceStage;
     uint32_t reservedStage;
-} mcdr_world_output_input;
-MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaPrepareWorldOutput(mcdr_command_ctx* context, const mcdr_world_output_input* input);
+};
+MCDR_API int32_t MCDR_CALL mcdr_dx12VanillaPrepareWorldOutput(mcdr_command_ctx* context,
+                                                              const mcdr_world_output_input* input);
 MCDR_API int32_t MCDR_CALL mcdr_dx12ProduceProviderMasksV2(
     mcdr_command_ctx* context, const mcdr_provider_mask_input* input);
 MCDR_API int32_t MCDR_CALL mcdr_dx12ProduceVrs(
@@ -1523,43 +1593,96 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12ProduceExposure(
     int32_t width, int32_t height, uint32_t colorEncoding, float preExposure);
 MCDR_API void MCDR_CALL mcdr_dx12ResetFrameprep(mcdr_command_ctx* context);
 MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraph(const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget);
+                                                         const void* initialize, int32_t initializeBytes,
+                                                         const void* finalize, int32_t finalizeBytes,
+                                                         const uint32_t* uniformRegisters,
+                                                         int32_t uniformCount, uint64_t budget);
 MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV2(const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes);
+                                                           const void* initialize, int32_t initializeBytes,
+                                                           const void* finalize, int32_t finalizeBytes,
+                                                           const uint32_t* uniformRegisters,
+                                                           int32_t uniformCount, uint64_t budget,
+                                                           const void* reduce, int32_t reduceBytes);
 MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV3(const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes);
+                                                           const void* initialize, int32_t initializeBytes,
+                                                           const void* finalize, int32_t finalizeBytes,
+                                                           const uint32_t* uniformRegisters,
+                                                           int32_t uniformCount, uint64_t budget,
+                                                           const void* reduce, int32_t reduceBytes);
 MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV4(const void* nodes, int32_t nodesBytes,
-    const void* initialize, int32_t initializeBytes, const void* finalize, int32_t finalizeBytes,
-    const uint32_t* uniformRegisters, int32_t uniformCount, uint64_t budget, const void* reduce, int32_t reduceBytes);
+                                                           const void* initialize, int32_t initializeBytes,
+                                                           const void* finalize, int32_t finalizeBytes,
+                                                           const uint32_t* uniformRegisters,
+                                                           int32_t uniformCount, uint64_t budget,
+                                                           const void* reduce, int32_t reduceBytes);
+// V5 appends one 32-byte region bound per 64 consecutive section rows.
+// The binding mode is 0 for grouped root buffers or 1 for a Tier 3 page table.
+MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV5(const void* nodes, int32_t nodesBytes,
+                                                           const void* initialize, int32_t initializeBytes,
+                                                           const void* finalize, int32_t finalizeBytes,
+                                                           const uint32_t* uniformRegisters,
+                                                           int32_t uniformCount, uint64_t budget,
+                                                           const void* reduce, int32_t reduceBytes,
+                                                           uint32_t bindingMode);
+// V6 accepts one stable section table with appended spatial region rows, plus one BFS membership/fade slice per page.
+// Mode 1 uses descriptor tables. Mode 2 indexes persistent backing views through a t18 page metadata SRV.
+// Mode 2 batch handles belong to the recording thread. Draw, query and destroy them on that thread.
+// Mode 3 shares the direct heap layout and returns one recording-thread handle for the entire layer.
+MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV6(const void* nodes, int32_t nodesBytes,
+                                                           const void* initialize, int32_t initializeBytes,
+                                                           const void* finalize, int32_t finalizeBytes,
+                                                           const uint32_t* uniformRegisters,
+                                                           int32_t uniformCount, uint64_t budget,
+                                                           const void* reduce, int32_t reduceBytes,
+                                                           uint32_t bindingMode);
 MCDR_API void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphV2(void* context, void* program,
-    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths,
-    int32_t bindingCount, uint32_t sectionCount, uint32_t meshletCapacity, uint64_t layerScope);
+                                                            void* const* buffers, const uint64_t* offsets,
+                                                            const uint64_t* lengths,
+                                                            int32_t bindingCount, uint32_t sectionCount,
+                                                            uint32_t meshletCapacity, uint64_t layerScope);
 // Binding arrays contain bindingCount entries per page. Pages share the same uniform slices and cull mode.
 // On success outBatches has one owned handle per page, in input order.
 MCDR_API int32_t MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphBatches(void* context, void* program,
-    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths, uint32_t bindingCount,
-    const uint32_t* sectionCounts, const uint32_t* meshletCapacities, uint32_t batchCount,
-    uint64_t layerScope, void** outBatches);
+                                                                   void* const* buffers,
+                                                                   const uint64_t* offsets,
+                                                                   const uint64_t* lengths,
+                                                                   uint32_t bindingCount,
+                                                                   const uint32_t* sectionCounts,
+                                                                   const uint32_t* meshletCapacities,
+                                                                   uint32_t batchCount,
+                                                                   uint64_t layerScope, void** outBatches);
 // V4 uses one dispatch for 1 to 65535 pages on Resource Binding Tier 3.
 MCDR_API int32_t MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayer(void* context, void* program,
-    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths, uint32_t bindingCount,
-    const uint32_t* sectionCounts, const uint32_t* meshletCapacities, uint32_t batchCount,
-    uint64_t layerScope, void** outBatches);
+                                                                 void* const* buffers,
+                                                                 const uint64_t* offsets,
+                                                                 const uint64_t* lengths,
+                                                                 uint32_t bindingCount,
+                                                                 const uint32_t* sectionCounts,
+                                                                 const uint32_t* meshletCapacities,
+                                                                 uint32_t batchCount,
+                                                                 uint64_t layerScope, void** outBatches);
 // Nonzero values identify still-valid reverse-Z terrain occlusion in the active recording.
 MCDR_API uint64_t MCDR_CALL mcdr_dx12TerrainOcclusionEpoch(void* context);
 MCDR_API void MCDR_CALL mcdr_dx12DestroyTerrainWorkGraph(void* program);
 MCDR_API void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraph(void* context, void* program,
-    void* const* buffers, const uint64_t* offsets, const uint64_t* lengths,
-    int32_t bindingCount, uint32_t sectionCount, uint32_t meshletCapacity);
+                                                          void* const* buffers, const uint64_t* offsets,
+                                                          const uint64_t* lengths,
+                                                          int32_t bindingCount, uint32_t sectionCount,
+                                                          uint32_t meshletCapacity);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraph(void* context, void* batch,
-    void* vertexBuffer, uint64_t vertexOffset);
+                                                         void* vertexBuffer, uint64_t vertexOffset);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraphV2(void* context, void* batch,
-    void* vertexBuffer, uint64_t vertexOffset, uint64_t vertexBytes);
-MCDR_API int32_t MCDR_CALL mcdr_dx12CopyTerrainVisibilityCounts(mcdr_command_ctx* context, void* batch, mcdr_object* readback, uint64_t offset);
+                                                           void* vertexBuffer, uint64_t vertexOffset,
+                                                           uint64_t vertexBytes);
+MCDR_API int32_t MCDR_CALL mcdr_dx12CopyTerrainVisibilityCounts(mcdr_command_ctx* context, void* batch,
+                                                                mcdr_object* readback, uint64_t offset);
 MCDR_API void MCDR_CALL mcdr_dx12DestroyTerrainBatch(void* batch);
+MCDR_API void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayerV2(
+    void* context, void* program, void* const* buffers, const uint64_t* offsets,
+    const uint64_t* lengths, uint32_t bindingCount, const uint32_t* sectionCounts,
+    const uint32_t* meshletCapacities, uint32_t batchCount, uint64_t layerScope,
+    void* const* vertexBuffers, const uint64_t* vertexOffsets, const uint64_t* vertexLengths);
+MCDR_API int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraphLayer(void* context, void* batch);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchWorkGraph(
     mcdr_command_ctx* ctx, void* program, const void* records, uint32_t recordCount,
     uint32_t recordStride, mcdr_object* const* buffers, const uint64_t* offsets,

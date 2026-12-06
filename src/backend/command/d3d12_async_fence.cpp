@@ -1,6 +1,8 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include <cstdlib>
+#include <process.h>
 
 module mcdr.d3d12.async_fence;
 
@@ -32,6 +34,7 @@ mcdr::Result<void> AsyncFenceManager::init(ID3D12Device* device, ID3D12CommandQu
     m_queue = queue;
     const HRESULT hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_fence));
     if (FAILED(hr)) {
+        m_queue.Reset();
         return mcdr::err("AsyncFenceManager::init", "CreateFence failed: " + hrText(hr));
     }
     m_wakeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -41,7 +44,14 @@ mcdr::Result<void> AsyncFenceManager::init(ID3D12Device* device, ID3D12CommandQu
         return mcdr::err("AsyncFenceManager::init", "CreateEventW failed");
     }
     m_running.store(true);
-    m_monitorThread = std::thread(&AsyncFenceManager::monitorThread, this);
+    m_monitorThread = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, [](void* owner) -> unsigned {
+        static_cast<AsyncFenceManager*>(owner)->monitorThread();
+        return 0;
+    }, this, 0, nullptr));
+    if (!m_monitorThread) {
+        shutdown();
+        return mcdr::err("AsyncFenceManager::init", "monitor thread creation failed");
+    }
     return {};
 }
 
@@ -112,8 +122,9 @@ bool AsyncFenceManager::waitFence(UINT64 fenceValue, UINT64 timeoutMs) {
         CloseHandle(ev);
         return false;
     }
-    DWORD ms = timeoutMs == 0 ? INFINITE
-                              : (timeoutMs > 0xFFFFFFF0ULL ? 0xFFFFFFF0ULL : static_cast<DWORD>(timeoutMs));
+    DWORD ms = timeoutMs == 0
+                   ? INFINITE
+                   : (timeoutMs > 0xFFFFFFF0ULL ? 0xFFFFFFF0ULL : static_cast<DWORD>(timeoutMs));
     DWORD r = WaitForSingleObject(ev, ms);
     CloseHandle(ev);
     return r == WAIT_OBJECT_0;
@@ -218,12 +229,13 @@ AsyncFenceManager::Stats AsyncFenceManager::getStats() const {
 }
 
 void AsyncFenceManager::shutdown() {
-    if (!m_running.exchange(false)) {
-        if (m_monitorThread.joinable()) m_monitorThread.join();
-        return;
-    }
+    if (!m_running.exchange(false)) return;
     wakeMonitor();
-    if (m_monitorThread.joinable()) m_monitorThread.join();
+    if (m_monitorThread) {
+        if (WaitForSingleObject(m_monitorThread, INFINITE) != WAIT_OBJECT_0) std::abort();
+        CloseHandle(m_monitorThread);
+        m_monitorThread = nullptr;
+    }
 
     std::vector<PendingCallback> remaining;
     {

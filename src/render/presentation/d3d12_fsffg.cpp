@@ -16,7 +16,7 @@ namespace d3d12_mc {
 
 namespace {
 
-constexpr const char* kFsrFgDll = "amd_fidelityfx_framegeneration_dx12.dll";
+constexpr auto kFsrFgDll = "amd_fidelityfx_framegeneration_dx12.dll";
 
 constexpr bool kWrapWired = true;
 
@@ -38,10 +38,11 @@ void writeCapsNote(char* dst, size_t cap, const char* text) {
 std::wstring selfDirectory() {
     HMODULE self = nullptr;
     wchar_t path[MAX_PATH] = {};
-    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)), &self) == FALSE ||
-        self == nullptr || ::GetModuleFileNameW(self, path, MAX_PATH) == 0) {
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)),
+                           &self) == FALSE ||
+        self == nullptr || GetModuleFileNameW(self, path, MAX_PATH) == 0) {
         return {};
     }
     std::wstring dir(path);
@@ -79,10 +80,10 @@ int32_t loadLocked(FsrFgRuntime& rt) {
     if (!candidate.empty()) {
         candidate += L"\\";
         candidate += std::wstring(kFsrFgDll, kFsrFgDll + std::strlen(kFsrFgDll));
-        module = ::LoadLibraryW(candidate.c_str());
+        module = LoadLibraryW(candidate.c_str());
     }
     if (module == nullptr) {
-        module = ::LoadLibraryA(kFsrFgDll);
+        module = LoadLibraryA(kFsrFgDll);
     }
     if (module == nullptr) {
         rt.problem = "framegeneration dll missing";
@@ -101,20 +102,14 @@ int32_t loadLocked(FsrFgRuntime& rt) {
 
 uint32_t toFfxState(D3D12_RESOURCE_STATES state) {
     switch (state) {
-        case D3D12_RESOURCE_STATE_RENDER_TARGET:
-            return FFX_API_RESOURCE_STATE_RENDER_TARGET;
+        case D3D12_RESOURCE_STATE_RENDER_TARGET: return FFX_API_RESOURCE_STATE_RENDER_TARGET;
         case D3D12_RESOURCE_STATE_DEPTH_WRITE:
-        case D3D12_RESOURCE_STATE_DEPTH_READ:
-            return FFX_API_RESOURCE_STATE_DEPTH_ATTACHMENT;
+        case D3D12_RESOURCE_STATE_DEPTH_READ: return FFX_API_RESOURCE_STATE_DEPTH_ATTACHMENT;
         case D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:
-        case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
-            return FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
-        case D3D12_RESOURCE_STATE_COPY_SOURCE:
-            return FFX_API_RESOURCE_STATE_COPY_SRC;
-        case D3D12_RESOURCE_STATE_PRESENT:
-            return FFX_API_RESOURCE_STATE_PRESENT;
-        default:
-            return FFX_API_RESOURCE_STATE_COMPUTE_READ;
+        case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: return FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        case D3D12_RESOURCE_STATE_COPY_SOURCE: return FFX_API_RESOURCE_STATE_COPY_SRC;
+        case D3D12_RESOURCE_STATE_PRESENT: return FFX_API_RESOURCE_STATE_PRESENT;
+        default: return FFX_API_RESOURCE_STATE_COMPUTE_READ;
     }
 }
 
@@ -156,7 +151,9 @@ public:
             if (!inputFenceEvent_) inputFenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
             if (!inputFenceEvent_) return false;
             const HRESULT registration = inputFence_->SetEventOnCompletion(needed, inputFenceEvent_);
-            const DWORD waited = SUCCEEDED(registration) ? WaitForSingleObject(inputFenceEvent_, 5000) : WAIT_FAILED;
+            const DWORD waited = SUCCEEDED(registration)
+                                     ? WaitForSingleObject(inputFenceEvent_, 5000)
+                                     : WAIT_FAILED;
             if (waited != WAIT_OBJECT_0) {
                 dbgLogError("fsr-fg: previous source reads did not finish; frame recording rejected");
                 return false;
@@ -273,20 +270,20 @@ public:
         const uint64_t appPresents = appPresents_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (everEnabled_) {
             const uint64_t since = ++presentsAfterEnable_;
-        if (since == 600) {
-            const uint64_t dispatches = dispatchCount_.load(std::memory_order_relaxed);
-            const uint64_t generatedTotal = generatedFrames_.load(std::memory_order_relaxed);
-            dbgLogWarn("fsr-fg: app_frames=%llu dispatches=%llu "
-                       "dispatches_per_app=%.2f generated_total=%llu generated=%d enabled=%d prepared=%d "
-                       "hudless_ui=%d ui_registered=%d dispatch_failures=%d frame_id=%u",
-                       static_cast<unsigned long long>(appPresents),
-                       static_cast<unsigned long long>(dispatches),
-                       static_cast<double>(dispatches) / static_cast<double>(since),
-                       static_cast<unsigned long long>(generatedTotal),
-                       presented_.load(std::memory_order_relaxed), enabledInFg_ ? 1 : 0, applied_ ? 1 : 0,
-                       hudlessUi_ ? 1 : 0, registeredUi_ != nullptr ? 1 : 0,
-                       dispatchFailures_.load(std::memory_order_relaxed), frameId_);
-        }
+            if (since == 600) {
+                const uint64_t dispatches = dispatchCount_.load(std::memory_order_relaxed);
+                const uint64_t generatedTotal = generatedFrames_.load(std::memory_order_relaxed);
+                dbgLogWarn("fsr-fg: app_frames=%llu dispatches=%llu "
+                           "dispatches_per_app=%.2f generated_total=%llu generated=%d enabled=%d prepared=%d "
+                           "hudless_ui=%d ui_registered=%d dispatch_failures=%d frame_id=%u",
+                           static_cast<unsigned long long>(appPresents),
+                           static_cast<unsigned long long>(dispatches),
+                           static_cast<double>(dispatches) / static_cast<double>(since),
+                           static_cast<unsigned long long>(generatedTotal),
+                           presented_.load(std::memory_order_relaxed), enabledInFg_ ? 1 : 0, applied_ ? 1 : 0,
+                           hudlessUi_ ? 1 : 0, registeredUi_ != nullptr ? 1 : 0,
+                           dispatchFailures_.load(std::memory_order_relaxed), frameId_);
+            }
         }
         FsrFgRuntime& rt = runtime();
         std::lock_guard<std::mutex> lk(lock_);
@@ -313,7 +310,8 @@ public:
 
     void applyFrameLocked(ID3D12GraphicsCommandList* cmd) {
         FsrFgRuntime& rt = runtime();
-        if (retirementFailed_ || cmd == nullptr || swapCtx_ == nullptr || fgCtx_ == nullptr || rt.fn.Configure == nullptr) {
+        if (retirementFailed_ || cmd == nullptr || swapCtx_ == nullptr || fgCtx_ == nullptr || rt.fn.Configure
+            == nullptr) {
             applied_ = false;
             return;
         }
@@ -416,8 +414,9 @@ public:
         std::lock_guard<std::mutex> lk(lock_);
         uiRegisteredForPresent_ = false;
         historyAccepted_ = applied_ && !retirementFailed_ &&
-            (completedDispatchFrame_.load(std::memory_order_acquire) == preparedFrame_
-                ? completedDispatchSucceeded_.load(std::memory_order_relaxed) : preparedReset_);
+                           (completedDispatchFrame_.load(std::memory_order_acquire) == preparedFrame_
+                                ? completedDispatchSucceeded_.load(std::memory_order_relaxed)
+                                : preparedReset_);
         if (gameQueue_ && inputFence_ && !retirementFailed_ &&
             (frameLease_ || registeredUiHold_)) {
             InputRead read;
@@ -438,7 +437,7 @@ public:
         collectInputReadsLocked();
     }
 
-    int32_t presented() const override { return static_cast<int32_t>(presented_.load()); }
+    int32_t presented() const override { return presented_.load(); }
 
     void onResize(int32_t displayWidth, int32_t displayHeight) override {
         std::lock_guard<std::mutex> lk(lock_);
@@ -577,7 +576,8 @@ public:
             if (!destroyContextsLocked(rt)) return 0;
         }
         ComPtr<ID3D12Fence> inputFence;
-        if (queue == nullptr || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&inputFence)))) {
+        if (queue == nullptr || FAILED(
+                device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&inputFence)))) {
             dbgLogError("fsr-fg: cannot create source-reader retirement fence");
             return 0;
         }
@@ -627,7 +627,7 @@ public:
         fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
         fgDesc.header.pNext = &backendDesc.header;
         fgDesc.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED |
-            FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS;
+                       FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS;
         fgDesc.displaySize.width = static_cast<uint32_t>(width > 0 ? width : 1);
         fgDesc.displaySize.height = static_cast<uint32_t>(height > 0 ? height : 1);
         fgDesc.maxRenderSize = fgDesc.displaySize;
@@ -797,11 +797,13 @@ private:
     ComPtr<IDXGISwapChain> failedChain_;
 
     void* hudlessColor_ = nullptr;
+
     struct InputRead {
         UINT64 value = 0;
         std::shared_ptr<void> frame, uiLease;
         ComPtr<ID3D12Resource> ui;
     };
+
     std::vector<InputRead> inputReads_;
     std::shared_ptr<void> frameLease_, uiLease_, registeredUiLease_;
     ComPtr<ID3D12Resource> uiTextureHold_, registeredUiHold_;
@@ -899,9 +901,11 @@ void fillFsrFgCaps(mcdr_fg_caps& out) {
     out.available = (loaded && kWrapWired) ? 1 : 0;
 
     if (!loaded) {
-        writeCapsNote(out.note, sizeof(out.note), problem.empty() ? "fsr-fg runtime missing" : problem.c_str());
+        writeCapsNote(out.note, sizeof(out.note),
+                      problem.empty() ? "fsr-fg runtime missing" : problem.c_str());
     } else if (!kWrapWired) {
-        writeCapsNote(out.note, sizeof(out.note), "FSR-FG gated off in this build (kWrapWired=false); see known_bugs.md P306ac");
+        writeCapsNote(out.note, sizeof(out.note),
+                      "FSR-FG gated off in this build (kWrapWired=false); see known_bugs.md P306ac");
     } else {
         writeCapsNote(out.note, sizeof(out.note), "FSR-FG ready");
     }
@@ -909,7 +913,8 @@ void fillFsrFgCaps(mcdr_fg_caps& out) {
     static std::atomic<bool> loggedCaps{false};
     if (!loggedCaps.exchange(true)) {
         dbgLogInfo("fsr-fg caps: runtime=%d device=%d chainCompat=%d available=%d latency=%d note=\"%s\"",
-                   out.runtimeLoaded, out.deviceSupported, out.chainCompatible, out.available, out.latencyProvider,
+                   out.runtimeLoaded, out.deviceSupported, out.chainCompatible, out.available,
+                   out.latencyProvider,
                    out.note);
     }
 }

@@ -40,6 +40,7 @@ public:
         UINT64 timedOutCallbacks = 0;
         UINT64 avgWaitTimeUs = 0;
     };
+
     Stats getStats() const;
 
     void shutdown();
@@ -62,7 +63,7 @@ private:
     std::unordered_map<UINT64, PendingCallback> m_pending;
     mutable std::mutex m_mutex;
 
-    std::thread m_monitorThread;
+    HANDLE m_monitorThread = nullptr;
     std::atomic<bool> m_running{false};
     HANDLE m_wakeEvent = nullptr;
 

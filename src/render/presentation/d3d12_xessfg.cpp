@@ -16,8 +16,8 @@ namespace d3d12_mc {
 
 namespace {
 
-constexpr const char* kXessFgDll = "libxess_fg.dll";
-constexpr const char* kXellDll = "libxell.dll";
+constexpr auto kXessFgDll = "libxess_fg.dll";
+constexpr auto kXellDll = "libxell.dll";
 
 struct XellApi {
     HMODULE module = nullptr;
@@ -37,42 +37,37 @@ XellApi& xellApi() {
     return api;
 }
 
-void* xellContext(ID3D12Device* device)
-{
+void* xellContext(ID3D12Device* device) {
     std::lock_guard<std::mutex> lk(gXellMutex);
-    if (gXellContext != nullptr || gXellAttempted)
-    {
+    if (gXellContext != nullptr || gXellAttempted) {
         return gXellContext;
     }
     gXellAttempted = true;
-    HMODULE module = ::LoadLibraryA("libxell.dll");
-    if (module == nullptr)
-    {
+    HMODULE module = LoadLibraryA("libxell.dll");
+    if (module == nullptr) {
         return nullptr;
     }
-    auto create = reinterpret_cast<decltype(&xellD3D12CreateContext)>(::GetProcAddress(module, "xellD3D12CreateContext"));
-    if (create == nullptr)
-    {
+    auto create = reinterpret_cast<decltype(&xellD3D12CreateContext)>(GetProcAddress(
+        module, "xellD3D12CreateContext"));
+    if (create == nullptr) {
         return nullptr;
     }
     XellApi& xell = xellApi();
     xell.module = module;
-    xell.setSleepMode = reinterpret_cast<decltype(xell.setSleepMode)>(::GetProcAddress(module, "xellSetSleepMode"));
-    xell.sleep = reinterpret_cast<decltype(xell.sleep)>(::GetProcAddress(module, "xellSleep"));
+    xell.setSleepMode = reinterpret_cast<decltype(xell.setSleepMode)>(GetProcAddress(
+        module, "xellSetSleepMode"));
+    xell.sleep = reinterpret_cast<decltype(xell.sleep)>(GetProcAddress(module, "xellSleep"));
     xell.addMarkerData =
-        reinterpret_cast<decltype(xell.addMarkerData)>(::GetProcAddress(module, "xellAddMarkerData"));
+        reinterpret_cast<decltype(xell.addMarkerData)>(GetProcAddress(module, "xellAddMarkerData"));
     xell_context_handle_t context = nullptr;
     const xell_result_t created = create(device, &context);
-    if (created == 0)
-    {
+    if (created == 0) {
         gXellContext = context;
-        if (xell.ready())
-        {
+        if (xell.ready()) {
             xell_sleep_params_t params{};
             params.bLowLatencyMode = 1;
             const xell_result_t sleepMode = xell.setSleepMode(context, &params);
-            if (sleepMode != 0)
-            {
+            if (sleepMode != 0) {
                 dbgLogWarn("xell: SetSleepMode(lowLatency=1) failed 0x%X",
                            static_cast<unsigned>(sleepMode));
             }
@@ -80,6 +75,7 @@ void* xellContext(ID3D12Device* device)
     }
     return gXellContext;
 }
+
 constexpr bool kWrapWired = true;
 constexpr uint32_t kInitFlags = XEFG_SWAPCHAIN_INIT_FLAG_INVERTED_DEPTH;
 
@@ -92,10 +88,12 @@ ComPtr<ID3D12Heap> gTempTextureHeap;
 UINT64 gTempBufCapacity = 0;
 UINT64 gTempTexCapacity = 0;
 int32_t gWrapCount = 0;
+
 std::atomic<uint32_t>& markerFrameCounter() {
     static std::atomic<uint32_t> counter{0};
     return counter;
 }
+
 std::atomic<bool>& contextReady() {
     static std::atomic<bool> ready{false};
     return ready;
@@ -122,10 +120,11 @@ void writeCapsNote(char* dst, size_t cap, const char* text) {
 std::wstring selfDirectory() {
     HMODULE self = nullptr;
     wchar_t path[MAX_PATH] = {};
-    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)), &self) == FALSE ||
-        self == nullptr || ::GetModuleFileNameW(self, path, MAX_PATH) == 0) {
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)),
+                           &self) == FALSE ||
+        self == nullptr || GetModuleFileNameW(self, path, MAX_PATH) == 0) {
         return {};
     }
     std::wstring dir(path);
@@ -189,10 +188,10 @@ int32_t loadLocked(XessFgRuntime& rt) {
     if (!candidate.empty()) {
         candidate += L"\\";
         candidate += std::wstring(kXessFgDll, kXessFgDll + std::strlen(kXessFgDll));
-        module = ::LoadLibraryW(candidate.c_str());
+        module = LoadLibraryW(candidate.c_str());
     }
     if (module == nullptr) {
-        module = ::LoadLibraryA(kXessFgDll);
+        module = LoadLibraryA(kXessFgDll);
     }
     if (module == nullptr) {
         rt.problem = "libxess_fg.dll not found";
@@ -202,43 +201,43 @@ int32_t loadLocked(XessFgRuntime& rt) {
     XessFgApi& api = rt.api;
     api.module = module;
     api.getVersion = reinterpret_cast<decltype(api.getVersion)>(
-        ::GetProcAddress(module, "xefgSwapChainGetVersion"));
+        GetProcAddress(module, "xefgSwapChainGetVersion"));
     api.createContext = reinterpret_cast<decltype(api.createContext)>(
-        ::GetProcAddress(module, "xefgSwapChainD3D12CreateContext"));
+        GetProcAddress(module, "xefgSwapChainD3D12CreateContext"));
     api.buildPipelines = reinterpret_cast<decltype(api.buildPipelines)>(
-        ::GetProcAddress(module, "xefgSwapChainD3D12BuildPipelines"));
+        GetProcAddress(module, "xefgSwapChainD3D12BuildPipelines"));
     if (api.buildPipelines == nullptr) {
         rt.problem = "xefgSwapChainD3D12BuildPipelines missing";
         return 0;
     }
     api.getProperties = reinterpret_cast<decltype(api.getProperties)>(
-        ::GetProcAddress(module, "xefgSwapChainD3D12GetProperties"));
+        GetProcAddress(module, "xefgSwapChainD3D12GetProperties"));
     api.initFromSwapChain = reinterpret_cast<decltype(api.initFromSwapChain)>(
-        ::GetProcAddress(module, "xefgSwapChainD3D12InitFromSwapChain"));
+        GetProcAddress(module, "xefgSwapChainD3D12InitFromSwapChain"));
     api.getSwapChainPtr = reinterpret_cast<decltype(api.getSwapChainPtr)>(
-        ::GetProcAddress(module, "xefgSwapChainD3D12GetSwapChainPtr"));
+        GetProcAddress(module, "xefgSwapChainD3D12GetSwapChainPtr"));
     api.setLatencyReduction = reinterpret_cast<decltype(api.setLatencyReduction)>(
-        ::GetProcAddress(module, "xefgSwapChainSetLatencyReduction"));
+        GetProcAddress(module, "xefgSwapChainSetLatencyReduction"));
     api.setLoggingCallback = reinterpret_cast<decltype(api.setLoggingCallback)>(
-::GetProcAddress(module, "xefgSwapChainSetLoggingCallback"));
+        GetProcAddress(module, "xefgSwapChainSetLoggingCallback"));
     api.tagFrameResource = reinterpret_cast<decltype(api.tagFrameResource)>(
-        ::GetProcAddress(module, "xefgSwapChainD3D12TagFrameResource"));
+        GetProcAddress(module, "xefgSwapChainD3D12TagFrameResource"));
     api.setDescriptorHeap = reinterpret_cast<decltype(api.setDescriptorHeap)>(
-        ::GetProcAddress(module, "xefgSwapChainD3D12SetDescriptorHeap"));
+        GetProcAddress(module, "xefgSwapChainD3D12SetDescriptorHeap"));
     api.tagFrameConstants = reinterpret_cast<decltype(api.tagFrameConstants)>(
-        ::GetProcAddress(module, "xefgSwapChainTagFrameConstants"));
+        GetProcAddress(module, "xefgSwapChainTagFrameConstants"));
     api.setEnabled =
-        reinterpret_cast<decltype(api.setEnabled)>(::GetProcAddress(module, "xefgSwapChainSetEnabled"));
+        reinterpret_cast<decltype(api.setEnabled)>(GetProcAddress(module, "xefgSwapChainSetEnabled"));
     api.setPresentId = reinterpret_cast<decltype(api.setPresentId)>(
-        ::GetProcAddress(module, "xefgSwapChainSetPresentId"));
+        GetProcAddress(module, "xefgSwapChainSetPresentId"));
     api.setNumInterpolatedFrames = reinterpret_cast<decltype(api.setNumInterpolatedFrames)>(
-        ::GetProcAddress(module, "xefgSwapChainSetNumInterpolatedFrames"));
+        GetProcAddress(module, "xefgSwapChainSetNumInterpolatedFrames"));
     api.setUiCompositionState = reinterpret_cast<decltype(api.setUiCompositionState)>(
-        ::GetProcAddress(module, "xefgSwapChainSetUiCompositionState"));
+        GetProcAddress(module, "xefgSwapChainSetUiCompositionState"));
     api.getLastPresentStatus = reinterpret_cast<decltype(api.getLastPresentStatus)>(
-        ::GetProcAddress(module, "xefgSwapChainGetLastPresentStatus"));
+        GetProcAddress(module, "xefgSwapChainGetLastPresentStatus"));
     api.destroy =
-        reinterpret_cast<decltype(api.destroy)>(::GetProcAddress(module, "xefgSwapChainDestroy"));
+        reinterpret_cast<decltype(api.destroy)>(GetProcAddress(module, "xefgSwapChainDestroy"));
 
     if (!api.ready()) {
         rt.problem = "libxess_fg.dll missing entry points";
@@ -250,7 +249,7 @@ int32_t loadLocked(XessFgRuntime& rt) {
         return 0;
     }
     dbgLogInfo("xess-fg: runtime=%u.%u.%u display guides; HIGH_RES_MV is deprecated",
-        version.major, version.minor, version.patch);
+               version.major, version.minor, version.patch);
     return 1;
 }
 
@@ -292,7 +291,8 @@ public:
         historyAccepted_ = false;
         hasConstants_ = false;
         if (handle_ && api_.setEnabled && appliedMode_ != 0 &&
-            api_.setEnabled(handle_, 0u) == XEFG_SWAPCHAIN_RESULT_SUCCESS) appliedMode_ = 0;
+            api_.setEnabled(handle_, 0u) == XEFG_SWAPCHAIN_RESULT_SUCCESS)
+            appliedMode_ = 0;
     }
 
     void beforePresent() override {
@@ -300,7 +300,8 @@ public:
             mode_ = 0;
             frames_ = 0;
             if (handle_ && api_.setEnabled && appliedMode_ != 0 &&
-                api_.setEnabled(handle_, 0u) == XEFG_SWAPCHAIN_RESULT_SUCCESS) appliedMode_ = 0;
+                api_.setEnabled(handle_, 0u) == XEFG_SWAPCHAIN_RESULT_SUCCESS)
+                appliedMode_ = 0;
             return;
         }
         mode_ = 1;
@@ -342,7 +343,7 @@ public:
         }
         presented_ = status.framesPresented > 0 ? static_cast<int32_t>(status.framesPresented) : 1;
         historyAccepted_ = mode_ != 0 && status.isFrameGenEnabled != 0 &&
-            status.frameGenResult == XEFG_SWAPCHAIN_RESULT_SUCCESS;
+                           status.frameGenResult == XEFG_SWAPCHAIN_RESULT_SUCCESS;
         if (++statusPolls_ % 300 == 0) {
             dbgLogInfo("xess-fg: presents=%llu enabled=%u presented=%d fgResult=0x%X frame_id=%u",
                        static_cast<unsigned long long>(statusPolls_),
@@ -389,37 +390,35 @@ public:
     }
 
 
-void dumpInfoQueue(ID3D12Device* device, const char* tag)
-{
-    if (device == nullptr) {
-        return;
-    }
-    ComPtr<ID3D12InfoQueue> infoQueue;
-    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&infoQueue))) || infoQueue == nullptr) {
-        return;
-    }
-    const UINT64 stored = infoQueue->GetNumStoredMessages();
-    const UINT64 first = stored > 8 ? stored - 8 : 0;
-    for (UINT64 i = first; i < stored; ++i)
-    {
-        SIZE_T size = 0;
-        if (FAILED(infoQueue->GetMessage(i, nullptr, &size)) || size == 0)
-        {
-            continue;
+    void dumpInfoQueue(ID3D12Device* device, const char* tag) {
+        if (device == nullptr) {
+            return;
         }
-        std::vector<char> buffer(size);
-        auto* message = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
-        if (FAILED(infoQueue->GetMessage(i, message, &size)))
-        {
-            continue;
+        ComPtr<ID3D12InfoQueue> infoQueue;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&infoQueue))) || infoQueue == nullptr) {
+            return;
         }
-        dbgLogWarn("iq[%s] sev=%d id=%d %.*s", tag,
-                   static_cast<int>(message->Severity), static_cast<int>(message->ID),
-                   static_cast<int>(message->DescriptionByteLength > 240 ? 240 : message->DescriptionByteLength),
-                   message->pDescription != nullptr ? message->pDescription : "");
+        const UINT64 stored = infoQueue->GetNumStoredMessages();
+        const UINT64 first = stored > 8 ? stored - 8 : 0;
+        for (UINT64 i = first; i < stored; ++i) {
+            SIZE_T size = 0;
+            if (FAILED(infoQueue->GetMessage(i, nullptr, &size)) || size == 0) {
+                continue;
+            }
+            std::vector<char> buffer(size);
+            auto* message = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
+            if (FAILED(infoQueue->GetMessage(i, message, &size))) {
+                continue;
+            }
+            dbgLogWarn("iq[%s] sev=%d id=%d %.*s", tag,
+                       static_cast<int>(message->Severity), static_cast<int>(message->ID),
+                       static_cast<int>(message->DescriptionByteLength > 240
+                                            ? 240
+                                            : message->DescriptionByteLength),
+                       message->pDescription != nullptr ? message->pDescription : "");
+        }
+        infoQueue->ClearStoredMessages();
     }
-    infoQueue->ClearStoredMessages();
-}
 
     int32_t wrapSwapChain(ID3D12Device* device, ID3D12CommandQueue* queue, IDXGISwapChain* appChain,
                           int32_t width, int32_t height, DXGI_FORMAT format,
@@ -477,8 +476,9 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
         params.pTempTextureHeap = nullptr;
         params.textureHeapOffset = 0;
         params.pPipelineLibrary = nullptr;
-        params.uiMode = (uiTexture_ != nullptr) ? XEFG_SWAPCHAIN_UI_MODE_HUDLESS_UITEXTURE
-                                                : XEFG_SWAPCHAIN_UI_MODE_AUTO;
+        params.uiMode = (uiTexture_ != nullptr)
+                            ? XEFG_SWAPCHAIN_UI_MODE_HUDLESS_UITEXTURE
+                            : XEFG_SWAPCHAIN_UI_MODE_AUTO;
 
         {
             xefg_swapchain_properties_t props{};
@@ -495,7 +495,8 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
         {
             xefg_swapchain_properties_t heaps{};
             const xefg_swapchain_result_t pr2 =
-                api.getProperties(handle, &params, static_cast<uint32_t>(width), static_cast<uint32_t>(height), static_cast<DXGI_FORMAT>(format), &heaps);
+                api.getProperties(handle, &params, static_cast<uint32_t>(width),
+                                  static_cast<uint32_t>(height), static_cast<DXGI_FORMAT>(format), &heaps);
             dbgLogInfo("stage1: GetProperties result=0x%X bufHeap=%llu texHeap=%llu maxInterp=%u",
                        static_cast<unsigned>(pr2),
                        static_cast<unsigned long long>(heaps.tempBufferHeapSize),
@@ -530,52 +531,45 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
                 maxInterpMirror().store(maxInterp_);
             }
         }
-    if (api.setLoggingCallback != nullptr)
-    {
-        const xefg_swapchain_result_t logged = api.setLoggingCallback(
-            handle, XEFG_SWAPCHAIN_LOGGING_LEVEL_DEBUG,
-            [](const char* message, xefg_swapchain_logging_level_t level, void* userData)
-            {
-                (void)userData;
-                dbgLogInfo("sdk[%d] %.*s", static_cast<int>(level), 420,
-                           message != nullptr ? message : "");
-            },
-            nullptr);
-        if (logged != XEFG_SWAPCHAIN_RESULT_SUCCESS)
-        {
-            dbgLogWarn("xess-fg: SetLoggingCallback failed result=0x%X", static_cast<unsigned>(logged));
+        if (api.setLoggingCallback != nullptr) {
+            const xefg_swapchain_result_t logged = api.setLoggingCallback(
+                handle, XEFG_SWAPCHAIN_LOGGING_LEVEL_DEBUG,
+                [](const char* message, xefg_swapchain_logging_level_t level, void* userData) {
+                    (void)userData;
+                    dbgLogInfo("sdk[%d] %.*s", static_cast<int>(level), 420,
+                               message != nullptr ? message : "");
+                },
+                nullptr);
+            if (logged != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                dbgLogWarn("xess-fg: SetLoggingCallback failed result=0x%X", static_cast<unsigned>(logged));
+            }
         }
-    }
-    if (api.setLatencyReduction != nullptr)
-    {
-        void* xell = xellContext(device);
-        const xefg_swapchain_result_t latency = api.setLatencyReduction(handle, xell);
-        if (latency != XEFG_SWAPCHAIN_RESULT_SUCCESS)
-        {
-            dbgLogWarn("xess-fg: SetLatencyReduction failed result=0x%X", static_cast<unsigned>(latency));
+        if (api.setLatencyReduction != nullptr) {
+            void* xell = xellContext(device);
+            const xefg_swapchain_result_t latency = api.setLatencyReduction(handle, xell);
+            if (latency != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+                dbgLogWarn("xess-fg: SetLatencyReduction failed result=0x%X", static_cast<unsigned>(latency));
+                (void)tryUnwrapSwapChain();
+                return 0;
+            }
+        }
+
+        result = api.initFromSwapChain(handle, queue, &params);
+        if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+            dbgLogWarn("xess-fg: InitFromSwapChain failed result=0x%X", static_cast<unsigned>(result));
+            dumpInfoQueue(device, "init");
             (void)tryUnwrapSwapChain();
             return 0;
         }
-    }
+        handleInitialized_ = true;
 
-    result = api.initFromSwapChain(handle, queue, &params);
-    if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS)
-    {
-        dbgLogWarn("xess-fg: InitFromSwapChain failed result=0x%X", static_cast<unsigned>(result));
-        dumpInfoQueue(device, "init");
-        (void)tryUnwrapSwapChain();
-        return 0;
-    }
-    handleInitialized_ = true;
-
-    void* presentChain = nullptr;
-    result = api.getSwapChainPtr(handle, __uuidof(IDXGISwapChain4), &presentChain);
-    if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS || presentChain == nullptr)
-    {
-        dbgLogWarn("xess-fg: GetSwapChainPtr failed result=0x%X", static_cast<unsigned>(result));
-        (void)tryUnwrapSwapChain();
-        return 0;
-    }
+        void* presentChain = nullptr;
+        result = api.getSwapChainPtr(handle, __uuidof(IDXGISwapChain4), &presentChain);
+        if (result != XEFG_SWAPCHAIN_RESULT_SUCCESS || presentChain == nullptr) {
+            dbgLogWarn("xess-fg: GetSwapChainPtr failed result=0x%X", static_cast<unsigned>(result));
+            (void)tryUnwrapSwapChain();
+            return 0;
+        }
 
         handle_ = handle;
         api_ = api;
@@ -606,8 +600,7 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
         return 1;
     }
 
-    void setFrameConstants(const mcdr_fg_constants& constants) override
-    {
+    void setFrameConstants(const mcdr_fg_constants& constants) override {
         constants_ = constants;
         hasConstants_ = true;
     }
@@ -617,7 +610,8 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
         uiLease_ = std::move(lease);
         uiTexture_ = uiTextureHold_.Get();
         if (uiTexture_ == nullptr && uiEnabled_ && handle_ && api_.setUiCompositionState) {
-            const auto result = api_.setUiCompositionState(handle_, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED);
+            const auto result = api_.setUiCompositionState(
+                handle_, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_DISABLED);
             if (result == XEFG_SWAPCHAIN_RESULT_SUCCESS) uiEnabled_ = false;
         }
     }
@@ -627,7 +621,8 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
         historyAccepted_ = false;
         if (desiredMode_ <= 0) return FgInputAcceptance::Skipped;
         if (!api_.setPresentId || !api_.tagFrameConstants || !api_.tagFrameResource ||
-            !api_.setEnabled || !api_.setNumInterpolatedFrames || !api_.setUiCompositionState || !hasConstants_) {
+            !api_.setEnabled || !api_.setNumInterpolatedFrames || !api_.setUiCompositionState || !
+            hasConstants_) {
             return FgInputAcceptance::Failed;
         }
         ++tagCalls_;
@@ -637,8 +632,10 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
         struct DisableRejectedFrame {
             XessFgFrameGenProvider* provider;
             bool accepted = false;
+
             ~DisableRejectedFrame() {
-                if (!accepted && provider->api_.setEnabled(provider->handle_, 0u) == XEFG_SWAPCHAIN_RESULT_SUCCESS)
+                if (!accepted && provider->api_.setEnabled(provider->handle_, 0u) ==
+                    XEFG_SWAPCHAIN_RESULT_SUCCESS)
                     provider->appliedMode_ = 0;
             }
         } rejection{this};
@@ -666,25 +663,25 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
         if (api_.setPresentId(handle_, presentId) != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
             return FgInputAcceptance::Failed;
         }
-            if (api_.tagFrameConstants != nullptr && hasConstants_)
-            {
-                xefg_swapchain_frame_constant_data_t frameConstants = {};
-                for (int32_t i = 0; i < 16; ++i)
-                {
-                    frameConstants.viewMatrix[i] = constants_.view[i];
-                    frameConstants.projectionMatrix[i] = constants_.projection[i];
-                }
-                frameConstants.jitterOffsetX = constants_.jitterX;
-                frameConstants.jitterOffsetY = constants_.jitterY;
-                frameConstants.motionVectorScaleX = constants_.mvScaleX;
-                frameConstants.motionVectorScaleY = constants_.mvScaleY;
-                frameConstants.resetHistory = constants_.resetHistory != 0 ? 1u : 0u;
-                frameConstants.frameRenderTime = constants_.frameRenderTime;
-                if (api_.tagFrameConstants(handle_, presentId, &frameConstants) !=
-                    XEFG_SWAPCHAIN_RESULT_SUCCESS) return FgInputAcceptance::Failed;
+        if (api_.tagFrameConstants != nullptr && hasConstants_) {
+            xefg_swapchain_frame_constant_data_t frameConstants = {};
+            for (int32_t i = 0; i < 16; ++i) {
+                frameConstants.viewMatrix[i] = constants_.view[i];
+                frameConstants.projectionMatrix[i] = constants_.projection[i];
             }
+            frameConstants.jitterOffsetX = constants_.jitterX;
+            frameConstants.jitterOffsetY = constants_.jitterY;
+            frameConstants.motionVectorScaleX = constants_.mvScaleX;
+            frameConstants.motionVectorScaleY = constants_.mvScaleY;
+            frameConstants.resetHistory = constants_.resetHistory != 0 ? 1u : 0u;
+            frameConstants.frameRenderTime = constants_.frameRenderTime;
+            if (api_.tagFrameConstants(handle_, presentId, &frameConstants) !=
+                XEFG_SWAPCHAIN_RESULT_SUCCESS)
+                return FgInputAcceptance::Failed;
+        }
         bool tagsOk = true;
-        auto tagResource = [&](xefg_swapchain_resource_type_t type, void* resource, D3D12_RESOURCE_STATES initial) {
+        auto tagResource = [&](xefg_swapchain_resource_type_t type, void* resource,
+                               D3D12_RESOURCE_STATES initial) {
             if (api_.tagFrameResource == nullptr) {
                 return;
             }
@@ -695,12 +692,15 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
             data.type = type;
             data.validity = XEFG_SWAPCHAIN_RV_ONLY_NOW;
             data.pResource = static_cast<ID3D12Resource*>(resource);
-            const auto state = static_cast<D3D12_RESOURCE_STATES>(resourceSubresourceState(ctx, resource, 0, initial));
+            const auto state = static_cast<D3D12_RESOURCE_STATES>(resourceSubresourceState(
+                ctx, resource, 0, initial));
             transitionTo(ctx, data.pResource, initial, state);
             data.incomingState = state;
             data.resourceBase = {0, 0};
-            data.resourceSize = {static_cast<uint32_t>(in.displayWidth), static_cast<uint32_t>(in.displayHeight)};
-            const xefg_swapchain_result_t tagged = api_.tagFrameResource(handle_, in.cmdList, presentId, &data);
+            data.resourceSize = {static_cast<uint32_t>(in.displayWidth),
+                                 static_cast<uint32_t>(in.displayHeight)};
+            const xefg_swapchain_result_t tagged = api_.tagFrameResource(
+                handle_, in.cmdList, presentId, &data);
             if (tagged != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                 tagsOk = false;
                 if (!tagFailLogged_) {
@@ -772,7 +772,8 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
         }
         if (api_.destroy == nullptr) return false;
         if (handleInitialized_ && api_.setEnabled != nullptr &&
-            api_.setEnabled(handle_, 0u) != XEFG_SWAPCHAIN_RESULT_SUCCESS) return false;
+            api_.setEnabled(handle_, 0u) != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+            return false;
         const auto destroyed = api_.destroy(handle_);
         if (destroyed != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
             dbgLogWarn("xess-fg: Destroy failed result=0x%X; keeping context and leases",
@@ -791,30 +792,25 @@ void dumpInfoQueue(ID3D12Device* device, const char* tag)
     }
 
 private:
-    void noteSleep()
-    {
+    void noteSleep() {
         XellApi& xell = xellApi();
-        if (xell_ == nullptr || !xell.ready())
-        {
+        if (xell_ == nullptr || !xell.ready()) {
             return;
         }
         const xell_result_t r = xell.sleep(static_cast<xell_context_handle_t>(xell_), frameId_);
-        if (r != 0 && sleepFails_ < 4)
-        {
+        if (r != 0 && sleepFails_ < 4) {
             ++sleepFails_;
         }
     }
 
-    void noteMarker(xell_latency_marker_type_t marker, uint32_t frameId)
-    {
+    void noteMarker(xell_latency_marker_type_t marker, uint32_t frameId) {
         XellApi& xell = xellApi();
-        if (xell_ == nullptr || !xell.ready())
-        {
+        if (xell_ == nullptr || !xell.ready()) {
             return;
         }
-        const xell_result_t r = xell.addMarkerData(static_cast<xell_context_handle_t>(xell_), frameId, marker);
-        if (r != 0 && markerFails_ < 4)
-        {
+        const xell_result_t r = xell.
+            addMarkerData(static_cast<xell_context_handle_t>(xell_), frameId, marker);
+        if (r != 0 && markerFails_ < 4) {
             ++markerFails_;
         }
     }
@@ -889,7 +885,8 @@ void fillXessFgCaps(mcdr_fg_caps& out) {
     out.available = (loaded && kWrapWired && kTaggingWired) ? 1 : 0;
 
     if (!loaded) {
-        writeCapsNote(out.note, sizeof(out.note), problem.empty() ? "libxess_fg.dll missing" : problem.c_str());
+        writeCapsNote(out.note, sizeof(out.note),
+                      problem.empty() ? "libxess_fg.dll missing" : problem.c_str());
     } else if (out.chainCompatible == 0) {
         writeCapsNote(out.note, sizeof(out.note), "needs app-native chain");
     } else if (!kWrapWired) {
@@ -901,7 +898,8 @@ void fillXessFgCaps(mcdr_fg_caps& out) {
     static std::atomic<bool> loggedCaps{false};
     if (!loggedCaps.exchange(true)) {
         dbgLogInfo("xess-fg caps: runtime=%d device=%d chainCompat=%d available=%d latency=%d note=\"%s\"",
-                   out.runtimeLoaded, out.deviceSupported, out.chainCompatible, out.available, out.latencyProvider,
+                   out.runtimeLoaded, out.deviceSupported, out.chainCompatible, out.available,
+                   out.latencyProvider,
                    out.note);
     }
 }
@@ -911,4 +909,3 @@ std::unique_ptr<IFrameGenProvider> makeXessFgProvider() {
 }
 
 }
-

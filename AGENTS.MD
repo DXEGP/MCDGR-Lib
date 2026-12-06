@@ -63,6 +63,12 @@ DXC 单元拥有编译器缓存；postprocess 单元拥有 shader、SMAA/TAA 私
 排序与包含关系：`abi_common` → `abi_meta` → `abi_device` → `abi_command` → `abi_pipeline`
 → `abi_draw` → `abi_mesh` → `abi_surface` → `abi_async`（也是 vcxproj 与 `.filters` 中的顺序）。
 
+## 异常与 RTTI
+
+所有配置统一设置 `ExceptionHandling=false`、`RuntimeTypeInfo=false`、`_HAS_EXCEPTIONS=0` 和 `_HAS_STATIC_RTTI=0`。自有 C++ 代码禁用 `throw`、`try/catch`、`dynamic_cast` 和 `typeid`。可恢复错误通过返回值传递，C ABI 保留各入口约定的返回码和 `mcdrLastError`。
+
+编入 MCDR 的第三方源码和从源码构建的静态库必须使用相同设置。库有专用无异常分支时要显式启用，例如 nlohmann-json 的 `JSON_NOEXCEPTION=1`。NVIDIA NGX 由厂商以预编译静态库提供，内部保留异常符号；MCDR 调用侧仍须关闭异常和 RTTI。
+
 ## 改 native 时的三条硬约束
 
 1. `.cppm` 内声明的导出函数必须在**同一个模块单元**内定义（接口单元声明 + `module <名>;` 实现单元
@@ -84,3 +90,5 @@ RenderPipeline 只组装调度；业务按 `src/module/render/<domain>/` 与 `sr
 生产模块不内置假资源、自检用读写或故障注入；启动只做实际设备初始化和运行时能力确认。必要的 ABI、资源寿命或硬件行为探针使用独立验证程序，不为 getter 或已有分支重复增加测试。
 领域状态单一写者，跨模块只传版本化值/只读视图/图资源；禁止全局服务定位器、跨域可变 manager 和 SDK 类型进入公共契约。
 SM6.9/WG/CoopVec 优先使用，实际能力由模块和选定图声明；配置、资源寿命、历史、生成资产和诊断一起交付。
+
+原生自有着色器源码放在 `shaders/` 的 HLSL 文件，通过 `shaders/shaders.rc` 随 DLL 打包。C++ 只加载资源或转换外部输入，着色器模板和固定代码片段也放在着色器文件中。

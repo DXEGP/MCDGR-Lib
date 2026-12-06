@@ -14,7 +14,8 @@ namespace {
 
 thread_local std::string programsFailure;
 
-struct ContextProgramsIdentity {};
+struct ContextProgramsIdentity {
+};
 
 struct PreparedFramePrograms {
     void* context = nullptr;
@@ -32,38 +33,34 @@ struct PreparedFramePrograms {
 
 int recordProgramsFailure(int result) {
     switch (result) {
-    case MCDR_FRAME_PROGRAMS_SUCCESS:
-        programsFailure.clear();
-        break;
-    case MCDR_FRAME_PROGRAMS_INVALID_REQUEST:
-        programsFailure = "Invalid frame program generation, flags or candidate";
-        break;
-    case MCDR_FRAME_PROGRAMS_COMPILATION_FAILED:
-        programsFailure = "Frame program compilation failed";
-        break;
-    case MCDR_FRAME_PROGRAMS_BUSY:
-        programsFailure = "Frame programs require an idle command context";
-        break;
-    case MCDR_FRAME_PROGRAMS_STALE:
-        programsFailure = "Frame program candidate was superseded";
-        break;
-    case MCDR_FRAME_PROGRAMS_INVALID_CONTEXT:
-        programsFailure = "Frame program context is invalid";
-        break;
-    case MCDR_FRAME_PROGRAMS_SUBMISSION_UNKNOWN:
-        programsFailure = "Frame program context retains unknown GPU work";
-        break;
+        case MCDR_FRAME_PROGRAMS_SUCCESS: programsFailure.clear();
+            break;
+        case MCDR_FRAME_PROGRAMS_INVALID_REQUEST
+        : programsFailure = "Invalid frame program generation, flags or candidate";
+            break;
+        case MCDR_FRAME_PROGRAMS_COMPILATION_FAILED: programsFailure = "Frame program compilation failed";
+            break;
+        case MCDR_FRAME_PROGRAMS_BUSY: programsFailure = "Frame programs require an idle command context";
+            break;
+        case MCDR_FRAME_PROGRAMS_STALE: programsFailure = "Frame program candidate was superseded";
+            break;
+        case MCDR_FRAME_PROGRAMS_INVALID_CONTEXT: programsFailure = "Frame program context is invalid";
+            break;
+        case MCDR_FRAME_PROGRAMS_SUBMISSION_UNKNOWN
+        : programsFailure = "Frame program context retains unknown GPU work";
+            break;
     }
     return result;
 }
 
 int validateProgramBoundary(void* opaqueContext) {
-    const auto control = static_cast<CommandContextControlStatus>(validateCommandContextControl(opaqueContext));
+    const auto control = static_cast<CommandContextControlStatus>(
+        validateCommandContextControl(opaqueContext));
     switch (control) {
-    case CommandContextControlStatus::Invalid: return MCDR_FRAME_PROGRAMS_INVALID_CONTEXT;
-    case CommandContextControlStatus::Busy: return MCDR_FRAME_PROGRAMS_BUSY;
-    case CommandContextControlStatus::SubmissionUnknown: return MCDR_FRAME_PROGRAMS_SUBMISSION_UNKNOWN;
-    case CommandContextControlStatus::Ready: break;
+        case CommandContextControlStatus::Invalid: return MCDR_FRAME_PROGRAMS_INVALID_CONTEXT;
+        case CommandContextControlStatus::Busy: return MCDR_FRAME_PROGRAMS_BUSY;
+        case CommandContextControlStatus::SubmissionUnknown: return MCDR_FRAME_PROGRAMS_SUBMISSION_UNKNOWN;
+        case CommandContextControlStatus::Ready: break;
     }
     const auto* context = static_cast<const CommandContext*>(opaqueContext);
     return context->vanillaFrameState ? MCDR_FRAME_PROGRAMS_BUSY : MCDR_FRAME_PROGRAMS_SUCCESS;
@@ -119,7 +116,8 @@ int commitFramePrograms(void* opaqueContext, void* opaqueCandidate) {
 }
 
 void abortFramePrograms(void* opaqueCandidate) noexcept {
-    const std::unique_ptr<PreparedFramePrograms> candidate(static_cast<PreparedFramePrograms*>(opaqueCandidate));
+    const std::unique_ptr<PreparedFramePrograms> candidate(
+        static_cast<PreparedFramePrograms*>(opaqueCandidate));
 }
 
 }

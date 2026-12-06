@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <Filter Include="着色器" />
     <Filter Include="模块接口\render\vanilla" />
     <Filter Include="源文件\render\vanilla" />
     <Filter Include="模块接口">
@@ -146,6 +147,9 @@
     <ClCompile Include="src\backend\memory\d3d12_descriptor_allocator.cpp">
       <Filter>源文件\backend\memory</Filter>
     </ClCompile>
+    <ClCompile Include="src\diagnostics\d3d12_frame_calls.cpp">
+      <Filter>源文件\diagnostics</Filter>
+    </ClCompile>
     <ClCompile Include="src\diagnostics\d3d12_diagnostics.cpp">
       <Filter>源文件\diagnostics</Filter>
     </ClCompile>
@@ -257,6 +261,12 @@
     <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
     <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
     <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="Clang">
@@ -333,6 +343,9 @@
     <ClInclude Include="include\mcdr_abi.h">
       <Filter>头文件</Filter>
     </ClInclude>
+    <ClInclude Include="include\d3d12_frame_calls.h">
+      <Filter>头文件</Filter>
+    </ClInclude>
     <ClInclude Include="include\_d3d12_module_prelude.h">
       <Filter>头文件</Filter>
     </ClInclude>
@@ -360,5 +373,55 @@
     <ClInclude Include="src\render\vanilla\vanilla_pass_scheduler.h">
       <Filter>头文件</Filter>
     </ClInclude>
+  </ItemGroup>
+  <ItemGroup>
+    <ResourceCompile Include="shaders\shaders.rc">
+      <Filter>着色器</Filter>
+    </ResourceCompile>
+    <None Include="shaders\display_guides.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\xess_color.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\frameprep.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\frameprep_vrs.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\frameprep_exposure.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\blit_vs.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\blit_ps.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\blit_hdr_ps.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\sharpen_ps.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\smaa_edge_ps.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\smaa_weight_ps.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\smaa_weight_lut_ps.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\smaa_blend_ps.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\taa_ps.hlsl">
+      <Filter>着色器</Filter>
+    </None>
+    <None Include="shaders\ordinary_bindless.hlsli">
+      <Filter>着色器</Filter>
+    </None>
   </ItemGroup>
 </Project>

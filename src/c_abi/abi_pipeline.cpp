@@ -21,9 +21,9 @@ constexpr int32_t kMaxColorTargets = 8;
 constexpr int32_t kMaxInputElements = 64;
 constexpr int32_t kMaxPipelineBindings = 64;
 
-constexpr const char* kCreate = "mcdr_dx12CreateGraphicsPipeline";
+constexpr auto kCreate = "mcdr_dx12CreateGraphicsPipeline";
 
-using PipelinePtr = d3d12_mc::Dx12Pipeline;
+using PipelinePtr = Dx12Pipeline;
 
 }
 
@@ -33,7 +33,8 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipeline(const mcdr_pipeline_desc*
     return mcdr_dx12CreateGraphicsPipelineWithConstants(desc, 0);
 }
 
-PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(const mcdr_pipeline_desc* desc, int32_t byteSize) {
+PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(
+    const mcdr_pipeline_desc* desc, int32_t byteSize) {
     using mcdr::abi::failWithPtr;
     using mcdr::abi::setLastErrorf;
 
@@ -41,7 +42,7 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(const mcdr_p
         return failWithPtr<PipelinePtr>(kCreate, "descriptor is null");
     }
 
-    d3d12_mc::PipelineDesc d;
+    PipelineDesc d;
     if (byteSize < 0 || byteSize > 128 || byteSize % 4 != 0) {
         return failWithPtr<PipelinePtr>(kCreate, "invalid root constant size");
     }
@@ -77,7 +78,7 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(const mcdr_p
     d.colorTargets.resize(static_cast<size_t>(desc->colorCount));
     for (int32_t i = 0; i < desc->colorCount; ++i) {
         const mcdr_color_target_desc& src = desc->colorTargets[i];
-        d3d12_mc::PipelineDesc::ColorTarget& dst = d.colorTargets[static_cast<size_t>(i)];
+        PipelineDesc::ColorTarget& dst = d.colorTargets[static_cast<size_t>(i)];
         dst.format = src.format;
         dst.writeMask = src.writeMask;
         dst.blendEnabled = src.blendEnabled != 0;
@@ -110,7 +111,7 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(const mcdr_p
     d.inputElements.resize(static_cast<size_t>(desc->inputElementCount));
     for (int32_t i = 0; i < desc->inputElementCount; ++i) {
         const mcdr_input_element_desc& src = desc->inputElements[i];
-        d3d12_mc::PipelineDesc::InputElement& dst = d.inputElements[static_cast<size_t>(i)];
+        PipelineDesc::InputElement& dst = d.inputElements[static_cast<size_t>(i)];
         dst.location = src.location;
         dst.binding = src.binding;
         dst.format = src.format;
@@ -135,30 +136,27 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(const mcdr_p
         d.bindings[static_cast<size_t>(i)].reg = desc->bindings[i].reg;
     }
 
-    const auto r = d3d12_mc::createGraphicsPipeline(d);
+    const auto r = createGraphicsPipeline(d);
     if (!r) {
         return failWithPtr<PipelinePtr>(kCreate, r.error().message);
     }
     return static_cast<PipelinePtr*>(*r);
 }
 
-void MCDR_CALL mcdr_dx12DestroyPipeline(PipelinePtr* pipeline) { d3d12_mc::destroyPipeline(pipeline); }
+void MCDR_CALL mcdr_dx12DestroyPipeline(PipelinePtr* pipeline) { destroyPipeline(pipeline); }
 
-int32_t MCDR_CALL mcdr_dx12PushGraphicsConstants(mcdr_command_ctx* context, const void* data, int32_t byteSize) {
+int32_t MCDR_CALL mcdr_dx12PushGraphicsConstants(mcdr_command_ctx* context, const void* data,
+                                                 int32_t byteSize) {
     if (byteSize < 0 || byteSize > 128 || byteSize % 4 != 0) return -1;
-    auto result = d3d12_mc::pushGraphicsConstants(context, data, static_cast<uint32_t>(byteSize));
+    auto result = pushGraphicsConstants(context, data, static_cast<uint32_t>(byteSize));
     if (!result) return mcdr::abi::failResult("mcdr_dx12PushGraphicsConstants", result.error());
     return 1;
 }
 
 int32_t MCDR_CALL mcdr_dx12EnsureGraphicsState(mcdr_command_ctx* rawContext) {
-    auto* context = static_cast<d3d12_mc::CommandContext*>(rawContext);
-    if (!context || !context->listOpen || !context->currentPipeline) return -1;
-    if (context->cachedPso) return 1;
-    d3d12_mc::restoreDrawHeap(context);
-    auto result = d3d12_mc::setPipeline(context, context->currentPipeline, context->graphicsHasDepth);
+    const auto result = ensureGraphicsState(rawContext);
     if (!result) return mcdr::abi::failResult("mcdr_dx12EnsureGraphicsState", result.error());
-    return 2;
+    return *result ? 2 : 1;
 }
 
 }

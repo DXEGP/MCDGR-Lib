@@ -69,6 +69,7 @@ void abortFramePrograms(void* candidate) noexcept;
 std::string frameProgramsFailureText();
 
 enum class ResourceAccess : uint32_t { Read = 1, Write = 2, ReadWrite = 3, Uav = 4 };
+
 enum class ExternalResourceState : uint32_t { Tracked, Adopt, Unknown };
 
 struct PassResourceUse {
@@ -91,7 +92,8 @@ int markWorldReady(void* context, const void* identity, uint32_t byteCount);
 int markGuiReady(void* context, const void* identity, uint32_t byteCount);
 int publishPreparedFrame(void* context, const void* input, uint32_t byteCount);
 using PreparedAdapter = int (*)(void* context, const void* frame, const void* prepared, const void* request);
-int executePreparedReconstruction(void* context, const void* input, uint32_t byteCount, PreparedAdapter adapter);
+int executePreparedReconstruction(void* context, const void* input, uint32_t byteCount,
+                                  PreparedAdapter adapter);
 int prepareWorldOutput(void* context, const void* input, uint32_t byteCount);
 int executeWorldPost(void* context, const PassInput& input, PostAdapter adapter, void* payload);
 int executeDeclaredWorldPost(void* context, const PassInput& input,

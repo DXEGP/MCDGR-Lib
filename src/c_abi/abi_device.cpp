@@ -20,84 +20,86 @@ extern "C" {
 int32_t MCDR_CALL mcdr_dx12CreateDevice(char* buf, int32_t cap) {
     using mcdr::abi::writeString;
 
-    const auto r = d3d12_mc::ensureDevice();
+    const auto r = ensureDevice();
     if (!r) {
         return writeString("ERROR: " + r.error().message, buf, cap);
     }
 
-    d3d12_mc::DeviceContext& ctx = d3d12_mc::deviceContext();
+    DeviceContext& ctx = deviceContext();
     std::string result = ctx.adapterName.empty() ? "<unknown adapter>" : ctx.adapterName;
     result += " (";
-    result += d3d12_mc::featureLevelName(ctx.featureLevel);
+    result += featureLevelName(ctx.featureLevel);
     result += "; ";
-    result += d3d12_mc::capabilitiesText(ctx.caps);
+    result += capabilitiesText(ctx.caps);
     result += ")";
     return writeString(result, buf, cap);
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateTexture(int32_t usage, int32_t format, int32_t width, int32_t height,
                                               int32_t depthOrLayers, int32_t mipLevels) {
-    const auto r = d3d12_mc::createTexture(usage, format, width, height, depthOrLayers, mipLevels);
+    const auto r = createTexture(usage, format, width, height, depthOrLayers, mipLevels);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateTexture", r.error().message);
+        return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateTexture", r.error().message);
     }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
+    return static_cast<mcdr_object*>(*r);
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateBuffer(int32_t usage, int64_t size) {
-    const auto r = d3d12_mc::createBuffer(usage, size);
+    const auto r = createBuffer(usage, size);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateBuffer", r.error().message);
+        return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateBuffer", r.error().message);
     }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
+    return static_cast<mcdr_object*>(*r);
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateCpuInitializedVertexPage(int64_t size) {
     constexpr int vertexCopySourceDestination = 32 | 8 | 16;
-    const auto page = d3d12_mc::createBuffer(vertexCopySourceDestination, size, d3d12_mc::BufferPlacement::CpuInitializedVertex);
-    if (!page) return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateCpuInitializedVertexPage", page.error().message);
-    return static_cast<d3d12_mc::Dx12Object*>(*page);
+    const auto page = createBuffer(vertexCopySourceDestination, size, BufferPlacement::CpuInitializedVertex);
+    if (!page) return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateCpuInitializedVertexPage",
+                                                         page.error().message);
+    return static_cast<mcdr_object*>(*page);
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateSampler(int32_t addressU, int32_t addressV, int32_t minFilter,
                                               int32_t magFilter, int32_t maxAnisotropy, float maxLod) {
-    const auto r = d3d12_mc::createSampler(addressU, addressV, minFilter, magFilter, maxAnisotropy, maxLod);
+    const auto r = createSampler(addressU, addressV, minFilter, magFilter, maxAnisotropy, maxLod);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateSampler", r.error().message);
+        return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateSampler", r.error().message);
     }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
+    return static_cast<mcdr_object*>(*r);
 }
 
-mcdr_object* MCDR_CALL mcdr_dx12CreateSamplerWithMipBias(int32_t addressU, int32_t addressV, int32_t minFilter,
+mcdr_object* MCDR_CALL mcdr_dx12CreateSamplerWithMipBias(int32_t addressU, int32_t addressV,
+                                                         int32_t minFilter,
                                                          int32_t magFilter, int32_t maxAnisotropy,
                                                          float maxLod, float mipLodBias) {
-    const auto r = d3d12_mc::createSamplerWithMipBias(addressU, addressV, minFilter, magFilter, maxAnisotropy,
-                                                      maxLod, mipLodBias);
+    const auto r = createSamplerWithMipBias(addressU, addressV, minFilter, magFilter, maxAnisotropy,
+                                            maxLod, mipLodBias);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateSamplerWithMipBias",
-                                                            r.error().message);
+        return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateSamplerWithMipBias",
+                                                  r.error().message);
     }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
+    return static_cast<mcdr_object*>(*r);
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateTextureView(mcdr_object* texture, int32_t baseMipLevel,
                                                   int32_t mipLevels) {
     const auto r = d3d12_mc::createTextureView(texture, baseMipLevel, mipLevels);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateTextureView", r.error().message);
+        return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateTextureView", r.error().message);
     }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
+    return static_cast<mcdr_object*>(*r);
 }
 
 void MCDR_CALL mcdr_dx12DestroyResource(mcdr_object* object) { d3d12_mc::destroyObject(object); }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipeline(const void* dxil, int32_t dxilSize) {
-    const auto r = d3d12_mc::createComputePipeline(dxil, dxilSize);
+    const auto r = createComputePipeline(dxil, dxilSize);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateComputePipeline",
-                                                            r.error().message);
+        return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateComputePipeline",
+                                                  r.error().message);
     }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
+    return static_cast<mcdr_object*>(*r);
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipelineTexture3(const void* dxil, int32_t dxilSize) {
@@ -105,22 +107,23 @@ mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipelineTexture3(const void* dxil, 
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateComputePipelineShadingRate(const void* dxil, int32_t dxilSize) {
-    const auto r = d3d12_mc::createComputePipelineShadingRate(dxil, dxilSize);
+    const auto r = createComputePipelineShadingRate(dxil, dxilSize);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateComputePipelineShadingRate",
-                                                             r.error().message);
+        return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateComputePipelineShadingRate",
+                                                  r.error().message);
     }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
+    return static_cast<mcdr_object*>(*r);
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateShadingRateImage(int32_t width, int32_t height) {
-    const auto r = d3d12_mc::createShadingRateImage(width, height);
+    const auto r = createShadingRateImage(width, height);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::Dx12Object>("mcdr_dx12CreateShadingRateImage",
-                                                             r.error().message);
+        return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateShadingRateImage",
+                                                  r.error().message);
     }
-    return static_cast<d3d12_mc::Dx12Object*>(*r);
+    return static_cast<mcdr_object*>(*r);
 }
+
 void* MCDR_CALL mcdr_dx12MapBuffer(mcdr_object* buffer, int64_t offset, int64_t length, int32_t read,
                                    int32_t write, int64_t* outLength) {
     if (outLength) {
@@ -140,10 +143,11 @@ void* MCDR_CALL mcdr_dx12MapBuffer(mcdr_object* buffer, int64_t offset, int64_t 
 void MCDR_CALL mcdr_dx12UnmapBuffer(mcdr_object* buffer) { d3d12_mc::unmapBuffer(buffer); }
 
 int32_t MCDR_CALL mcdr_dx12EnumerateAdapters(char* buf, int32_t cap) {
-    return mcdr::abi::writeString(d3d12_mc::enumerateAdaptersJson(), buf, cap);
+    return mcdr::abi::writeString(enumerateAdaptersJson(), buf, cap);
 }
+
 int32_t MCDR_CALL mcdr_dx12GetAdapterInfo(char* buf, int32_t cap) {
-    const std::string json = d3d12_mc::adapterInfoJson();
+    const std::string json = adapterInfoJson();
     if (json.empty()) {
         return 0;
     }
@@ -154,25 +158,26 @@ int32_t MCDR_CALL mcdr_dx12GetAdapterInfo(char* buf, int32_t cap) {
     return static_cast<int32_t>(json.size());
 }
 
-uint64_t MCDR_CALL mcdr_dx12GetQueueHandle(void) { return static_cast<uint64_t>(d3d12_mc::getQueueHandle()); }
+uint64_t MCDR_CALL mcdr_dx12GetQueueHandle(void) { return getQueueHandle(); }
 
 uint64_t MCDR_CALL mcdr_dx12GetDeviceHandle(void) {
-    return static_cast<uint64_t>(d3d12_mc::getDeviceHandle());
+    return getDeviceHandle();
 }
 
-void MCDR_CALL mcdr_dx12DestroyDevice(void) { d3d12_mc::destroyDevice(); }
+void MCDR_CALL mcdr_dx12DestroyDevice(void) { destroyDevice(); }
+
 int32_t MCDR_CALL mcdr_dx12DestroyDeviceChecked(void) {
-    auto result = d3d12_mc::destroyDeviceChecked();
+    auto result = destroyDeviceChecked();
     if (!result) return mcdr::abi::failWith("mcdr_dx12DestroyDeviceChecked", result.error().message);
     return 1;
 }
 
 uint64_t MCDR_CALL mcdr_dx12CreateHiddenWindow(int32_t width, int32_t height) {
-    return static_cast<uint64_t>(d3d12_mc::createHiddenWindow(width, height));
+    return createHiddenWindow(width, height);
 }
 
 void MCDR_CALL mcdr_dx12DestroyHiddenWindow(uint64_t hwnd) {
-    d3d12_mc::destroyHiddenWindow(static_cast<uintptr_t>(hwnd));
+    destroyHiddenWindow(hwnd);
 }
 
 }

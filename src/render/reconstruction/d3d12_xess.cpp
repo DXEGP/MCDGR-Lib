@@ -18,43 +18,18 @@ module mcdr.d3d12.device;
 namespace d3d12_mc {
 namespace {
 
-constexpr const char* kXessDll = "libxess.dll";
+constexpr auto kXessDll = "libxess.dll";
 constexpr int kMaxSide = 8192;
-
-constexpr char kColorShader[] = R"hlsl(
-Texture2D<float4> sourceColor : register(t0);
-cbuffer Conversion : register(b0) { uint operation; };
-struct VertexOutput { float4 position : SV_Position; };
-VertexOutput ColorVertex(uint vertex : SV_VertexID) {
-    VertexOutput result;
-    result.position = float4(vertex == 2 ? 3.0 : -1.0, vertex == 1 ? 3.0 : -1.0, 0.0, 1.0);
-    return result;
-}
-float decodeChannel(float value) {
-    return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4);
-}
-float encodeChannel(float value) {
-    return value <= 0.0031308 ? value * 12.92 : 1.055 * pow(value, 1.0 / 2.4) - 0.055;
-}
-float4 ColorPixel(VertexOutput input) : SV_Target0 {
-    float4 color = sourceColor.Load(int3(uint2(input.position.xy), 0));
-    color = all(isfinite(color)) ? color : 0.0;
-    color.rgb = max(color.rgb, 0.0);
-    if (operation == 1) color.rgb = float3(decodeChannel(color.r), decodeChannel(color.g), decodeChannel(color.b));
-    if (operation == 2) color.rgb = float3(encodeChannel(color.r), encodeChannel(color.g), encodeChannel(color.b));
-    return color;
-}
-)hlsl";
 
 bool srgbFormat(DXGI_FORMAT format) {
     return format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-        format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+           format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
 }
 
 bool encodedColorFormat(DXGI_FORMAT format) {
     return srgbFormat(format) || format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-        format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM ||
-        format == DXGI_FORMAT_R10G10B10A2_UNORM;
+           format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+           format == DXGI_FORMAT_R10G10B10A2_UNORM;
 }
 
 struct ColorConversionPipeline {
@@ -69,6 +44,7 @@ struct ColorConversionSlot {
     Dx12Object* output = nullptr;
     ComPtr<ID3D12DescriptorHeap> descriptors;
     uint32_t inputWidth = 0, inputHeight = 0, outputWidth = 0, outputHeight = 0;
+
     ~ColorConversionSlot() {
         if (input) destroyObject(input);
         if (output) destroyObject(output);
@@ -91,10 +67,14 @@ bool createColorPipeline(ColorConversionPipeline& pipeline, DXGI_FORMAT format) 
     root.pParameters = parameters;
     ComPtr<ID3DBlob> serialized, diagnostic;
     if (FAILED(D3D12SerializeRootSignature(&root, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &diagnostic)) ||
-        FAILED(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(), IID_PPV_ARGS(&pipeline.root)))) return false;
+        FAILED(
+            device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                IID_PPV_ARGS(&pipeline.root))))
+        return false;
     std::vector<uint8_t> vertex, pixel;
-    if (!compileHlslToDxil(kColorShader, "ColorVertex", "vs_6_6", vertex) ||
-        !compileHlslToDxil(kColorShader, "ColorPixel", "ps_6_6", pixel)) return false;
+    if (!compileHlslResource(L"XESS_COLOR", "ColorVertex", "vs_6_6", vertex) ||
+        !compileHlslResource(L"XESS_COLOR", "ColorPixel", "ps_6_6", pixel))
+        return false;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC description{};
     description.pRootSignature = pipeline.root.Get();
     description.VS = {vertex.data(), vertex.size()};
@@ -122,25 +102,30 @@ bool createColorPipeline(ColorConversionPipeline& pipeline, DXGI_FORMAT format) 
     description.NumRenderTargets = 1;
     description.SampleDesc.Count = 1;
     description.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    if (FAILED(device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&pipeline.decode)))) return false;
+    if (FAILED(device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&pipeline.decode)))) return
+        false;
     description.RTVFormats[0] = format;
-    if (FAILED(device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&pipeline.encode)))) return false;
+    if (FAILED(device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&pipeline.encode)))) return
+        false;
     pipeline.outputFormat = format;
     return true;
 }
 
-bool initializeColorSlot(ColorConversionSlot& slot, uint32_t width, uint32_t height, uint32_t displayWidth, uint32_t displayHeight) {
+bool initializeColorSlot(ColorConversionSlot& slot, uint32_t width, uint32_t height, uint32_t displayWidth,
+                         uint32_t displayHeight) {
     auto input = createTexture(4 | 8 | 32, 43, static_cast<int>(width), static_cast<int>(height), 1, 1);
     if (!input) return false;
     slot.input = static_cast<Dx12Object*>(*input);
-    auto output = createTexture(4 | 8 | 32, 43, static_cast<int>(displayWidth), static_cast<int>(displayHeight), 1, 1);
+    auto output = createTexture(4 | 8 | 32, 43, static_cast<int>(displayWidth),
+                                static_cast<int>(displayHeight), 1, 1);
     if (!output) return false;
     slot.output = static_cast<Dx12Object*>(*output);
     D3D12_DESCRIPTOR_HEAP_DESC description{};
     description.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     description.NumDescriptors = 2;
     description.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(deviceContext().device->CreateDescriptorHeap(&description, IID_PPV_ARGS(&slot.descriptors)))) return false;
+    if (FAILED(deviceContext().device->CreateDescriptorHeap(&description, IID_PPV_ARGS(&slot.descriptors))))
+        return false;
     slot.inputWidth = width;
     slot.inputHeight = height;
     slot.outputWidth = displayWidth;
@@ -149,14 +134,15 @@ bool initializeColorSlot(ColorConversionSlot& slot, uint32_t width, uint32_t hei
 }
 
 bool convertColor(CommandContext* context, ColorConversionPipeline& pipeline, ColorConversionSlot& slot,
-    Dx12Object* source, Dx12Object* target, UINT index, uint32_t operation) {
+                  Dx12Object* source, Dx12Object* target, UINT index, uint32_t operation) {
     auto targetRtv = acquireTextureRtv(context, target);
     if (!targetRtv) return false;
     retainObjectForRecording(context, source);
     retainObjectForRecording(context, target);
     transitionTextureTo(context, source, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     transitionTextureTo(context, target, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    const UINT increment = deviceContext().device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const UINT increment = deviceContext().device->GetDescriptorHandleIncrementSize(
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     auto cpu = slot.descriptors->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += static_cast<SIZE_T>(index) * increment;
     auto gpu = slot.descriptors->GetGPUDescriptorHandleForHeapStart();
@@ -174,7 +160,8 @@ bool convertColor(CommandContext* context, ColorConversionPipeline& pipeline, Co
     context->commandList->SetGraphicsRootDescriptorTable(0, gpu);
     context->commandList->SetGraphicsRoot32BitConstant(1, operation, 0);
     const auto description = target->resource->GetDesc();
-    D3D12_VIEWPORT viewport{0, 0, static_cast<float>(description.Width), static_cast<float>(description.Height), 0, 1};
+    D3D12_VIEWPORT viewport{0, 0, static_cast<float>(description.Width),
+                            static_cast<float>(description.Height), 0, 1};
     D3D12_RECT scissor{0, 0, static_cast<LONG>(description.Width), static_cast<LONG>(description.Height)};
     context->commandList->RSSetViewports(1, &viewport);
     context->commandList->RSSetScissorRects(1, &scissor);
@@ -187,10 +174,11 @@ bool convertColor(CommandContext* context, ColorConversionPipeline& pipeline, Co
 std::wstring selfDirectory() {
     HMODULE self = nullptr;
     wchar_t path[MAX_PATH] = {};
-    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)), &self) == FALSE ||
-        self == nullptr || ::GetModuleFileNameW(self, path, MAX_PATH) == 0) {
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)),
+                           &self) == FALSE ||
+        self == nullptr || GetModuleFileNameW(self, path, MAX_PATH) == 0) {
         return {};
     }
     std::wstring dir(path);
@@ -246,15 +234,15 @@ bool loadLocked(XessRuntime& rt) {
         candidate += L"\\";
         candidate += std::wstring(kXessDll, kXessDll + std::strlen(kXessDll));
     }
-    HMODULE module = candidate.empty() ? nullptr : ::LoadLibraryW(candidate.c_str());
+    HMODULE module = candidate.empty() ? nullptr : LoadLibraryW(candidate.c_str());
     if (module == nullptr) {
-        module = ::LoadLibraryA(kXessDll);
+        module = LoadLibraryA(kXessDll);
     }
     if (module == nullptr) {
         rt.problem = "cannot load ";
         rt.problem += kXessDll;
         rt.problem += " (win32 error ";
-        rt.problem += std::to_string(static_cast<int>(::GetLastError()));
+        rt.problem += std::to_string(static_cast<int>(GetLastError()));
         rt.problem += ")";
         return false;
     }
@@ -262,24 +250,24 @@ bool loadLocked(XessRuntime& rt) {
     XessApi api{};
     api.module = module;
     api.createContext = reinterpret_cast<decltype(api.createContext)>(
-        ::GetProcAddress(module, "xessD3D12CreateContext"));
-    api.init = reinterpret_cast<decltype(api.init)>(::GetProcAddress(module, "xessD3D12Init"));
+        GetProcAddress(module, "xessD3D12CreateContext"));
+    api.init = reinterpret_cast<decltype(api.init)>(GetProcAddress(module, "xessD3D12Init"));
     api.execute = reinterpret_cast<decltype(api.execute)>(
-        ::GetProcAddress(module, "xessD3D12Execute"));
+        GetProcAddress(module, "xessD3D12Execute"));
     api.setExposureMultiplier = reinterpret_cast<decltype(api.setExposureMultiplier)>(
-        ::GetProcAddress(module, "xessSetExposureMultiplier"));
+        GetProcAddress(module, "xessSetExposureMultiplier"));
     api.destroy = reinterpret_cast<decltype(api.destroy)>(
-        ::GetProcAddress(module, "xessDestroyContext"));
+        GetProcAddress(module, "xessDestroyContext"));
     api.getVersion = reinterpret_cast<decltype(api.getVersion)>(
-        ::GetProcAddress(module, "xessGetVersion"));
+        GetProcAddress(module, "xessGetVersion"));
     api.getOptimalInputResolution = reinterpret_cast<decltype(api.getOptimalInputResolution)>(
-        ::GetProcAddress(module, "xessGetOptimalInputResolution"));
+        GetProcAddress(module, "xessGetOptimalInputResolution"));
     api.buildPipelines = reinterpret_cast<decltype(api.buildPipelines)>(
-        ::GetProcAddress(module, "xessD3D12BuildPipelines"));
+        GetProcAddress(module, "xessD3D12BuildPipelines"));
     api.isOptimalDriver = reinterpret_cast<decltype(api.isOptimalDriver)>(
-        ::GetProcAddress(module, "xessIsOptimalDriver"));
+        GetProcAddress(module, "xessIsOptimalDriver"));
     api.getProperties = reinterpret_cast<decltype(api.getProperties)>(
-        ::GetProcAddress(module, "xessGetProperties"));
+        GetProcAddress(module, "xessGetProperties"));
 
     if (!api.ready()) {
         rt.problem = "xess entry points missing in ";
@@ -395,12 +383,25 @@ public:
         Dx12Object* output = asObject(dispatch.pColorOutput);
         Dx12Object* mask = asObject(dispatch.pReactiveMask);
         Dx12Object* exposure = asObject(dispatch.pExposure);
-        if (color == nullptr) { problem_ = "missing color input"; return false; }
-        if (depth == nullptr) { problem_ = "missing depth"; return false; }
-        if (motion == nullptr) { problem_ = "missing motion vectors"; return false; }
-        if (output == nullptr) { problem_ = "missing color output"; return false; }
+        if (color == nullptr) {
+            problem_ = "missing color input";
+            return false;
+        }
+        if (depth == nullptr) {
+            problem_ = "missing depth";
+            return false;
+        }
+        if (motion == nullptr) {
+            problem_ = "missing motion vectors";
+            return false;
+        }
+        if (output == nullptr) {
+            problem_ = "missing color output";
+            return false;
+        }
         if (exposure != nullptr && (!exposure->resource || exposure->dxgiFormat != DXGI_FORMAT_R32_FLOAT ||
-            exposure->resource->GetDesc().Width != 1 || exposure->resource->GetDesc().Height != 1)) {
+                                    exposure->resource->GetDesc().Width != 1 || exposure->resource->GetDesc().
+                                    Height != 1)) {
             problem_ = "incompatible exposure texture";
             return false;
         }
@@ -411,7 +412,7 @@ public:
         }
         const bool convertLdr = encodedColorFormat(color->dxgiFormat);
         if (convertLdr && (!encodedColorFormat(output->dxgiFormat) || dispatch.hdrInput != 0 ||
-            (dispatch.preExposure != 0.0f && dispatch.preExposure != 1.0f))) {
+                           (dispatch.preExposure != 0.0f && dispatch.preExposure != 1.0f))) {
             problem_ = "encoded LDR color requires encoded output and unity preExposure";
             return false;
         }
@@ -474,7 +475,10 @@ public:
         Dx12Object* sdkOutput = output;
         if (convertLdr) {
             for (const auto& candidate : colorPipelines_) {
-                if (candidate->outputFormat == output->dxgiFormat) { conversionPipeline = candidate; break; }
+                if (candidate->outputFormat == output->dxgiFormat) {
+                    conversionPipeline = candidate;
+                    break;
+                }
             }
             if (!conversionPipeline) {
                 conversionPipeline = std::make_shared<ColorConversionPipeline>();
@@ -487,17 +491,20 @@ public:
             for (const auto& candidate : colorSlots_) {
                 if (candidate.use_count() == 1 && candidate->inputWidth == static_cast<uint32_t>(renderW_) &&
                     candidate->inputHeight == static_cast<uint32_t>(renderH_) &&
-                    candidate->outputWidth == static_cast<uint32_t>(displayW_) && candidate->outputHeight == static_cast<uint32_t>(displayH_)) {
+                    candidate->outputWidth == static_cast<uint32_t>(displayW_) && candidate->outputHeight ==
+                    static_cast<uint32_t>(displayH_)) {
                     conversion = candidate;
                     break;
                 }
             }
             if (!conversion) {
-                colorSlots_.erase(std::remove_if(colorSlots_.begin(), colorSlots_.end(),
-                    [](const auto& candidate) { return candidate.use_count() == 1; }), colorSlots_.end());
+                std::erase_if(colorSlots_,
+                              [](const auto& candidate) { return candidate.use_count() == 1; });
                 conversion = std::make_shared<ColorConversionSlot>();
-                if (!initializeColorSlot(*conversion, static_cast<uint32_t>(renderW_), static_cast<uint32_t>(renderH_),
-                    static_cast<uint32_t>(displayW_), static_cast<uint32_t>(displayH_))) {
+                if (!initializeColorSlot(*conversion, static_cast<uint32_t>(renderW_),
+                                         static_cast<uint32_t>(renderH_),
+                                         static_cast<uint32_t>(displayW_),
+                                         static_cast<uint32_t>(displayH_))) {
                     problem_ = "XeSS linear color resource creation failed";
                     return false;
                 }
@@ -505,7 +512,7 @@ public:
             }
             contextPin(ctx, conversionPipeline, conversion);
             if (!convertColor(ctx, *conversionPipeline, *conversion, color, conversion->input, 0,
-                srgbFormat(color->dxgiFormat) ? 0u : 1u)) {
+                              srgbFormat(color->dxgiFormat) ? 0u : 1u)) {
                 problem_ = "XeSS input linearization failed";
                 restoreDrawHeap(ctx);
                 return false;
@@ -542,7 +549,10 @@ public:
 
         const xess_result_t rc = runtime().api.execute(handle_, ctx->commandList, &params);
         if (rc == XESS_RESULT_SUCCESS && conversion && !convertColor(ctx, *conversionPipeline, *conversion,
-            sdkOutput, output, 1, srgbFormat(output->dxgiFormat) ? 0u : 2u)) {
+                                                                     sdkOutput, output, 1,
+                                                                     srgbFormat(output->dxgiFormat)
+                                                                         ? 0u
+                                                                         : 2u)) {
             problem_ = "XeSS output encoding failed";
             transitionTextureTo(ctx, output, D3D12_RESOURCE_STATE_RENDER_TARGET);
             restoreDrawHeap(ctx);
@@ -552,7 +562,7 @@ public:
         restoreDrawHeap(ctx);
         if (rc != XESS_RESULT_SUCCESS) {
             problem_ = "xessD3D12Execute failed rc=";
-            problem_ += std::to_string(static_cast<int>(rc));
+            problem_ += std::to_string(rc);
             if (!logged_) {
                 dbgLogWarn("XeSS execute failed: %s", problem_.c_str());
                 logged_ = true;
@@ -573,7 +583,7 @@ public:
 
 private:
     void contextPin(CommandContext* context, const std::shared_ptr<ColorConversionPipeline>& pipeline,
-        const std::shared_ptr<ColorConversionSlot>& slot) {
+                    const std::shared_ptr<ColorConversionSlot>& slot) {
         context->recordingLeases[context->currentListSlot].push_back(pipeline);
         context->recordingLeases[context->currentListSlot].push_back(slot);
         retainObjectForRecording(context, slot->input);
@@ -638,6 +648,7 @@ private:
         }
         return best;
     }
+
     bool ensureContext(CommandContext* ctx) {
         std::string why;
         if (!isAvailable(why)) {
@@ -679,7 +690,7 @@ private:
         if (createRc != XESS_RESULT_SUCCESS || handle_ == nullptr) {
             handle_ = nullptr;
             problem_ = "xessD3D12CreateContext failed rc=";
-            problem_ += std::to_string(static_cast<int>(createRc));
+            problem_ += std::to_string(createRc);
             if (!logged_) {
                 dbgLogWarn("XeSS context creation failed: %s", problem_.c_str());
                 logged_ = true;
@@ -725,7 +736,7 @@ private:
         if (initRc != XESS_RESULT_SUCCESS) {
             destroyContext();
             problem_ = "xessD3D12Init failed rc=";
-            problem_ += std::to_string(static_cast<int>(initRc));
+            problem_ += std::to_string(initRc);
             if (!logged_) {
                 dbgLogWarn("XeSS init failed: %s (render=%dx%d display=%dx%d quality=%d)",
                            problem_.c_str(), renderW_, renderH_, displayW_,
@@ -770,7 +781,7 @@ private:
         if (runtime().api.getProperties(handle_, &outputResolution, &props) != XESS_RESULT_SUCCESS) {
             return;
         }
-        const uint64_t kAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        constexpr uint64_t kAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
         auto alignUp = [](uint64_t v) { return (v + kAlign - 1) & ~(kAlign - 1); };
         D3D12_HEAP_DESC desc{};
         desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -781,7 +792,9 @@ private:
 
         ComPtr<ID3D12Heap> bufferHeap;
         desc.SizeInBytes = alignUp(props.tempBufferHeapSize);
-        HRESULT hr = desc.SizeInBytes > 0 ? device_->CreateHeap(&desc, IID_PPV_ARGS(&bufferHeap)) : E_INVALIDARG;
+        HRESULT hr = desc.SizeInBytes > 0
+                         ? device_->CreateHeap(&desc, IID_PPV_ARGS(&bufferHeap))
+                         : E_INVALIDARG;
         if (FAILED(hr)) {
             warnHeapOnce("temp buffer", hr, props.tempBufferHeapSize);
             return;

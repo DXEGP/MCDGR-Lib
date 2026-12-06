@@ -49,10 +49,12 @@ public:
     void setRootSignature(ID3D12RootSignature* rootSignature);
     void setPipelineState(ID3D12PipelineState* pso);
     void setCorrectedStride(int slot, UINT stride);
+
     UINT correctedStride(int slot) const {
         const auto stride = m_correctedStrides.find(slot);
         return stride == m_correctedStrides.end() ? 0u : stride->second;
     }
+
     void setDescriptorTable(UINT slot, D3D12_GPU_DESCRIPTOR_HANDLE handle);
     void setRootConstantBufferView(UINT rootIndex, D3D12_GPU_VIRTUAL_ADDRESS address);
     void setVertexBuffers(UINT startSlot, UINT count, const D3D12_VERTEX_BUFFER_VIEW* views);
@@ -72,6 +74,7 @@ public:
         UINT64 vertexCount = 0;
         UINT64 descriptorUpdates = 0;
     };
+
     Stats stats() const { return m_stats; }
     void resetStats() { m_stats = Stats{}; }
 
@@ -135,8 +138,8 @@ D3D12_PRIMITIVE_TOPOLOGY bundlePrimitiveTopology(int ordinal) {
 }
 
 mcdr::Result<void> BundleRecorder::init(ID3D12Device* device, ID3D12DescriptorHeap* heap, UINT workerId,
-                                       ID3D12CommandSignature* cmdSigIndexed,
-                                       ID3D12CommandSignature* cmdSigNonIndexed) {
+                                        ID3D12CommandSignature* cmdSigIndexed,
+                                        ID3D12CommandSignature* cmdSigNonIndexed) {
     if (!device) return mcdr::err("BundleRecorder::init", "device is null");
 
     m_device = device;
@@ -289,7 +292,8 @@ bool BundleRecorder::drawIndirect(ID3D12Resource* commands, UINT64 offset, UINT 
     return true;
 }
 
-mcdr::Result<void> BundleRecorderPool::init(ID3D12Device* device, ID3D12DescriptorHeap* heap, UINT workerCount,
+mcdr::Result<void> BundleRecorderPool::init(ID3D12Device* device, ID3D12DescriptorHeap* heap,
+                                            UINT workerCount,
                                             ID3D12CommandSignature* cmdSigIndexed,
                                             ID3D12CommandSignature* cmdSigNonIndexed) {
     if (!device || workerCount == 0)
@@ -302,7 +306,7 @@ mcdr::Result<void> BundleRecorderPool::init(ID3D12Device* device, ID3D12Descript
         if (!r) {
             shutdown();
             return mcdr::err("BundleRecorderPool::init", "BundleRecorder::init failed for worker " +
-                                                             std::to_string(i) + ": " + r.error().message);
+                                                         std::to_string(i) + ": " + r.error().message);
         }
         m_recorders.push_back(std::move(rec));
     }

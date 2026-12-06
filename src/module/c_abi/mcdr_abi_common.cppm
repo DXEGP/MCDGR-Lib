@@ -23,30 +23,29 @@ int32_t failWith(const char* what, const std::string& err);
 void failVoid(const char* what, const std::string& err);
 
 template <typename T>
-inline T* failWithPtr(const char* what, const std::string& err) {
+T* failWithPtr(const char* what, const std::string& err) {
     failVoid(what, err);
     return nullptr;
 }
 
-inline int32_t failResult(const char* what, const mcdr::Error& e) {
-    return failWith(what, mcdr::describe(e));
+inline int32_t failResult(const char* what, const Error& e) {
+    return failWith(what, describe(e));
 }
 
 template <typename T>
-inline T* failResultPtr(const char* what, const mcdr::Error& e) {
-    return failWithPtr<T>(what, mcdr::describe(e));
+T* failResultPtr(const char* what, const Error& e) {
+    return failWithPtr<T>(what, describe(e));
 }
 
 template <typename T>
-inline T* fromHandle(uint64_t h) {
-    return reinterpret_cast<T*>(static_cast<uintptr_t>(h));
+T* fromHandle(uint64_t h) {
+    return reinterpret_cast<T*>(h);
 }
 
 template <typename T>
-inline uint64_t toHandle(const T* p) {
-    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+uint64_t toHandle(const T* p) {
+    return reinterpret_cast<uintptr_t>(p);
 }
 
 int32_t writeString(const std::string& s, char* buf, int32_t cap);
 }
-

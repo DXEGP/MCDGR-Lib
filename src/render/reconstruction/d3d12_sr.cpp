@@ -19,14 +19,10 @@ namespace {
 
 SrBackendId toId(int32_t backendId) {
     switch (backendId) {
-        case MCDR_SR_BACKEND_DLSS:
-            return SrBackendId::Dlss;
-        case MCDR_SR_BACKEND_FSR:
-            return SrBackendId::Fsr;
-        case MCDR_SR_BACKEND_XESS:
-            return SrBackendId::XeSS;
-        default:
-            return SrBackendId::None;
+        case MCDR_SR_BACKEND_DLSS: return SrBackendId::Dlss;
+        case MCDR_SR_BACKEND_FSR: return SrBackendId::Fsr;
+        case MCDR_SR_BACKEND_XESS: return SrBackendId::XeSS;
+        default: return SrBackendId::None;
     }
 }
 
@@ -37,14 +33,10 @@ bool validBackend(int32_t backendId) {
 
 const char* nameOf(int32_t backendId) {
     switch (backendId) {
-        case MCDR_SR_BACKEND_DLSS:
-            return "dlss";
-        case MCDR_SR_BACKEND_FSR:
-            return "fsr";
-        case MCDR_SR_BACKEND_XESS:
-            return "xess";
-        default:
-            return "none";
+        case MCDR_SR_BACKEND_DLSS: return "dlss";
+        case MCDR_SR_BACKEND_FSR: return "fsr";
+        case MCDR_SR_BACKEND_XESS: return "xess";
+        default: return "none";
     }
 }
 
@@ -64,7 +56,7 @@ void copyNote(char* dst, size_t cap, const char* src) {
 
 void fillDlssCaps(mcdr_sr_caps& out) {
     char buf[192] = {};
-    const bool up = queryDlss(buf, static_cast<int>(sizeof(buf))) == 1;
+    const bool up = queryDlss(buf, sizeof(buf)) == 1;
     out.available = up ? 1 : 0;
     out.coupledDenoise = 0;
     out.needsExposure = 0;
@@ -171,7 +163,7 @@ public:
         mDisplayWidth = seed.displayWidth;
         mDisplayHeight = seed.displayHeight;
         char buf[192] = {};
-        if (queryDlss(buf, static_cast<int>(sizeof(buf))) != 1) {
+        if (queryDlss(buf, sizeof(buf)) != 1) {
             gSrNote = buf[0] != '\0' ? buf : "dlss unavailable";
             return false;
         }
@@ -202,14 +194,10 @@ private:
 
 std::unique_ptr<IUpscaleProvider> makeProvider(SrBackendId id) {
     switch (id) {
-        case SrBackendId::Dlss:
-            return std::make_unique<DlssSrProvider>();
-        case SrBackendId::Fsr:
-            return makeFsrProvider();
-        case SrBackendId::XeSS:
-            return makeXessProvider();
-        default:
-            return nullptr;
+        case SrBackendId::Dlss: return std::make_unique<DlssSrProvider>();
+        case SrBackendId::Fsr: return makeFsrProvider();
+        case SrBackendId::XeSS: return makeXessProvider();
+        default: return nullptr;
     }
 }
 
@@ -263,8 +251,9 @@ bool retirePreparedSrProvider(PreparedSrProvider& prepared) {
     if (prepared.creationContext != nullptr) {
         if (prepared.creationContext->submissionFailed.load() ||
             (prepared.creationFence > 0 &&
-                !waitForFenceValue(prepared.creationContext, prepared.creationFence,
-                    5'000'000'000ULL).has_value())) return false;
+             !waitForFenceValue(prepared.creationContext, prepared.creationFence,
+                                5'000'000'000ULL).has_value()))
+            return false;
         destroyCommandEncoder(prepared.creationContext);
         prepared.creationContext = nullptr;
     }
@@ -280,7 +269,7 @@ bool retirePreparedSrProvider(PreparedSrProvider& prepared) {
 }
 
 int32_t abandonPreparedSrProvider(std::unique_ptr<PreparedSrProvider> prepared,
-    int32_t result, uint64_t* token) {
+                                  int32_t result, uint64_t* token) {
     prepared->abandoned = true;
     if (!retirePreparedSrProvider(*prepared)) {
         *token = prepared->token;
@@ -321,24 +310,18 @@ int32_t srActiveBackend(void) { return gSrActive; }
 void srFillCaps(int32_t backendId, mcdr_sr_caps& out) {
     out = mcdr_sr_caps{};
     out.backend = backendId;
-    switch (static_cast<int>(backendId)) {
-        case MCDR_SR_BACKEND_NONE:
-            out.available = 1;
+    switch (backendId) {
+        case MCDR_SR_BACKEND_NONE: out.available = 1;
             out.nativeAA = 1;
             copyNote(out.note, sizeof(out.note), "off");
             return;
-        case MCDR_SR_BACKEND_DLSS:
-            fillDlssCaps(out);
+        case MCDR_SR_BACKEND_DLSS: fillDlssCaps(out);
             return;
-        case MCDR_SR_BACKEND_FSR:
-            fillFsrCaps(out);
+        case MCDR_SR_BACKEND_FSR: fillFsrCaps(out);
             return;
-        case MCDR_SR_BACKEND_XESS:
-            fillXessCaps(out);
+        case MCDR_SR_BACKEND_XESS: fillXessCaps(out);
             return;
-        default:
-            copyNote(out.note, sizeof(out.note), "unknown backend id");
-            return;
+        default: copyNote(out.note, sizeof(out.note), "unknown backend id");
     }
 }
 
@@ -388,7 +371,7 @@ int32_t srResizeProvider(CommandContext* ctx, int32_t renderWidth, int32_t rende
 }
 
 int32_t srPrepareProvider(CommandContext* ctx, const mcdr_sr_dispatch& description,
-    int32_t dlssQuality, int32_t dlssPreset, uint64_t* token) {
+                          int32_t dlssQuality, int32_t dlssPreset, uint64_t* token) {
     if (token == nullptr) return MCDR_SR_PREPARE_INVALID_ARGUMENT;
     *token = 0;
     for (auto retired = gRetiredDlssPreparations.begin(); retired != gRetiredDlssPreparations.end();) {
@@ -443,8 +426,8 @@ int32_t srPrepareProvider(CommandContext* ctx, const mcdr_sr_dispatch& descripti
         uint32_t resourceIndex = 0;
         bool validResources = true;
         for (mcdr_object** field : {&input.pInColor, &input.pInDepth,
-            &input.pInMotionVectors, &input.pInOutput, &input.pInExposure}) {
-            auto* object = static_cast<Dx12Object*>(*field);
+                                    &input.pInMotionVectors, &input.pInOutput, &input.pInExposure}) {
+            auto* object = *field;
             if (object == nullptr && field == &input.pInExposure) continue;
             if (object == nullptr || object->resource == nullptr) {
                 validResources = false;
@@ -462,9 +445,12 @@ int32_t srPrepareProvider(CommandContext* ctx, const mcdr_sr_dispatch& descripti
             *field = reinterpret_cast<mcdr_object*>(object->resource.Get());
             ++resourceIndex;
         }
-        const int32_t created = validResources ? mcdr_dlss_prepare_sr(
-            candidate->creationContext->commandList, &input, description.pCamera, dlssQuality, dlssPreset,
-            resourceStates, &candidate->dlssCandidate) : MCDR_SR_PREPARE_INVALID_ARGUMENT;
+        const int32_t created = validResources
+                                    ? mcdr_dlss_prepare_sr(
+                                        candidate->creationContext->commandList, &input, description.pCamera,
+                                        dlssQuality, dlssPreset,
+                                        resourceStates, &candidate->dlssCandidate)
+                                    : MCDR_SR_PREPARE_INVALID_ARGUMENT;
         const auto ended = endCommandList(candidate->creationContext);
         if (!ended) {
             gSrNote = "DLSS preparation command list close failed";
@@ -474,7 +460,8 @@ int32_t srPrepareProvider(CommandContext* ctx, const mcdr_sr_dispatch& descripti
         if (submitted) candidate->creationFence = *submitted;
         if (!submitted || candidate->creationContext->submissionFailed.load() ||
             (candidate->creationFence > 0 && !waitForFenceValue(candidate->creationContext,
-                candidate->creationFence, 5'000'000'000ULL).has_value())) {
+                                                                candidate->creationFence,
+                                                                5'000'000'000ULL).has_value())) {
             candidate->abandoned = true;
             *token = candidate->token;
             gPreparedSrProvider = std::move(candidate);
@@ -486,8 +473,8 @@ int32_t srPrepareProvider(CommandContext* ctx, const mcdr_sr_dispatch& descripti
         candidate->completedQueueSubmission = currentQueueFenceValue();
         if (created != MCDR_SR_PREPARE_READY) {
             gSrNote = created == MCDR_SR_PREPARE_NOT_READY
-                ? "DLSS preparation is waiting for real frame inputs or a free viewport"
-                : "DLSS SDK rejected feature preparation; applied feature remains retained";
+                          ? "DLSS preparation is waiting for real frame inputs or a free viewport"
+                          : "DLSS SDK rejected feature preparation; applied feature remains retained";
             return abandonPreparedSrProvider(std::move(candidate), created, token);
         }
     }
@@ -559,7 +546,7 @@ int32_t srEvaluateFrame(CommandContext* ctx, const mcdr_sr_dispatch& desc) {
         gSrNote = "srEvaluateFrame: command list is not open";
         return -1;
     }
-    int32_t backendId = static_cast<int32_t>(desc.backend);
+    int32_t backendId = desc.backend;
     if (backendId == MCDR_SR_BACKEND_NONE) {
         backendId = gSrPicked;
     }
@@ -616,10 +603,8 @@ int32_t srJitterPhaseCount(int32_t backendId, int32_t renderWidth, int32_t displ
         return 0;
     }
     switch (toId(backendId)) {
-        case SrBackendId::None:
-            return 0;
-        case SrBackendId::Dlss:
-            return 8;
+        case SrBackendId::None: return 0;
+        case SrBackendId::Dlss: return 8;
         case SrBackendId::Fsr: {
             if (renderWidth <= 0 || displayWidth <= 0) {
                 return 8;
@@ -630,8 +615,7 @@ int32_t srJitterPhaseCount(int32_t backendId, int32_t renderWidth, int32_t displ
             if (count > 256) count = 256;
             return static_cast<int32_t>(count);
         }
-        case SrBackendId::XeSS:
-            return 8;
+        case SrBackendId::XeSS: return 8;
     }
     return 0;
 }

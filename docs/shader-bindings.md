@@ -3,6 +3,8 @@
 当前原版 GLSL 由 JVM 的 naga 转换器生成 HLSL 与 manifest，native 使用 DXC 创建 DXIL 和 PSO。
 `mcdr_pipeline_desc` 的资源寄存器与 JVM 最终绑定表下标一致；native 不重新解释 GLSL 资源名。
 
+原生内置着色器和普通图形 bindless 前置声明放在 `shaders/`，由 `shaders/shaders.rc` 编入 `MCDR.dll`。DXC 从 DLL 资源取得源码。
+
 ## Buffer SRV
 
 `mcdr_binding_slot` 的 `type=2` 表示 buffer SRV，`texelFormat` 为原版 GpuFormat ordinal，或 `-1` 表示 RAW。

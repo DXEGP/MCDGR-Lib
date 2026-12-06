@@ -35,7 +35,7 @@ MainCommandExecutor* commandExecutor(mcdr_executor* handle) {
 
 void logFail(const char* what) {
     char line[1024];
-    const int n = d3d12_mc::formatLogPrefix(line, sizeof(line), "ERROR", "dx12");
+    const int n = formatLogPrefix(line, sizeof(line), "ERROR", "dx12");
     if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
         std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n), "%s failed", what);
         std::fprintf(stderr, "%s\n", line);
@@ -47,7 +47,7 @@ void logFail(const char* what) {
 
 void logAlignmentFail(const char* what, long long offset) {
     char line[1024];
-    const int n = d3d12_mc::formatLogPrefix(line, sizeof(line), "ERROR", "dx12");
+    const int n = formatLogPrefix(line, sizeof(line), "ERROR", "dx12");
     if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
         std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n),
                       "%s: CBV is not 256-byte aligned (buffer offset=%lld)", what, offset);
@@ -222,7 +222,7 @@ int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, in
         }
 
         r->drawIndexedInstanced(static_cast<UINT>(draws[i].indexCount), 1,
-                                static_cast<UINT>(draws[i].firstIndex), static_cast<INT>(draws[i].baseVertex),
+                                static_cast<UINT>(draws[i].firstIndex), draws[i].baseVertex,
                                 0);
     }
     return 1;
@@ -261,7 +261,7 @@ mcdr_desc_alloc* MCDR_CALL mcdr_dx12AsyncDescriptorCreate(int32_t workerCount) {
         !r) {
         mcdr::abi::setLastError("mcdr_dx12AsyncDescriptorCreate",
                                 "PartitionedDescriptorAllocator::init failed: " +
-                                    mcdr::describe(r.error()));
+                                mcdr::describe(r.error()));
         logFail("dx12AsyncDescriptorCreate: init");
         delete alloc;
         return nullptr;
@@ -307,7 +307,7 @@ uint64_t MCDR_CALL mcdr_dx12AsyncDescriptorGpuHandle(mcdr_desc_alloc* alloc, int
     if (!alloc || slot < 0) {
         return 0;
     }
-    return static_cast<uint64_t>(descriptorAllocator(alloc)->gpuHandle(static_cast<UINT>(slot)).ptr);
+    return descriptorAllocator(alloc)->gpuHandle(static_cast<UINT>(slot)).ptr;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncDescriptorWriteCBV(mcdr_desc_alloc* alloc, int32_t slot, mcdr_object* buffer,
@@ -321,10 +321,11 @@ int32_t MCDR_CALL mcdr_dx12AsyncDescriptorWriteCBV(mcdr_desc_alloc* alloc, int32
     }
     if ((buf->resource->GetGPUVirtualAddress() + static_cast<UINT64>(offset)) % 256ULL != 0) {
         return mcdr::abi::failWith("mcdr_dx12AsyncDescriptorWriteCBV",
-                                   "CBV is not 256-byte aligned (buffer offset=" + std::to_string(offset) + ")");
+                                   "CBV is not 256-byte aligned (buffer offset=" + std::to_string(offset) +
+                                   ")");
     }
     return descriptorAllocator(alloc)->writeCBV(static_cast<UINT>(slot), buf->resource.Get(),
-                                               static_cast<UINT64>(offset), static_cast<UINT64>(size))
+                                                static_cast<UINT64>(offset), static_cast<UINT64>(size))
                ? 1
                : 0;
 }
@@ -455,7 +456,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleDrawIndexed(mcdr_bundle_pool* pool, int32_
         return 0;
     }
     r->drawIndexedInstanced(static_cast<UINT>(indexCount), static_cast<UINT>(instanceCount),
-                            static_cast<UINT>(firstIndex), static_cast<INT>(baseVertex),
+                            static_cast<UINT>(firstIndex), baseVertex,
                             static_cast<UINT>(firstInstance));
     return 1;
 }
@@ -559,18 +560,18 @@ int32_t MCDR_CALL mcdr_dx12AsyncCurrentFrameSlot(mcdr_command_ctx* ctx) {
 }
 
 uint64_t MCDR_CALL mcdr_dx12AsyncCurrentFrameValue(mcdr_command_ctx* ctx) {
-    return ctx ? static_cast<uint64_t>(ctx->fenceValue) : ~static_cast<uint64_t>(0);
+    return ctx ? ctx->fenceValue : ~static_cast<uint64_t>(0);
 }
 
 int32_t MCDR_CALL mcdr_dx12ExecuteBundle(mcdr_command_ctx* ctx, uint64_t bundle) {
-    auto* b = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(bundle));
+    auto* b = reinterpret_cast<ID3D12GraphicsCommandList*>(bundle);
     if (!ctx || !ctx->commandList || !ctx->listOpen || !b) {
         return mcdr::abi::failWith("mcdr_dx12ExecuteBundle", "invalid args");
     }
     ctx->commandList->ExecuteBundle(b);
-    if (ctx->activeDepthTarget) d3d12_mc::invalidateTerrainOcclusion(ctx, ctx->activeDepthTarget->resource.Get());
-    d3d12_mc::restoreGraphicsInputAssembly(ctx);
-    d3d12_mc::invalidateGraphicsInputBindings(ctx, false);
+    if (ctx->activeDepthTarget) invalidateTerrainOcclusion(ctx, ctx->activeDepthTarget->resource.Get());
+    restoreGraphicsInputAssembly(ctx);
+    invalidateGraphicsInputBindings(ctx, false);
     ctx->cachedPso = nullptr;
     return 1;
 }
@@ -606,7 +607,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncPrepareTextureViews(mcdr_command_ctx* ctx, mcdr_
         }
         transitionTextureTo(ctx, v->sourceTexture,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     });
 }
 
@@ -638,7 +639,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncExecutorAddBundle(mcdr_executor* executor, uint6
     if (!executor) {
         return 0;
     }
-    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(bundle));
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(bundle);
     return commandExecutor(executor)->addBundle(list) ? 1 : 0;
 }
 
@@ -656,11 +657,11 @@ int32_t MCDR_CALL mcdr_dx12AsyncExecutorAddTransition(mcdr_executor* executor, m
 }
 
 uint64_t MCDR_CALL mcdr_dx12AsyncExecutorEndFrame(mcdr_executor* executor) {
-    return executor ? static_cast<uint64_t>(commandExecutor(executor)->endFrame()) : 0;
+    return executor ? commandExecutor(executor)->endFrame() : 0;
 }
 
 uint64_t MCDR_CALL mcdr_dx12AsyncExecutorLastFenceValue(mcdr_executor* executor) {
-    return executor ? static_cast<uint64_t>(commandExecutor(executor)->lastFenceValue()) : 0;
+    return executor ? commandExecutor(executor)->lastFenceValue() : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncExecutorIsFrameInProgress(mcdr_executor* executor) {

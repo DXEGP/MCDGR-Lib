@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 #include "mcdr_dlss_impl.h"
 #include "mcdr_hdr_state.h"
 #include "mcdr_surface_opts_state.h"
@@ -1465,6 +1466,7 @@ SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket) {
         dbgLogDebug("presentSurface: ok (syncInterval=%u)", syncInterval);
         s->suboptimal = false;
     }
+    if (hr == S_OK) logFrameCallCounters();
     return result;
 }
 
@@ -1607,7 +1609,7 @@ mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s) {
         hp.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
         hp.CreationNodeMask = 0;
         hp.VisibleNodeMask = 0;
-        if (FAILED(ctx.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc,
+        if (FAILED(d3d12_mc::frame_calls::createCommittedResource(ctx.device, &hp, D3D12_HEAP_FLAG_NONE, &desc,
                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                                        IID_PPV_ARGS(&staging)))) {
             return mcdr::err("readbackSurfacePixels", "CreateCommittedResource(readback staging) failed");
@@ -1638,7 +1640,7 @@ mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s) {
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    cl->ResourceBarrier(1, &b);
+    d3d12_mc::frame_calls::resourceBarrier(cl, 1, &b);
 
     D3D12_TEXTURE_COPY_LOCATION src{};
     src.pResource = bb;
@@ -1657,11 +1659,11 @@ mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s) {
 
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-    cl->ResourceBarrier(1, &b);
+    d3d12_mc::frame_calls::resourceBarrier(cl, 1, &b);
     cl->Close();
 
     ID3D12CommandList* lists[] = {cl.Get()};
-    ctx.queue->ExecuteCommandLists(1, lists);
+    d3d12_mc::frame_calls::executeCommandLists(ctx.queue, 1, lists);
     UINT64 fv = ++ctx.queueFenceValue;
     if (FAILED(ctx.queue->Signal(ctx.queueFence.Get(), fv))) {
         return mcdr::err("readbackSurfacePixels", "Signal(readback) failed");

@@ -20,10 +20,10 @@ module mcdr.d3d12.device;
 namespace d3d12_mc {
 namespace {
 
-constexpr const char* kFfxUpscalerDll = "amd_fidelityfx_upscaler_dx12.dll";
+constexpr auto kFfxUpscalerDll = "amd_fidelityfx_upscaler_dx12.dll";
 constexpr int kMaxSide = 8192;
 
-void* ffxAllocCb(void*, uint64_t size) { return std::malloc(static_cast<size_t>(size)); }
+void* ffxAllocCb(void*, uint64_t size) { return std::malloc(size); }
 void ffxDeallocCb(void*, void* mem) { std::free(mem); }
 
 struct FsrHeapBroker {
@@ -71,7 +71,7 @@ ffxReturnCode_t fsrHeapAlloc(uint32_t, const D3D12_HEAP_DESC* desc, bool aliasab
                            b.device != nullptr;
     if (!shareable) { return createLooseHeap(desc, out, offset); }
 
-    const uint64_t kAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    constexpr uint64_t kAlign = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
     auto alignUp = [](uint64_t v) { return (v + kAlign - 1) & ~(kAlign - 1); };
     const uint64_t need = alignUp(desc->SizeInBytes);
     if (b.shared == nullptr) {
@@ -129,8 +129,8 @@ ffxReturnCode_t fsrHeapFree(uint32_t, ID3D12Heap* heap, uint64_t,
 void fsrMessage(uint32_t type, const wchar_t* message) {
     if (message == nullptr) { return; }
     char narrow[512] = {};
-    const int written = ::WideCharToMultiByte(CP_UTF8, 0, message, -1, narrow,
-                                              static_cast<int>(sizeof(narrow)) - 1, nullptr, nullptr);
+    const int written = WideCharToMultiByte(CP_UTF8, 0, message, -1, narrow,
+                                            static_cast<int>(sizeof(narrow)) - 1, nullptr, nullptr);
     if (written <= 0) { return; }
     dbgLogWarn("ffx message type=0x%08x: %s", type, narrow);
 }
@@ -138,10 +138,11 @@ void fsrMessage(uint32_t type, const wchar_t* message) {
 std::wstring selfDirectory() {
     HMODULE self = nullptr;
     wchar_t path[MAX_PATH] = {};
-    if (::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)), &self) == FALSE ||
-        self == nullptr || ::GetModuleFileNameW(self, path, MAX_PATH) == 0) {
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&selfDirectory)),
+                           &self) == FALSE ||
+        self == nullptr || GetModuleFileNameW(self, path, MAX_PATH) == 0) {
         return {};
     }
     std::wstring dir(path);
@@ -196,10 +197,10 @@ bool loadLocked(FfxRuntime& rt) {
 
     DWORD lastError = 0;
     for (int i = 0; i < count; ++i) {
-        ::SetLastError(ERROR_SUCCESS);
-        HMODULE mod = ::LoadLibraryW(candidates[i].c_str());
+        SetLastError(ERROR_SUCCESS);
+        HMODULE mod = LoadLibraryW(candidates[i].c_str());
         if (mod == nullptr) {
-            lastError = ::GetLastError();
+            lastError = GetLastError();
             continue;
         }
         rt.api.module = mod;
@@ -216,11 +217,11 @@ bool loadLocked(FfxRuntime& rt) {
     }
 
     rt.api.createContext = reinterpret_cast<PfnFfxCreateContext>(
-        ::GetProcAddress(rt.api.module, "ffxCreateContext"));
+        GetProcAddress(rt.api.module, "ffxCreateContext"));
     rt.api.destroyContext = reinterpret_cast<PfnFfxDestroyContext>(
-        ::GetProcAddress(rt.api.module, "ffxDestroyContext"));
-    rt.api.query = reinterpret_cast<PfnFfxQuery>(::GetProcAddress(rt.api.module, "ffxQuery"));
-    rt.api.dispatch = reinterpret_cast<PfnFfxDispatch>(::GetProcAddress(rt.api.module, "ffxDispatch"));
+        GetProcAddress(rt.api.module, "ffxDestroyContext"));
+    rt.api.query = reinterpret_cast<PfnFfxQuery>(GetProcAddress(rt.api.module, "ffxQuery"));
+    rt.api.dispatch = reinterpret_cast<PfnFfxDispatch>(GetProcAddress(rt.api.module, "ffxDispatch"));
     if (!rt.api.ready()) {
         rt.problem = "ffx entry points missing in ";
         rt.problem += kFfxUpscalerDll;
@@ -326,12 +327,25 @@ public:
         Dx12Object* motion = asObject(dispatch.pMotionVectors);
         Dx12Object* output = asObject(dispatch.pColorOutput);
         Dx12Object* exposure = asObject(dispatch.pExposure);
-        if (color == nullptr) { problem_ = "missing color input"; return false; }
-        if (depth == nullptr) { problem_ = "missing depth"; return false; }
-        if (motion == nullptr) { problem_ = "missing motion vectors"; return false; }
-        if (output == nullptr) { problem_ = "missing color output"; return false; }
+        if (color == nullptr) {
+            problem_ = "missing color input";
+            return false;
+        }
+        if (depth == nullptr) {
+            problem_ = "missing depth";
+            return false;
+        }
+        if (motion == nullptr) {
+            problem_ = "missing motion vectors";
+            return false;
+        }
+        if (output == nullptr) {
+            problem_ = "missing color output";
+            return false;
+        }
         if (exposure != nullptr && (!exposure->resource || exposure->dxgiFormat != DXGI_FORMAT_R32_FLOAT ||
-            exposure->resource->GetDesc().Width != 1 || exposure->resource->GetDesc().Height != 1)) {
+                                    exposure->resource->GetDesc().Width != 1 || exposure->resource->GetDesc().
+                                    Height != 1)) {
             problem_ = "incompatible exposure texture";
             return false;
         }
@@ -344,8 +358,8 @@ public:
             if (!tooSmallLogged_) {
                 tooSmallLogged_ = true;
                 dbgLogError("render %dx%d is below the %s minimum of 320x180; skipping "
-                         "the evaluate (raise the render scale)",
-                         dispatch.renderWidth, dispatch.renderHeight, "AMD FidelityFX");
+                            "the evaluate (raise the render scale)",
+                            dispatch.renderWidth, dispatch.renderHeight, "AMD FidelityFX");
             }
             problem_ = "render size below the 320x180 minimum";
             return false;
@@ -371,7 +385,8 @@ public:
         }
         Dx12Object* transparencyAndComposition = asObject(dispatch.pTransparencyAndComposition);
         if (transparencyAndComposition != nullptr && transparencyAndComposition->resource != nullptr) {
-            transitionTextureTo(ctx, transparencyAndComposition, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            transitionTextureTo(ctx, transparencyAndComposition,
+                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         } else {
             transparencyAndComposition = nullptr;
         }
@@ -383,23 +398,28 @@ public:
         desc.commandList = static_cast<void*>(ctx->commandList);
         desc.color = ffxApiGetResourceDX12(color->resource.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
         desc.depth = ffxApiGetResourceDX12(depth->resource.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        desc.motionVectors = ffxApiGetResourceDX12(motion->resource.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        desc.motionVectors = ffxApiGetResourceDX12(motion->resource.Get(),
+                                                   FFX_API_RESOURCE_STATE_COMPUTE_READ);
         desc.exposure = exposure
-            ? ffxApiGetResourceDX12(exposure->resource.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ)
-            : ffxApiGetResourceDX12(nullptr);
+                            ? ffxApiGetResourceDX12(exposure->resource.Get(),
+                                                    FFX_API_RESOURCE_STATE_COMPUTE_READ)
+                            : ffxApiGetResourceDX12(nullptr);
         desc.reactive = reactive != nullptr
-            ? ffxApiGetResourceDX12(reactive->resource.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ)
-            : ffxApiGetResourceDX12(nullptr);
+                            ? ffxApiGetResourceDX12(reactive->resource.Get(),
+                                                    FFX_API_RESOURCE_STATE_COMPUTE_READ)
+                            : ffxApiGetResourceDX12(nullptr);
         desc.transparencyAndComposition = transparencyAndComposition != nullptr
-            ? ffxApiGetResourceDX12(transparencyAndComposition->resource.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ)
-            : ffxApiGetResourceDX12(nullptr);
+                                              ? ffxApiGetResourceDX12(
+                                                  transparencyAndComposition->resource.Get(),
+                                                  FFX_API_RESOURCE_STATE_COMPUTE_READ)
+                                              : ffxApiGetResourceDX12(nullptr);
         desc.output = ffxApiGetResourceDX12(output->resource.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
         desc.jitterOffset.x = dispatch.jitterOffsetX;
         desc.jitterOffset.y = dispatch.jitterOffsetY;
         desc.motionVectorScale.x = dispatch.motionVectorScaleX != 0.0f ? dispatch.motionVectorScaleX : 1.0f;
         desc.motionVectorScale.y = dispatch.motionVectorScaleY != 0.0f ? dispatch.motionVectorScaleY : 1.0f;
-        desc.renderSize = { static_cast<uint32_t>(renderW_), static_cast<uint32_t>(renderH_) };
-        desc.upscaleSize = { static_cast<uint32_t>(displayW_), static_cast<uint32_t>(displayH_) };
+        desc.renderSize = {static_cast<uint32_t>(renderW_), static_cast<uint32_t>(renderH_)};
+        desc.upscaleSize = {static_cast<uint32_t>(displayW_), static_cast<uint32_t>(displayH_)};
         desc.enableSharpening = dispatch.sharpness > 0.0f;
         desc.sharpness = std::clamp(dispatch.sharpness, 0.0f, 1.0f);
         desc.frameTimeDelta = dispatch.frameTimeDeltaMs > 0.0f ? dispatch.frameTimeDeltaMs : 16.7f;
@@ -499,10 +519,10 @@ private:
         upscaleDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
         upscaleDesc.header.pNext = &allocDesc.header;
         upscaleDesc.flags = flags_ != 0 ? flags_ : FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
-        upscaleDesc.maxRenderSize = { static_cast<uint32_t>(maxRenderW_),
-                                     static_cast<uint32_t>(maxRenderH_) };
-        upscaleDesc.maxUpscaleSize = { static_cast<uint32_t>(maxDisplayW_),
-                                      static_cast<uint32_t>(maxDisplayH_) };
+        upscaleDesc.maxRenderSize = {static_cast<uint32_t>(maxRenderW_),
+                                     static_cast<uint32_t>(maxRenderH_)};
+        upscaleDesc.maxUpscaleSize = {static_cast<uint32_t>(maxDisplayW_),
+                                      static_cast<uint32_t>(maxDisplayH_)};
         upscaleDesc.fpMessage = &fsrMessage;
 
         ffxAllocationCallbacks callbacks{};

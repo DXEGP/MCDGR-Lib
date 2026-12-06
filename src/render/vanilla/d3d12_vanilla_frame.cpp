@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -18,6 +19,7 @@ import mcdr.render.frameprep;
 
 namespace d3d12_mc::vanilla {
 struct DeclaredPassToken;
+
 namespace {
 
 struct FrameState {
@@ -27,6 +29,7 @@ struct FrameState {
         D3D12_RESOURCE_FLAGS flags{};
         std::optional<D3D12_HEAP_TYPE> rawHeap;
     };
+
     void* context = nullptr;
     FrameInput frame{};
     mcdr_vanilla_frame_input inputs{};
@@ -66,18 +69,19 @@ FrameState& stateFor(void* rawContext) {
 
 bool validIdentity(const mcdr_frame_identity& input) {
     return input.worldEpoch != 0 && input.realFrameId != 0 && input.configVersion != 0 &&
-        input.resourceVersion != 0;
+           input.resourceVersion != 0;
 }
 
 bool sameIdentity(const mcdr_frame_identity& left, const mcdr_frame_identity& right) {
     return left.worldEpoch == right.worldEpoch && left.realFrameId == right.realFrameId &&
-        left.configVersion == right.configVersion && left.resourceVersion == right.resourceVersion;
+           left.configVersion == right.configVersion && left.resourceVersion == right.resourceVersion;
 }
 
 bool validCamera(const mcdr_raster_camera& camera) {
     if ((camera.flags & ~0x303u) != 0 || ((camera.flags >> 8) & 3u) == 3u ||
         !std::isfinite(camera.jitterX) || !std::isfinite(camera.jitterY) ||
-        !std::isfinite(camera.yaw) || !std::isfinite(camera.pitch)) return false;
+        !std::isfinite(camera.yaw) || !std::isfinite(camera.pitch))
+        return false;
     for (const auto origin : camera.origin) if (!std::isfinite(origin)) return false;
     for (const auto value : camera.projection) if (!std::isfinite(value)) return false;
     for (const auto value : camera.rasterProjection) if (!std::isfinite(value)) return false;
@@ -87,7 +91,8 @@ bool validCamera(const mcdr_raster_camera& camera) {
             !std::isfinite(camera.nearPlane) || !std::isfinite(camera.farPlane) ||
             !std::isfinite(camera.verticalFovRadians) || camera.nearPlane <= 0.0f ||
             camera.farPlane <= camera.nearPlane || camera.verticalFovRadians <= 0.0f ||
-            camera.verticalFovRadians >= std::numbers::pi_v<float>) return false;
+            camera.verticalFovRadians >= std::numbers::pi_v<float>)
+            return false;
     }
     return true;
 }
@@ -112,18 +117,20 @@ bool validFrame(const mcdr_vanilla_frame_input& input) {
         settings.taaBlend < 0.0f || settings.taaBlend > 1.0f || !std::isfinite(settings.taaSharpness) ||
         settings.taaSharpness < 0.0f || settings.taaSharpness > 1.0f ||
         settings.frameGenerationBackend > 3 || settings.frameGenerationMode > 2 ||
-        settings.frameGenerationFrames > 5 || !validCamera(input.current)) return false;
+        settings.frameGenerationFrames > 5 || !validCamera(input.current))
+        return false;
     if ((input.flags & 1u) == 0) return input.previousRealFrameId == 0;
     return input.identity.realFrameId > 1 && input.previousRealFrameId == input.identity.realFrameId - 1 &&
-        validCamera(input.previous);
+           validCamera(input.previous);
 }
 
 bool validPass(const PassInput& input) {
     constexpr uint32_t knownPasses = static_cast<uint32_t>(Pass::Velocity) |
-        static_cast<uint32_t>(Pass::Smaa) | static_cast<uint32_t>(Pass::Taa) |
-        static_cast<uint32_t>(Pass::Sr) | static_cast<uint32_t>(Pass::Dlss) |
-        static_cast<uint32_t>(Pass::Exposure) | static_cast<uint32_t>(Pass::ProviderMasks) |
-        static_cast<uint32_t>(Pass::WorldOutput);
+                                     static_cast<uint32_t>(Pass::Smaa) | static_cast<uint32_t>(Pass::Taa) |
+                                     static_cast<uint32_t>(Pass::Sr) | static_cast<uint32_t>(Pass::Dlss) |
+                                     static_cast<uint32_t>(Pass::Exposure) | static_cast<uint32_t>(
+                                         Pass::ProviderMasks) |
+                                     static_cast<uint32_t>(Pass::WorldOutput);
     return input.schemaVersion == kFrameSchemaVersion && input.pass != 0 &&
            (input.pass & (input.pass - 1)) == 0 && (input.pass & ~knownPasses) == 0 && input.width > 0 &&
            input.height > 0 && input.worldEpoch != 0 && input.realFrameId != 0 &&
@@ -144,15 +151,9 @@ void restoreState(void* rawContext, uint32_t effects) {
     }
     if ((effects & scheduler::kDescriptors) != 0) {
         restoreDrawHeap(context);
-        context->lastSrvCount = 0;
-        context->lastSrvCbvCount = 0;
-        context->lastSrvViews.clear();
     }
     if ((effects & scheduler::kGraphicsState) != 0) {
         setShadingRateNow(context, 0x0);
-        restoreGraphicsInputAssembly(context);
-        context->cachedPso = nullptr;
-        context->currentPipeline = nullptr;
     }
     if (effects != 0) invalidateGraphicsInputBindings(context, false);
 }
@@ -167,7 +168,9 @@ Dx12Object* resourceObject(void* object) {
     auto* texture = static_cast<Dx12Object*>(object);
     if (texture && texture->kind == Dx12Object::Kind::TextureView) texture = texture->sourceTexture;
     return texture && (texture->kind == Dx12Object::Kind::Texture ||
-                       texture->kind == Dx12Object::Kind::Buffer) && texture->resource ? texture : nullptr;
+                       texture->kind == Dx12Object::Kind::Buffer) && texture->resource
+               ? texture
+               : nullptr;
 }
 
 bool subresourceCount(const D3D12_RESOURCE_DESC& desc, uint32_t& count) {
@@ -178,10 +181,11 @@ bool subresourceCount(const D3D12_RESOURCE_DESC& desc, uint32_t& count) {
     D3D12_FEATURE_DATA_FORMAT_INFO format{};
     format.Format = desc.Format;
     if (!deviceContext().device || FAILED(deviceContext().device->CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format))) || format.PlaneCount == 0) return false;
+            D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format))) || format.PlaneCount == 0)
+        return false;
     const uint32_t arrays = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-                                 ? 1u
-                                 : static_cast<uint32_t>(desc.DepthOrArraySize);
+                                ? 1u
+                                : static_cast<uint32_t>(desc.DepthOrArraySize);
     const uint64_t total = static_cast<uint64_t>(desc.MipLevels) * arrays * format.PlaneCount;
     if (total == 0 || total > UINT32_MAX) return false;
     count = static_cast<uint32_t>(total);
@@ -195,13 +199,18 @@ bool compatibleResourceState(D3D12_RESOURCE_FLAGS flags, D3D12_HEAP_TYPE heapTyp
         if (heapType == D3D12_HEAP_TYPE_UPLOAD) return state == D3D12_RESOURCE_STATE_GENERIC_READ;
         if (heapType == D3D12_HEAP_TYPE_READBACK) return state == D3D12_RESOURCE_STATE_COPY_DEST;
         if ((state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0 &&
-            (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) return false;
+            (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)
+            return false;
         if ((state & D3D12_RESOURCE_STATE_RENDER_TARGET) != 0 &&
-            (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) return false;
+            (flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0)
+            return false;
         if ((state & (D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_DEPTH_WRITE)) != 0 &&
-            (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) return false;
-        if ((state & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) != 0 &&
-            (flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return false;
+            (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0)
+            return false;
+        if ((state & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) != 0 &&
+            (flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)
+            return false;
         return true;
     };
     return compatible(required) && compatible(finalState);
@@ -214,7 +223,9 @@ FrameState::ResourceLayout* resourceLayout(FrameState& state, ID3D12Resource* re
     uint32_t subresources = 0;
     if (!subresourceCount(desc, subresources)) return nullptr;
     return &state.resourceLayouts.try_emplace(resource,
-        FrameState::ResourceLayout{ComPtr<ID3D12Resource>(resource), subresources, desc.Flags, std::nullopt}).first->second;
+                                              FrameState::ResourceLayout{
+                                                  ComPtr<ID3D12Resource>(resource), subresources, desc.Flags,
+                                                  std::nullopt}).first->second;
 }
 
 void retainNativeResource(CommandContext& context, FrameState& state, ID3D12Resource* resource) {
@@ -275,21 +286,26 @@ std::string lastFailureText() {
 uint64_t frozenResourceVersion(void* context) {
     auto* recording = static_cast<CommandContext*>(context);
     if (!recording || !recording->vanillaFrameState || !recording->listOpen ||
-        !recording->commandList || recording->submissionFailed.load()) return 0;
+        !recording->commandList || recording->submissionFailed.load())
+        return 0;
     const auto& state = *static_cast<FrameState*>(recording->vanillaFrameState.get());
     return state.context == context && (state.phase == Phase::Recording ||
-        state.phase == Phase::OpaqueReady || state.phase == Phase::OpaquePost) && !state.resources.failed()
-        ? state.frame.resourceVersion : 0;
+                                        state.phase == Phase::OpaqueReady || state.phase == Phase::OpaquePost)
+           && !state.resources.failed()
+               ? state.frame.resourceVersion
+               : 0;
 }
 
 bool matchesFrozenFrame(void* context, const void* opaqueIdentity, uint64_t historyGeneration) {
-    const auto* recording=static_cast<const CommandContext*>(context);
+    const auto* recording = static_cast<const CommandContext*>(context);
     if (!opaqueIdentity || !frozenResourceVersion(context) || !recording->vanillaFrameState) return false;
-    const auto& state=*static_cast<const FrameState*>(recording->vanillaFrameState.get());
-    const auto& identity=*static_cast<const mcdr_frame_identity*>(opaqueIdentity);
-    return state.inputs.identity.worldEpoch==identity.worldEpoch && state.inputs.identity.realFrameId==identity.realFrameId &&
-        state.inputs.identity.configVersion==identity.configVersion && state.inputs.identity.resourceVersion==identity.resourceVersion &&
-        state.inputs.historyGeneration==historyGeneration;
+    const auto& state = *static_cast<const FrameState*>(recording->vanillaFrameState.get());
+    const auto& identity = *static_cast<const mcdr_frame_identity*>(opaqueIdentity);
+    return state.inputs.identity.worldEpoch == identity.worldEpoch && state.inputs.identity.realFrameId ==
+           identity.realFrameId &&
+           state.inputs.identity.configVersion == identity.configVersion && state.inputs.identity.
+           resourceVersion == identity.resourceVersion &&
+           state.inputs.historyGeneration == historyGeneration;
 }
 
 int beginFrame(void* context, const void* rawInput, uint32_t byteCount) {
@@ -311,7 +327,7 @@ int beginFrame(void* context, const void* rawInput, uint32_t byteCount) {
     state.context = context;
     state.inputs = input;
     state.frame = {input.schemaVersion, input.renderWidth, input.renderHeight, input.identity.worldEpoch,
-        input.identity.realFrameId, input.identity.configVersion, input.identity.resourceVersion};
+                   input.identity.realFrameId, input.identity.configVersion, input.identity.resourceVersion};
     state.prepared = {};
     state.preparedLeases.clear();
     state.preparedPublished = false;
@@ -338,7 +354,8 @@ int markWorldReady(void* context, const void* rawInput, uint32_t byteCount) {
         return reject("world-ready phase is missing, duplicated, or stale");
     }
     if (state.phase == Phase::OpaquePost) {
-        if (!state.preparedPublished || (state.executedPasses & static_cast<uint32_t>(Pass::WorldOutput)) == 0 ||
+        if (!state.preparedPublished || (state.executedPasses & static_cast<uint32_t>(Pass::WorldOutput)) == 0
+            ||
             (state.prepared.consumer != 0 && !state.reconstructionAttempted))
             return reject("opaque reconstruction did not complete before the full world");
         state.phase = Phase::WorldPost;
@@ -354,7 +371,8 @@ int markGuiReady(void* context, const void* rawInput, uint32_t byteCount) {
     mcdr_frame_identity input{};
     std::memcpy(&input, rawInput, sizeof(input));
     auto& state = stateFor(context);
-    if (state.activeToken || state.context != context || (state.phase != Phase::WorldReady && state.phase != Phase::WorldPost) ||
+    if (state.activeToken || state.context != context || (
+            state.phase != Phase::WorldReady && state.phase != Phase::WorldPost) ||
         !validIdentity(input) || !sameIdentity(input, state.inputs.identity) || !state.preparedPublished ||
         (state.prepared.consumer != 0 && !state.reconstructionAttempted)) {
         return reject("GUI phase is out of order or stale");
@@ -374,11 +392,13 @@ Dx12Object* preparedTexture(const mcdr_prepared_binding& binding) {
     if (!texture || texture->kind != Dx12Object::Kind::Texture) return nullptr;
     const auto desc = texture->resource->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.DepthOrArraySize != 1 ||
-        desc.SampleDesc.Count != 1 || desc.MipLevels == 0) return nullptr;
+        desc.SampleDesc.Count != 1 || desc.MipLevels == 0)
+        return nullptr;
     if (wrapper->kind == Dx12Object::Kind::TextureView &&
         (!wrapper->hasSrvDesc || wrapper->srvDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
          wrapper->srvDesc.Texture2D.MostDetailedMip != 0 || wrapper->srvDesc.Texture2D.MipLevels != 1 ||
-         wrapper->srvDesc.Texture2D.PlaneSlice != 0)) return nullptr;
+         wrapper->srvDesc.Texture2D.PlaneSlice != 0))
+        return nullptr;
     return texture;
 }
 
@@ -387,31 +407,33 @@ bool preparedFormat(const mcdr_vanilla_frame_input& frame, uint32_t index, Dx12O
     const uint32_t width = index == 3 ? 1u : frame.renderWidth;
     const uint32_t height = index == 3 ? 1u : frame.renderHeight;
     if (desc.Width != width || desc.Height != height ||
-        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return false;
+        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0)
+        return false;
     switch (index) {
-    case 0:
-        if (frame.colorEncoding == 1) return object->dxgiFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
-            object->dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM;
-        if (frame.colorEncoding == 2) return object->dxgiFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-            object->dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-            object->dxgiFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-            object->dxgiFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
-        return object->dxgiFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ||
-            object->dxgiFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
-    case 1:
-        return object->dxgiFormat == DXGI_FORMAT_D32_FLOAT ||
-            object->dxgiFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
-            object->dxgiFormat == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-            object->dxgiFormat == DXGI_FORMAT_D16_UNORM;
-    case 2: return object->dxgiFormat == DXGI_FORMAT_R16G16_FLOAT;
-    case 3: return object->dxgiFormat == DXGI_FORMAT_R32_FLOAT;
-    default: return object->dxgiFormat == DXGI_FORMAT_R8_UNORM || object->dxgiFormat == DXGI_FORMAT_R16_UNORM;
+        case 0: if (frame.colorEncoding == 1)
+                return object->dxgiFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                       object->dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM;
+            if (frame.colorEncoding == 2)
+                return object->dxgiFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                       object->dxgiFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                       object->dxgiFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                       object->dxgiFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
+            return object->dxgiFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                   object->dxgiFormat == DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case 1: return object->dxgiFormat == DXGI_FORMAT_D32_FLOAT ||
+                       object->dxgiFormat == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+                       object->dxgiFormat == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+                       object->dxgiFormat == DXGI_FORMAT_D16_UNORM;
+        case 2: return object->dxgiFormat == DXGI_FORMAT_R16G16_FLOAT;
+        case 3: return object->dxgiFormat == DXGI_FORMAT_R32_FLOAT;
+        default: return object->dxgiFormat == DXGI_FORMAT_R8_UNORM || object->dxgiFormat ==
+                        DXGI_FORMAT_R16_UNORM;
     }
 }
 
 std::array<mcdr_prepared_binding*, 7> preparedBindings(mcdr_prepared_frame& frame) {
     return {&frame.color, &frame.depth, &frame.motion, &frame.exposure,
-        &frame.reactive, &frame.composition, &frame.responsive};
+            &frame.reactive, &frame.composition, &frame.responsive};
 }
 
 }
@@ -433,24 +455,31 @@ int publishPreparedFrame(void* context, const void* rawInput, uint32_t byteCount
         (state.phase != Phase::WorldReady && state.phase != Phase::WorldPost &&
          state.phase != Phase::OpaqueReady && state.phase != Phase::OpaquePost) ||
         input.schemaVersion != MCDR_PREPARED_FRAME_SCHEMA_VERSION || input.structSize != sizeof(input) ||
-        !sameIdentity(input.identity, state.inputs.identity) || input.historyGeneration != state.inputs.historyGeneration ||
+        !sameIdentity(input.identity, state.inputs.identity) || input.historyGeneration != state.inputs.
+        historyGeneration ||
         (input.availability & ~0x7fu) != 0 || (input.required & ~0x7fu) != 0 ||
         (input.resetReasons & ~0x0fu) != 0 || input.consumer > 3 || input.motionCoverage > 2 ||
-        input.motionGuideCoverage > 5) return failed("prepared frame is invalid, stale, duplicated, or out of order");
+        input.motionGuideCoverage > 5)
+        return failed("prepared frame is invalid, stale, duplicated, or out of order");
     const uint32_t required = input.consumer == 0 ? 1u : input.consumer == 1 ? 5u : 15u;
     if (input.required != required || (input.availability & required) != required ||
         (((state.inputs.flags & 1u) == 0) != ((input.resetReasons & 1u) != 0)) ||
         ((input.availability & 4u) == 0 && input.motionGuideCoverage != 5))
         return failed("prepared availability, reset, or required inputs conflict with the frame");
     if (input.consumer != 0 && ((state.inputs.flags & 1u) == 0 ||
-        (input.consumer == 1 ? state.inputs.settings.antiAliasing != 2 :
-            state.inputs.settings.reconstructionBackend == 0 || (state.inputs.current.flags & 1u) == 0) ||
-        (input.consumer == 3 && state.inputs.settings.reconstructionBackend != MCDR_SR_BACKEND_DLSS)))
+                                (input.consumer == 1
+                                     ? state.inputs.settings.antiAliasing != 2
+                                     : state.inputs.settings.reconstructionBackend == 0 || (
+                                           state.inputs.current.flags & 1u) == 0) ||
+                                (input.consumer == 3 && state.inputs.settings.reconstructionBackend !=
+                                 MCDR_SR_BACKEND_DLSS)))
         return failed("prepared consumer conflicts with frozen settings or camera metadata");
     if ((input.availability & 0x70u) != 0 && (!state.inputs.settings.providerMasks ||
-        input.consumer < 2 ||
-        ((input.availability & 0x30u) != 0 && state.inputs.settings.reconstructionBackend != MCDR_SR_BACKEND_FSR) ||
-        ((input.availability & 0x40u) != 0 && state.inputs.settings.reconstructionBackend != MCDR_SR_BACKEND_XESS)))
+                                              input.consumer < 2 ||
+                                              ((input.availability & 0x30u) != 0 && state.inputs.settings.
+                                               reconstructionBackend != MCDR_SR_BACKEND_FSR) ||
+                                              ((input.availability & 0x40u) != 0 && state.inputs.settings.
+                                               reconstructionBackend != MCDR_SR_BACKEND_XESS)))
         return failed("provider masks conflict with the selected frozen backend");
     const auto bindings = preparedBindings(input);
     std::vector<std::shared_ptr<void>> leases;
@@ -525,17 +554,23 @@ int executePreparedReconstruction(void* context, const void* rawInput, uint32_t 
     for (uint32_t index = 0; index < bindings.size(); ++index) {
         if ((state.prepared.availability & (1u << index)) == 0) continue;
         const auto& binding = *bindings[index];
-        const uint32_t requiredState = taa ? (index == 0 ? D3D12_RESOURCE_STATE_RENDER_TARGET :
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        const uint32_t requiredState = taa
+                                           ? (index == 0
+                                                  ? D3D12_RESOURCE_STATE_RENDER_TARGET
+                                                  : D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+                                           : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         uses.push_back({binding.object, state.frame.resourceVersion, binding.firstSubresource,
-            binding.subresourceCount, taa && index == 0 ? ResourceAccess::ReadWrite : ResourceAccess::Read,
-            requiredState, taa && index == 0 ? D3D12_RESOURCE_STATE_RENDER_TARGET : UINT32_MAX});
+                        binding.subresourceCount,
+                        taa && index == 0 ? ResourceAccess::ReadWrite : ResourceAccess::Read,
+                        requiredState, taa && index == 0 ? D3D12_RESOURCE_STATE_RENDER_TARGET : UINT32_MAX});
     }
     if (!taa) {
-        const uint32_t requiredState = (outputDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 ?
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_COPY_DEST;
+        const uint32_t requiredState = (outputDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+                                           ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                                           : D3D12_RESOURCE_STATE_COPY_DEST;
         uses.push_back({output, state.frame.resourceVersion, input.output.firstSubresource,
-            input.output.subresourceCount, ResourceAccess::Write, requiredState, D3D12_RESOURCE_STATE_RENDER_TARGET});
+                        input.output.subresourceCount, ResourceAccess::Write, requiredState,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET});
     }
     struct PreparedInvocation {
         PreparedAdapter adapter;
@@ -550,7 +585,7 @@ int executePreparedReconstruction(void* context, const void* rawInput, uint32_t 
     state.reconstructionAttempted = true;
     const auto pass = taa ? Pass::Taa : input.consumer == 3 ? Pass::Dlss : Pass::Sr;
     return executeDeclaredWorldPost(context, frozenPass(state, static_cast<uint32_t>(pass)),
-        uses.data(), static_cast<uint32_t>(uses.size()), invoke, &invocation);
+                                    uses.data(), static_cast<uint32_t>(uses.size()), invoke, &invocation);
 }
 
 int prepareWorldOutput(void* context, const void* rawInput, uint32_t byteCount) {
@@ -566,11 +601,13 @@ int prepareWorldOutput(void* context, const void* rawInput, uint32_t byteCount) 
     };
     if (input.schemaVersion != MCDR_WORLD_OUTPUT_SCHEMA_VERSION || input.structSize != sizeof(input) ||
         !sameIdentity(input.identity, state.inputs.identity) || state.context != context ||
-        (input.sourceStage == MCDR_WORLD_SOURCE_COMPLETE_WORLD ? state.phase != Phase::WorldReady :
-            state.phase != Phase::Recording) || state.activeToken || state.preparedPublished ||
+        (input.sourceStage == MCDR_WORLD_SOURCE_COMPLETE_WORLD
+             ? state.phase != Phase::WorldReady
+             : state.phase != Phase::Recording) || state.activeToken || state.preparedPublished ||
         input.sourceStage > MCDR_WORLD_SOURCE_OPAQUE_BEFORE_COMPOSITE || input.reservedStage != 0 ||
         input.motionCoverage > 2 || input.motionGuideCoverage > 5 || input.reserved != 0 ||
-        !std::isfinite(input.dlssPostSharpness) || input.dlssPostSharpness < 0.0f || input.dlssPostSharpness > 1.0f)
+        !std::isfinite(input.dlssPostSharpness) || input.dlssPostSharpness < 0.0f || input.dlssPostSharpness >
+        1.0f)
         return failed("world output is stale, duplicated, or out of order");
     auto* color = preparedTexture(input.color);
     auto* depth = preparedTexture(input.depth);
@@ -595,7 +632,12 @@ int prepareWorldOutput(void* context, const void* rawInput, uint32_t byteCount) 
     if (provider && frame.settings.antiAliasing == 2)
         return failed("TAA and temporal reconstruction cannot consume the same world output");
     const uint32_t consumer = previous && motion && (!provider || (frame.current.flags & 1u) != 0)
-        ? provider ? 2u : frame.settings.antiAliasing == 2 ? 1u : 0u : 0u;
+                                  ? provider
+                                        ? 2u
+                                        : frame.settings.antiAliasing == 2
+                                        ? 1u
+                                        : 0u
+                                  : 0u;
     if (input.sourceStage == MCDR_WORLD_SOURCE_OPAQUE_BEFORE_COMPOSITE) {
         state.phase = Phase::OpaqueReady;
     }
@@ -624,18 +666,20 @@ int prepareWorldOutput(void* context, const void* rawInput, uint32_t byteCount) 
         if (!exposure || !preparedFormat(frame, 3, exposure))
             return failed("selected provider has no writable exposure target");
         frameprep::ExposureRequest exposureRequest{context, color, exposure,
-            frame.renderWidth, frame.renderHeight, frame.colorEncoding == 1 ? 1u : 0u, frame.preExposure};
+                                                   frame.renderWidth, frame.renderHeight,
+                                                   frame.colorEncoding == 1 ? 1u : 0u, frame.preExposure};
         const PassResourceUse exposureUses[] = {
             {color, frame.identity.resourceVersion, 0, 1, ResourceAccess::Read,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
+             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
             {exposure, frame.identity.resourceVersion, 0, 1, ResourceAccess::Uav,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
+             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
         };
         const auto expose = [](void*, void* payload) {
             return frameprep::produceExposure(*static_cast<frameprep::ExposureRequest*>(payload));
         };
         if (executeDeclaredWorldPost(context, frozenPass(state, static_cast<uint32_t>(Pass::Exposure)),
-            exposureUses, 2, expose, &exposureRequest) != 1) return -1;
+                                     exposureUses, 2, expose, &exposureRequest) != 1)
+            return -1;
         prepared.exposure = input.exposure;
         prepared.availability |= 8u;
         mcdr_sr_caps caps{};
@@ -643,64 +687,96 @@ int prepareWorldOutput(void* context, const void* rawInput, uint32_t byteCount) 
         auto masks = input.masks;
         const bool oit = masks.source0 && masks.source1;
         masks.outputFlags = frame.settings.providerMasks
-            ? frame.settings.reconstructionBackend == MCDR_SR_BACKEND_FSR
-                ? (caps.takesMasks & MCDR_SR_MASK_REACTIVE ? 1u : 0u) |
-                    (oit && (caps.takesMasks & MCDR_SR_MASK_TRANSPARENCY_AND_COMPOSITION) ? 2u : 0u)
-                : frame.settings.reconstructionBackend == MCDR_SR_BACKEND_XESS &&
-                    (caps.takesMasks & MCDR_SR_MASK_RESPONSIVE) ? 4u : 0u
-            : 0u;
+                                ? frame.settings.reconstructionBackend == MCDR_SR_BACKEND_FSR
+                                      ? (caps.takesMasks & MCDR_SR_MASK_REACTIVE ? 1u : 0u) |
+                                        (oit && (caps.takesMasks & MCDR_SR_MASK_TRANSPARENCY_AND_COMPOSITION)
+                                             ? 2u
+                                             : 0u)
+                                      : frame.settings.reconstructionBackend == MCDR_SR_BACKEND_XESS &&
+                                        (caps.takesMasks & MCDR_SR_MASK_RESPONSIVE)
+                                      ? 4u
+                                      : 0u
+                                : 0u;
         if (masks.outputFlags != 0) {
             const uint32_t expectedFlags = 5u | (oit ? 2u : 0u);
-            if (masks.schemaVersion != MCDR_PROVIDER_MASK_SCHEMA_VERSION || masks.structSize != sizeof(masks) ||
-                !sameIdentity(masks.identity, frame.identity) || masks.historyGeneration != frame.historyGeneration ||
+            if (masks.schemaVersion != MCDR_PROVIDER_MASK_SCHEMA_VERSION || masks.structSize != sizeof(masks)
+                ||
+                !sameIdentity(masks.identity, frame.identity) || masks.historyGeneration != frame.
+                historyGeneration ||
                 masks.width != frame.renderWidth || masks.height != frame.renderHeight ||
-                masks.color != input.color.object || masks.depth != input.depth.object || masks.motion != input.motion.object ||
+                masks.color != input.color.object || masks.depth != input.depth.object || masks.motion !=
+                input.motion.object ||
                 masks.previousRealFrameId != frame.previousRealFrameId || masks.inputFlags != expectedFlags)
                 return failed("provider mask source facts do not match the frozen world frame");
             std::vector<PassResourceUse> maskUses;
             for (auto* source : {masks.color, masks.depth, masks.motion, masks.source0, masks.source1})
-                if (source) maskUses.push_back({source, frame.identity.resourceVersion, 0, 1, ResourceAccess::Read,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+                if (source)
+                    maskUses.push_back({source, frame.identity.resourceVersion, 0, 1, ResourceAccess::Read,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
             for (auto* output : {(masks.outputFlags & 5u) ? masks.output : nullptr,
-                (masks.outputFlags & 2u) ? masks.compositionOutput : nullptr})
-                if (output) maskUses.push_back({output, frame.identity.resourceVersion, 0, 1, ResourceAccess::Uav,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
+                                 (masks.outputFlags & 2u) ? masks.compositionOutput : nullptr})
+                if (output)
+                    maskUses.push_back({output, frame.identity.resourceVersion, 0, 1, ResourceAccess::Uav,
+                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE});
             const auto classify = [](void* owner, void* payload) {
                 return frameprep::produceProviderMasks(owner, payload, sizeof(mcdr_provider_mask_input));
             };
-            if (executeDeclaredWorldPost(context, frozenPass(state, static_cast<uint32_t>(Pass::ProviderMasks)),
-                maskUses.data(), static_cast<uint32_t>(maskUses.size()), classify, &masks) != 1) return -1;
-            if ((masks.outputFlags & 1u) != 0) { prepared.reactive = {masks.output, 0, 1}; prepared.availability |= 16u; }
-            if ((masks.outputFlags & 2u) != 0) { prepared.composition = {masks.compositionOutput, 0, 1}; prepared.availability |= 32u; }
-            if ((masks.outputFlags & 4u) != 0) { prepared.responsive = {masks.output, 0, 1}; prepared.availability |= 64u; }
+            if (executeDeclaredWorldPost(
+                    context, frozenPass(state, static_cast<uint32_t>(Pass::ProviderMasks)),
+                    maskUses.data(), static_cast<uint32_t>(maskUses.size()), classify, &masks) != 1)
+                return -1;
+            if ((masks.outputFlags & 1u) != 0) {
+                prepared.reactive = {masks.output, 0, 1};
+                prepared.availability |= 16u;
+            }
+            if ((masks.outputFlags & 2u) != 0) {
+                prepared.composition = {masks.compositionOutput, 0, 1};
+                prepared.availability |= 32u;
+            }
+            if ((masks.outputFlags & 4u) != 0) {
+                prepared.responsive = {masks.output, 0, 1};
+                prepared.availability |= 64u;
+            }
         }
     }
     if (publishPreparedFrame(context, &prepared, sizeof(prepared)) != 1) return -1;
     auto* resolved = color;
     if (consumer != 0) {
         mcdr_reconstruction_request request{kFrameSchemaVersion, sizeof(request), frame.identity, consumer, 0,
-            consumer == 1 ? input.color : input.reconstructionOutput};
-        if (executePreparedReconstruction(context, &request, sizeof(request), evaluatePreparedReconstruction) != 1)
+                                            consumer == 1 ? input.color : input.reconstructionOutput};
+        if (executePreparedReconstruction(context, &request, sizeof(request), evaluatePreparedReconstruction)
+            != 1)
             return -1;
         resolved = preparedTexture(request.output);
     }
-    struct Transfer { Dx12Object* source; Dx12Object* target; float sharpness; };
-    Transfer transfer{resolved, scene, consumer == 2 && frame.settings.reconstructionBackend == MCDR_SR_BACKEND_DLSS
-        ? input.dlssPostSharpness : 0.0f};
+    struct Transfer {
+        Dx12Object* source;
+        Dx12Object* target;
+        float sharpness;
+    };
+    Transfer transfer{resolved, scene,
+                      consumer == 2 && frame.settings.reconstructionBackend == MCDR_SR_BACKEND_DLSS
+                          ? input.dlssPostSharpness
+                          : 0.0f};
     const auto copy = [](void* owner, void* payload) {
         const auto& textures = *static_cast<Transfer*>(payload);
         const auto copied = textures.sharpness > 0.0f
-            ? sharpenTextureToTexture(static_cast<CommandContext*>(owner), textures.source, textures.target, textures.sharpness)
-            : blitTextureToTexture(static_cast<CommandContext*>(owner), textures.source, textures.target);
+                                ? sharpenTextureToTexture(static_cast<CommandContext*>(owner),
+                                                          textures.source, textures.target,
+                                                          textures.sharpness)
+                                : blitTextureToTexture(static_cast<CommandContext*>(owner), textures.source,
+                                                       textures.target);
         return copied ? 1 : -1;
     };
     const PassResourceUse copyUses[] = {
-        {resolved, frame.identity.resourceVersion, 0, 1, ResourceAccess::Read, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},
+        {resolved, frame.identity.resourceVersion, 0, 1, ResourceAccess::Read,
+         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE},
         {scene, frame.identity.resourceVersion, 0, 1, ResourceAccess::Write,
-            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET},
+         D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET},
     };
     return executeDeclaredWorldPost(context, frozenPass(state, static_cast<uint32_t>(Pass::WorldOutput)),
-        copyUses, 2, copy, &transfer);
+                                    copyUses, 2, copy, &transfer);
 }
 
 int executeWorldPost(void* context, const PassInput& input, PostAdapter adapter, void* payload) {
@@ -714,11 +790,11 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
     const auto reject = [&](const char* reason) {
         char diagnostic[1024]{};
         std::snprintf(diagnostic, sizeof(diagnostic),
-            "operation=executeDeclaredWorldPost frame=%llu epoch=%llu config=%llu resource=%llu pass=0x%x reason=%s",
-            static_cast<unsigned long long>(input.realFrameId),
-            static_cast<unsigned long long>(input.worldEpoch),
-            static_cast<unsigned long long>(input.configVersion),
-            static_cast<unsigned long long>(input.resourceVersion), input.pass, reason);
+                      "operation=executeDeclaredWorldPost frame=%llu epoch=%llu config=%llu resource=%llu pass=0x%x reason=%s",
+                      static_cast<unsigned long long>(input.realFrameId),
+                      static_cast<unsigned long long>(input.worldEpoch),
+                      static_cast<unsigned long long>(input.configVersion),
+                      static_cast<unsigned long long>(input.resourceVersion), input.pass, reason);
         postFailure = diagnostic;
         dbgLogError("VanillaFrameExecutor rejected post: %s", postFailure.c_str());
         if (selectedState != nullptr) {
@@ -744,7 +820,8 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
     }
     auto* nativeContext = static_cast<CommandContext*>(context);
     if (!nativeContext->listOpen || !nativeContext->commandList ||
-        useCount == 0 || uses == nullptr) return reject("post requires an open command list and declarations");
+        useCount == 0 || uses == nullptr)
+        return reject("post requires an open command list and declarations");
     std::vector<scheduler::ResourceUse> declarations;
     std::vector<Dx12Object*> objects;
     std::vector<uint32_t> sources;
@@ -763,7 +840,8 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
         }
         const uint32_t first = use.firstSubresource == UINT32_MAX ? 0 : use.firstSubresource;
         const uint32_t count = use.firstSubresource == UINT32_MAX && use.subresourceCount == 0
-            ? total : use.subresourceCount;
+                                   ? total
+                                   : use.subresourceCount;
         if (first >= total || count == 0 || count > total - first ||
             (use.firstSubresource == UINT32_MAX && count != total)) {
             return reject("invalid declared subresource range");
@@ -781,17 +859,18 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
         }
         for (uint32_t subresource = first; subresource < first + count; ++subresource) {
             declarations.push_back({object->resource.Get(), use.version, subresource, 1, total,
-                static_cast<scheduler::Access>(use.access), use.requiredState,
-                resourceSubresourceState(context, object->resource.Get(), subresource, initial),
-                use.finalState == UINT32_MAX ? use.requiredState : use.finalState,
-                scheduler::ExternalState::Known});
+                                    static_cast<scheduler::Access>(use.access), use.requiredState,
+                                    resourceSubresourceState(context, object->resource.Get(), subresource,
+                                                             initial),
+                                    use.finalState == UINT32_MAX ? use.requiredState : use.finalState,
+                                    scheduler::ExternalState::Known});
             sources.push_back(index);
             initialStates.push_back(initial);
         }
         objects.push_back(object);
     }
     auto plan = state.resources.prepare(state.nextPass, declarations.data(),
-        static_cast<uint32_t>(declarations.size()), graphicsEffects);
+                                        static_cast<uint32_t>(declarations.size()), graphicsEffects);
     if (!plan.ok) return reject(plan.error);
     struct RestoreScope {
         void* context;
@@ -799,85 +878,78 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
         ~RestoreScope() { restoreState(context, effects); }
     } restore{context, plan.effects};
     const auto completedPhase = state.phase == Phase::OpaqueReady || state.phase == Phase::OpaquePost
-        ? Phase::OpaquePost : Phase::WorldPost;
+                                    ? Phase::OpaquePost
+                                    : Phase::WorldPost;
     state.phase = Phase::Failed;
-    int result = -1;
-    try {
-        for (auto* object : objects) {
-            retainObjectForRecording(context, object);
-            state.resourceLeases.try_emplace(object->resource.Get(), object->resource);
+    for (auto* object : objects) {
+        retainObjectForRecording(context, object);
+        state.resourceLeases.try_emplace(object->resource.Get(), object->resource);
+    }
+    if (nativeContext->inRenderPass) {
+        const auto ended = endRenderPass(nativeContext);
+        if (!ended) {
+            state.resources.fail();
+            return reject("could not settle the preceding render pass");
         }
-        if (nativeContext->inRenderPass) {
-            const auto ended = endRenderPass(nativeContext);
-            if (!ended) {
+        for (uint32_t index = 0; index < declarations.size(); ++index) {
+            auto& use = declarations[index];
+            use.initialState = resourceSubresourceState(context, use.resource, use.subresource,
+                                                        initialStates[index]);
+        }
+        plan = state.resources.prepare(state.nextPass, declarations.data(),
+                                       static_cast<uint32_t>(declarations.size()), graphicsEffects);
+        if (!plan.ok) {
+            state.resources.fail();
+            return reject(plan.error);
+        }
+    }
+    for (const auto& barrier : plan.barriers) {
+        auto* resource = static_cast<ID3D12Resource*>(barrier.resource);
+        if (barrier.uav) {
+            D3D12_RESOURCE_BARRIER nativeBarrier{};
+            nativeBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            nativeBarrier.UAV.pResource = resource;
+            frame_calls::resourceBarrier(nativeContext->commandList, 1, &nativeBarrier);
+        } else {
+            const auto transitioned = transitionResourceRange(context, resource, barrier.subresource,
+                                                              1, barrier.before, barrier.after);
+            if (!transitioned) {
                 state.resources.fail();
-                return reject("could not settle the preceding render pass");
-            }
-            for (uint32_t index = 0; index < declarations.size(); ++index) {
-                auto& use = declarations[index];
-                use.initialState = resourceSubresourceState(context, use.resource, use.subresource, initialStates[index]);
-            }
-            plan = state.resources.prepare(state.nextPass, declarations.data(),
-                static_cast<uint32_t>(declarations.size()), graphicsEffects);
-            if (!plan.ok) {
-                state.resources.fail();
-                return reject(plan.error);
+                return reject("declared resource transition failed");
             }
         }
-        for (const auto& barrier : plan.barriers) {
-            auto* resource = static_cast<ID3D12Resource*>(barrier.resource);
-            if (barrier.uav) {
-                D3D12_RESOURCE_BARRIER nativeBarrier{};
-                nativeBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                nativeBarrier.UAV.pResource = resource;
-                nativeContext->commandList->ResourceBarrier(1, &nativeBarrier);
-            } else {
-                const auto transitioned = transitionResourceRange(context, resource, barrier.subresource,
-                    1, barrier.before, barrier.after);
-                if (!transitioned) {
+    }
+    const int result = adapter(context, payload);
+    if (result > 0) {
+        for (uint32_t index = 0; index < plan.uses.size(); ++index) {
+            auto& use = plan.uses[index];
+            const auto& source = uses[sources[index]];
+            if (source.externalState == ExternalResourceState::Adopt) {
+                const auto adopted = adoptResourceRangeState(context, use.resource, use.subresource,
+                                                             1, initialStates[index], source.finalState);
+                if (!adopted) {
                     state.resources.fail();
-                    return reject("declared resource transition failed");
+                    return reject("external resource state adoption failed");
                 }
             }
-        }
-        result = adapter(context, payload);
-        if (result > 0) {
-            for (uint32_t index = 0; index < plan.uses.size(); ++index) {
-                auto& use = plan.uses[index];
-                const auto& source = uses[sources[index]];
-                if (source.externalState == ExternalResourceState::Adopt) {
-                    const auto adopted = adoptResourceRangeState(context, use.resource, use.subresource,
-                        1, initialStates[index], source.finalState);
-                    if (!adopted) {
-                        state.resources.fail();
-                        return reject("external resource state adoption failed");
-                    }
-                }
-                const uint32_t actual = resourceSubresourceState(context, use.resource,
-                    use.subresource, initialStates[index]);
-                if (source.finalState != UINT32_MAX && actual != source.finalState) {
-                    state.resources.fail();
-                    return reject("external adapter violated its declared final state");
-                }
-                use.postExternalState = actual;
-            }
-            if (!state.resources.commit(plan)) {
+            const uint32_t actual = resourceSubresourceState(context, use.resource,
+                                                             use.subresource, initialStates[index]);
+            if (source.finalState != UINT32_MAX && actual != source.finalState) {
                 state.resources.fail();
-                return reject("resource schedule commit failed");
+                return reject("external adapter violated its declared final state");
             }
+            use.postExternalState = actual;
         }
-    } catch (const std::exception& failure) {
-        state.resources.fail();
-        return reject(failure.what());
-    } catch (...) {
-        state.resources.fail();
-        return reject("post recording threw; reset is required");
+        if (!state.resources.commit(plan)) {
+            state.resources.fail();
+            return reject("resource schedule commit failed");
+        }
     }
     if (result <= 0) {
         state.resources.fail();
         char reason[128]{};
         std::snprintf(reason, sizeof(reason),
-            "selected post adapter result=%d; recording failed; reset is required", result);
+                      "selected post adapter result=%d; recording failed; reset is required", result);
         reject(reason);
         return result < 0 ? result : -1;
     }
@@ -890,7 +962,8 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
 int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
                       uint32_t useCount, uint32_t graphicsEffects, DeclaredPassToken** token) {
     if (token) *token = nullptr;
-    if (!context || (useCount != 0 && !uses) || !token || pass == 0) return reject("declared pass supplied incomplete arguments");
+    if (!context || (useCount != 0 && !uses) || !token || pass == 0) return reject(
+        "declared pass supplied incomplete arguments");
     auto& state = stateFor(context);
     auto* nativeContext = static_cast<CommandContext*>(context);
     if (state.context != context || state.phase == Phase::Idle || state.phase == Phase::Failed ||
@@ -912,48 +985,58 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
         auto* object = resourceObject(use.object);
         auto* rawResource = static_cast<ID3D12Resource*>(use.resource);
         if ((use.object && !object) || (object && rawResource && object->resource.Get() != rawResource)) {
-            state.resources.fail(); state.phase = Phase::Failed;
+            state.resources.fail();
+            state.phase = Phase::Failed;
             return reject("declared pass object and raw resource disagree");
         }
         auto* resource = object ? object->resource.Get() : rawResource;
         if (!resource || use.version != state.frame.resourceVersion) {
-            state.resources.fail(); state.phase = Phase::Failed;
+            state.resources.fail();
+            state.phase = Phase::Failed;
             return reject("invalid declared pass resource identity, version, or layout");
         }
         auto* layout = resourceLayout(state, resource);
         if (!layout) {
-            state.resources.fail(); state.phase = Phase::Failed;
+            state.resources.fail();
+            state.phase = Phase::Failed;
             return reject("invalid declared pass resource identity, version, or layout");
         }
         const auto total = layout->subresources;
         D3D12_HEAP_TYPE heapType = object ? object->heapType : D3D12_HEAP_TYPE_DEFAULT;
         if (!object) {
             if (use.initialState == UINT32_MAX) {
-                state.resources.fail(); state.phase = Phase::Failed;
+                state.resources.fail();
+                state.phase = Phase::Failed;
                 return reject("raw declared resources require known heap properties and an initial state");
             }
             if (!layout->rawHeap) {
                 D3D12_HEAP_PROPERTIES heap{};
                 if (FAILED(resource->GetHeapProperties(&heap, nullptr))) {
-                    state.resources.fail(); state.phase = Phase::Failed;
-                    return reject("raw declared resources require known heap properties and an initial state");
+                    state.resources.fail();
+                    state.phase = Phase::Failed;
+                    return reject(
+                        "raw declared resources require known heap properties and an initial state");
                 }
                 layout->rawHeap = heap.Type;
             }
             heapType = *layout->rawHeap;
         }
         if (!compatibleResourceState(layout->flags, heapType, use.requiredState, use.finalState)) {
-            state.resources.fail(); state.phase = Phase::Failed;
+            state.resources.fail();
+            state.phase = Phase::Failed;
             return reject("declared resource state conflicts with its heap or resource flags");
         }
         const uint32_t first = use.firstSubresource == UINT32_MAX ? 0 : use.firstSubresource;
         const uint32_t count = use.firstSubresource == UINT32_MAX && use.subresourceCount == 0
-            ? total : use.subresourceCount;
+                                   ? total
+                                   : use.subresourceCount;
         if (first >= total || count == 0 || count > total - first ||
             (use.firstSubresource == UINT32_MAX && count != total) ||
-            (use.externalState != ExternalResourceState::Tracked && use.externalState != ExternalResourceState::Adopt) ||
+            (use.externalState != ExternalResourceState::Tracked && use.externalState !=
+             ExternalResourceState::Adopt) ||
             (use.externalState == ExternalResourceState::Adopt && use.finalState == UINT32_MAX)) {
-            state.resources.fail(); state.phase = Phase::Failed;
+            state.resources.fail();
+            state.phase = Phase::Failed;
             return reject("invalid declared pass subresource or external effect");
         }
         uint32_t initial = D3D12_RESOURCE_STATE_COMMON;
@@ -961,14 +1044,16 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
         if (heapType == D3D12_HEAP_TYPE_READBACK) initial = D3D12_RESOURCE_STATE_COPY_DEST;
         if (!object) initial = use.initialState;
         if (!compatibleResourceState(layout->flags, heapType, initial, UINT32_MAX)) {
-            state.resources.fail(); state.phase = Phase::Failed;
+            state.resources.fail();
+            state.phase = Phase::Failed;
             return reject("declared initial resource state conflicts with its heap or resource flags");
         }
         for (uint32_t subresource = first; subresource < first + count; ++subresource) {
             const uint32_t tracked = resourceSubresourceState(context, resource, subresource, initial);
             const auto alias = std::find_if(declarations.begin(), declarations.end(), [&](const auto& prior) {
                 return prior.resource == resource && prior.subresource == subresource &&
-                    prior.version == use.version && prior.totalSubresources == total && prior.initialState == tracked;
+                       prior.version == use.version && prior.totalSubresources == total && prior.initialState
+                       == tracked;
             });
             if (alias != declarations.end()) {
                 const auto aliasIndex = static_cast<size_t>(alias - declarations.begin());
@@ -988,9 +1073,9 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
                 }
             }
             declarations.push_back({resource, use.version, subresource, 1, total,
-                static_cast<scheduler::Access>(use.access), use.requiredState, tracked,
-                use.finalState == UINT32_MAX ? use.requiredState : use.finalState,
-                scheduler::ExternalState::Known});
+                                    static_cast<scheduler::Access>(use.access), use.requiredState, tracked,
+                                    use.finalState == UINT32_MAX ? use.requiredState : use.finalState,
+                                    scheduler::ExternalState::Known});
             initialStates.push_back(initial);
             expandedSources.push_back(use);
         }
@@ -1000,10 +1085,15 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
     auto* parent = state.activeToken;
     const uint32_t schedulePass = state.nextPass;
     auto plan = state.resources.prepare(schedulePass, declarations.data(),
-        static_cast<uint32_t>(declarations.size()), graphicsEffects);
-    if (!plan.ok) { state.resources.fail(); state.phase = Phase::Failed; return reject(plan.error); }
+                                        static_cast<uint32_t>(declarations.size()), graphicsEffects);
+    if (!plan.ok) {
+        state.resources.fail();
+        state.phase = Phase::Failed;
+        return reject(plan.error);
+    }
     if (parent != nullptr && overlapsAncestors(parent, plan.uses)) {
-        state.resources.fail(); state.phase = Phase::Failed;
+        state.resources.fail();
+        state.phase = Phase::Failed;
         return reject("nested declared pass overlaps an active ancestor resource");
     }
     for (const auto& barrier : plan.barriers) {
@@ -1012,18 +1102,21 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
             D3D12_RESOURCE_BARRIER nativeBarrier{};
             nativeBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             nativeBarrier.UAV.pResource = resource;
-            nativeContext->commandList->ResourceBarrier(1, &nativeBarrier);
+            frame_calls::resourceBarrier(nativeContext->commandList, 1, &nativeBarrier);
         } else if (!transitionResourceRange(context, resource, barrier.subresource, 1,
-                                             barrier.before, barrier.after)) {
-            state.resources.fail(); state.phase = Phase::Failed;
+                                            barrier.before, barrier.after)) {
+            state.resources.fail();
+            state.phase = Phase::Failed;
             return reject("declared pass resource transition failed");
         }
     }
     if (!state.resources.commit(plan)) {
-        state.resources.fail(); state.phase = Phase::Failed;
+        state.resources.fail();
+        state.phase = Phase::Failed;
         return reject("declared pass schedule commit failed");
     }
-    auto owner = std::make_shared<DeclaredPassToken>(DeclaredPassToken{&state, context, parent, pass, schedulePass,
+    auto owner = std::make_shared<DeclaredPassToken>(DeclaredPassToken{
+        &state, context, parent, pass, schedulePass,
         graphicsEffects, std::move(plan), std::move(expandedSources), std::move(initialStates), false});
     auto* pending = owner.get();
     state.declaredTokens.push_back(std::move(owner));
@@ -1040,9 +1133,11 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
 int finishDeclaredPass(void* context, DeclaredPassToken* token) {
     if (!context || !token) return reject("declared pass token is null");
     auto& state = stateFor(context);
-    if (state.activeToken != token || token->finished || token->context != context || token->state != &state ||
+    if (state.activeToken != token || token->finished || token->context != context || token->state != &state
+        ||
         state.phase == Phase::Failed) {
-        state.resources.fail(); state.phase = Phase::Failed;
+        state.resources.fail();
+        state.phase = Phase::Failed;
         return reject("declared pass token is stale, repeated, or from another frame");
     }
     token->finished = true;
@@ -1052,7 +1147,8 @@ int finishDeclaredPass(void* context, DeclaredPassToken* token) {
         if (token->rasterInputs) {
             if (resourceSubresourceState(context, use.resource, use.subresource, use.initialState) !=
                 use.postExternalState) {
-                state.resources.fail(); state.phase = Phase::Failed;
+                state.resources.fail();
+                state.phase = Phase::Failed;
                 return reject("raster input ended in a state different from the frozen read union");
             }
             continue;
@@ -1060,18 +1156,20 @@ int finishDeclaredPass(void* context, DeclaredPassToken* token) {
         const auto& source = token->sources[index];
         if (source.externalState == ExternalResourceState::Adopt &&
             !adoptResourceRangeState(context, use.resource, use.subresource, 1,
-                                      token->initialStates[index], source.finalState)) {
-            state.resources.fail(); state.phase = Phase::Failed;
+                                     token->initialStates[index], source.finalState)) {
+            state.resources.fail();
+            state.phase = Phase::Failed;
             return reject("declared pass external state adoption failed");
         }
         const uint32_t actual = resourceSubresourceState(context, use.resource, use.subresource,
                                                          token->initialStates[index]);
         if (actual != use.postExternalState) {
-            state.resources.fail(); state.phase = Phase::Failed;
+            state.resources.fail();
+            state.phase = Phase::Failed;
             char diagnostic[256]{};
             std::snprintf(diagnostic, sizeof(diagnostic),
-                "declared pass 0x%x resource %u subresource %u ended in 0x%x, expected 0x%x",
-                token->pass, index, use.subresource, actual, use.postExternalState);
+                          "declared pass 0x%x resource %u subresource %u ended in 0x%x, expected 0x%x",
+                          token->pass, index, use.subresource, actual, use.postExternalState);
             return reject(diagnostic);
         }
     }
@@ -1086,8 +1184,10 @@ int beginRasterAttachmentPass(void* context, void** token) {
     if (!nativeContext || !token || !nativeContext->inRenderPass || !nativeContext->vanillaFrameState)
         return reject("raster attachment declaration requires the active native pass and frame");
     auto& state = *static_cast<FrameState*>(nativeContext->vanillaFrameState.get());
-    if (state.context != context || state.activeToken || state.phase == Phase::Idle || state.phase == Phase::Failed) {
-        state.resources.fail(); state.phase = Phase::Failed;
+    if (state.context != context || state.activeToken || state.phase == Phase::Idle || state.phase ==
+        Phase::Failed) {
+        state.resources.fail();
+        state.phase = Phase::Failed;
         return reject("raster attachment declaration has a stale or nested frame owner");
     }
     auto& uses = state.rasterAttachmentUses;
@@ -1095,10 +1195,12 @@ int beginRasterAttachmentPass(void* context, void** token) {
     uses.reserve(nativeContext->activeAttachmentRanges.size());
     for (const auto& range : nativeContext->activeAttachmentRanges) {
         uses.push_back({range.object, state.frame.resourceVersion, range.firstSubresource,
-            range.subresourceCount, ResourceAccess::ReadWrite, range.state, D3D12_RESOURCE_STATE_COMMON});
+                        range.subresourceCount, ResourceAccess::ReadWrite, range.state,
+                        D3D12_RESOURCE_STATE_COMMON});
     }
     DeclaredPassToken* pending = nullptr;
-    const int result = beginDeclaredPass(context, 0x10000, uses.data(), static_cast<uint32_t>(uses.size()), 0, &pending);
+    const int result = beginDeclaredPass(context, 0x10000, uses.data(), static_cast<uint32_t>(uses.size()), 0,
+                                         &pending);
     *token = pending;
     return result;
 }
@@ -1109,23 +1211,27 @@ int declareAdditionalRasterAttachment(void* context, void* target) {
         return reject("additional raster attachment has no frame or resource");
     auto& state = *static_cast<FrameState*>(nativeContext->vanillaFrameState.get());
     auto* attachment = state.activeToken;
-    auto* object = resourceObject(static_cast<Dx12Object*>(target));
+    auto* object = resourceObject(target);
     if (!attachment || attachment->pass != 0x10000 || attachment->finished || !object ||
         state.context != context || state.phase == Phase::Failed)
         return reject("additional raster attachment has no active attachment declaration");
     if (std::any_of(attachment->plan.uses.begin(), attachment->plan.uses.end(), [&](const auto& use) {
-            return use.resource == object->resource.Get();
-        })) return 1;
+        return use.resource == object->resource.Get();
+    }))
+        return 1;
     const PassResourceUse use{target, state.frame.resourceVersion, 0, 1,
-        ResourceAccess::ReadWrite, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON};
+                              ResourceAccess::ReadWrite, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                              D3D12_RESOURCE_STATE_COMMON};
     attachment->plan.uses.reserve(attachment->plan.uses.size() + 1);
     attachment->sources.reserve(attachment->sources.size() + 1);
     attachment->initialStates.reserve(attachment->initialStates.size() + 1);
     DeclaredPassToken* appended = nullptr;
     if (beginDeclaredPass(context, 0x10000, &use, 1, 0, &appended) != 1) return -1;
-    attachment->plan.uses.insert(attachment->plan.uses.end(), appended->plan.uses.begin(), appended->plan.uses.end());
+    attachment->plan.uses.insert(attachment->plan.uses.end(), appended->plan.uses.begin(),
+                                 appended->plan.uses.end());
     attachment->sources.insert(attachment->sources.end(), appended->sources.begin(), appended->sources.end());
-    attachment->initialStates.insert(attachment->initialStates.end(), appended->initialStates.begin(), appended->initialStates.end());
+    attachment->initialStates.insert(attachment->initialStates.end(), appended->initialStates.begin(),
+                                     appended->initialStates.end());
     appended->finished = true;
     state.activeToken = attachment;
     return 1;
@@ -1151,15 +1257,18 @@ int beginRasterInputPass(void* context, uint32_t indexed, void* indirectCommands
         failRasterInputPass(context);
         return reject(message);
     };
-    if (state.phase == Phase::Failed || state.resources.failed()) return failed("raster input frame is poisoned");
+    if (state.phase == Phase::Failed || state.resources.failed()) return failed(
+        "raster input frame is poisoned");
     if (state.phase == Phase::Idle) return 0;
     if (state.context != context || !nativeContext->listOpen || !nativeContext->inRenderPass ||
-        !nativeContext->commandList) return failed("raster input has no active recording owner");
+        !nativeContext->commandList)
+        return failed("raster input has no active recording owner");
     if (!state.activeToken || state.activeToken->pass != 0x10000) return 0;
     if (const auto collected = collectGraphicsInputs(context, indexed != 0, indirectCommands); !collected)
         return failed(collected.error().message.c_str());
     if (extraBindingCount != 0) {
-        if (const auto appended = appendGraphicsInputBindings(context, extraBindings, extraBindingCount); !appended)
+        if (const auto appended = appendGraphicsInputBindings(context, extraBindings, extraBindingCount); !
+            appended)
             return failed(appended.error().message.c_str());
     }
     auto& declarations = state.rasterDeclarations;
@@ -1177,29 +1286,34 @@ int beginRasterInputPass(void* context, uint32_t indexed, void* indirectCommands
             range.subresourceCount > total - range.firstSubresource)
             return failed("raster input range exceeds the actual resource layout");
         const uint32_t initial = object->heapType == D3D12_HEAP_TYPE_UPLOAD
-            ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
+                                     ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                     : D3D12_RESOURCE_STATE_COMMON;
         for (uint32_t subresource = range.firstSubresource;
              subresource < range.firstSubresource + range.subresourceCount; ++subresource) {
-            declarations.push_back({object->resource.Get(), state.frame.resourceVersion, subresource, 1, total,
-                static_cast<scheduler::Access>(range.access), range.state,
-                resourceSubresourceState(context, object->resource.Get(), subresource, initial),
-                range.state, scheduler::ExternalState::Known});
+            declarations.push_back({object->resource.Get(), state.frame.resourceVersion, subresource, 1,
+                                    total,
+                                    static_cast<scheduler::Access>(range.access), range.state,
+                                    resourceSubresourceState(context, object->resource.Get(), subresource,
+                                                             initial),
+                                    range.state, scheduler::ExternalState::Known});
         }
     }
     if (declarations.empty()) return 1;
-    if (overlapsAncestors(state.activeToken, declarations)) return failed("raster inputs overlap an active attachment");
+    if (overlapsAncestors(state.activeToken, declarations)) return failed(
+        "raster inputs overlap an active attachment");
     if (!state.rasterInputToken) state.rasterInputToken = std::make_shared<DeclaredPassToken>();
     auto& pending = *state.rasterInputToken;
     state.resources.prepareInto(pending.plan, state.nextPass, declarations.data(),
-        static_cast<uint32_t>(declarations.size()), 0);
+                                static_cast<uint32_t>(declarations.size()), 0);
     if (!pending.plan.ok) return failed(pending.plan.error);
     for (const auto& barrier : pending.plan.barriers) {
         if (barrier.uav) {
             D3D12_RESOURCE_BARRIER nativeBarrier{};
             nativeBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             nativeBarrier.UAV.pResource = static_cast<ID3D12Resource*>(barrier.resource);
-            nativeContext->commandList->ResourceBarrier(1, &nativeBarrier);
-        } else if (!transitionResourceRange(context, barrier.resource, barrier.subresource, 1, barrier.before, barrier.after))
+            frame_calls::resourceBarrier(nativeContext->commandList, 1, &nativeBarrier);
+        } else if (!transitionResourceRange(context, barrier.resource, barrier.subresource, 1, barrier.before,
+                                            barrier.after))
             return failed("raster input transition failed");
     }
     if (!state.resources.commit(pending.plan)) return failed("raster input schedule commit failed");
@@ -1234,7 +1348,7 @@ int executeSmaaWorldPost(void* context, PostAdapter adapter, void* scene) {
          D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET},
     };
     return executeDeclaredWorldPost(context, frozenPass(state, static_cast<uint32_t>(Pass::Smaa)),
-                                     uses, 1, adapter, scene);
+                                    uses, 1, adapter, scene);
 }
 
 void reset(void* context) {

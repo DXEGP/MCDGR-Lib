@@ -20,19 +20,19 @@ using namespace d3d12_mc;
 namespace {
 
 int vanillaSmaaAdapter(void* context, void* payload) {
-    return d3d12_mc::applySmaaToTexture(static_cast<CommandContext*>(context),
-                                        static_cast<Dx12Object*>(payload));
+    return applySmaaToTexture(static_cast<CommandContext*>(context),
+                              static_cast<Dx12Object*>(payload));
 }
 
 int reportVanillaPostResult(const char* operation, int result) {
     if (result < 0) {
-        std::string detail = d3d12_mc::vanilla::lastFailureText();
+        std::string detail = vanilla::lastFailureText();
         if (std::strcmp(operation, "mcdr_dx12ApplySmaaToTexture") == 0) {
-            const std::string provider = d3d12_mc::antiAliasingLastFailureText();
+            const std::string provider = antiAliasingLastFailureText();
             if (!provider.empty()) detail = provider;
         }
         mcdr::abi::setLastError(operation,
-            detail.empty() ? std::string("selected post adapter failed") : detail);
+                                detail.empty() ? std::string("selected post adapter failed") : detail);
     }
     return result;
 }
@@ -40,36 +40,23 @@ int reportVanillaPostResult(const char* operation, int result) {
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12PrepareFramePrograms(mcdr_command_ctx* context,
-    uint64_t generation, uint32_t flags, void** candidate) {
-    constexpr const char* operation = "mcdr_dx12PrepareFramePrograms";
+                                                           uint64_t generation, uint32_t flags,
+                                                           void** candidate) {
+    constexpr auto operation = "mcdr_dx12PrepareFramePrograms";
     if (candidate) *candidate = nullptr;
-    try {
-        const auto result = vanilla::prepareFramePrograms(context, generation, flags, candidate);
-        if (result != MCDR_FRAME_PROGRAMS_SUCCESS)
-            mcdr::abi::setLastError(operation, vanilla::frameProgramsFailureText());
-        return result;
-    } catch (const std::exception& failure) {
-        mcdr::abi::setLastError(operation, failure.what());
-        return MCDR_FRAME_PROGRAMS_COMPILATION_FAILED;
-    } catch (...) {
-        mcdr::abi::setLastError(operation, "Frame program preparation failed");
-        return MCDR_FRAME_PROGRAMS_COMPILATION_FAILED;
+    const auto result = vanilla::prepareFramePrograms(context, generation, flags, candidate);
+    if (result != MCDR_FRAME_PROGRAMS_SUCCESS) {
+        mcdr::abi::setLastError(operation, vanilla::frameProgramsFailureText());
     }
+    return result;
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12CommitFramePrograms(mcdr_command_ctx* context, void* candidate) {
-    try {
-        const auto result = vanilla::commitFramePrograms(context, candidate);
-        if (result != MCDR_FRAME_PROGRAMS_SUCCESS)
-            mcdr::abi::setLastError("mcdr_dx12CommitFramePrograms", vanilla::frameProgramsFailureText());
-        return result;
-    } catch (const std::exception& failure) {
-        mcdr::abi::setLastError("mcdr_dx12CommitFramePrograms", failure.what());
-        return MCDR_FRAME_PROGRAMS_INVALID_REQUEST;
-    } catch (...) {
-        mcdr::abi::setLastError("mcdr_dx12CommitFramePrograms", "Frame program validation failed");
-        return MCDR_FRAME_PROGRAMS_INVALID_REQUEST;
+    const auto result = vanilla::commitFramePrograms(context, candidate);
+    if (result != MCDR_FRAME_PROGRAMS_SUCCESS) {
+        mcdr::abi::setLastError("mcdr_dx12CommitFramePrograms", vanilla::frameProgramsFailureText());
     }
+    return result;
 }
 
 extern "C" void MCDR_CALL mcdr_dx12AbortFramePrograms(void* candidate) {
@@ -77,34 +64,34 @@ extern "C" void MCDR_CALL mcdr_dx12AbortFramePrograms(void* candidate) {
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaBeginFrame(mcdr_command_ctx* context,
-                                                          const mcdr_vanilla_frame_input* input) {
+                                                        const mcdr_vanilla_frame_input* input) {
     return reportVanillaPostResult("mcdr_dx12VanillaBeginFrame",
-        vanilla::beginFrame(context, input, sizeof(*input)));
+                                   vanilla::beginFrame(context, input, sizeof(*input)));
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaWorldReady(mcdr_command_ctx* context,
-                                                          const mcdr_frame_identity* input) {
+                                                        const mcdr_frame_identity* input) {
     return reportVanillaPostResult("mcdr_dx12VanillaWorldReady",
-        vanilla::markWorldReady(context, input, sizeof(*input)));
+                                   vanilla::markWorldReady(context, input, sizeof(*input)));
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaGuiReady(mcdr_command_ctx* context,
-                                                        const mcdr_frame_identity* input) {
+                                                      const mcdr_frame_identity* input) {
     return reportVanillaPostResult("mcdr_dx12VanillaGuiReady",
-        vanilla::markGuiReady(context, input, sizeof(*input)));
+                                   vanilla::markGuiReady(context, input, sizeof(*input)));
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaPublishPreparedFrame(mcdr_command_ctx* context,
-                                                                    const mcdr_prepared_frame* input) {
+                                                                  const mcdr_prepared_frame* input) {
     return reportVanillaPostResult("mcdr_dx12VanillaPublishPreparedFrame",
-        vanilla::publishPreparedFrame(context, input, sizeof(*input)));
+                                   vanilla::publishPreparedFrame(context, input, sizeof(*input)));
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaEvaluateReconstruction(
     mcdr_command_ctx* context, const mcdr_reconstruction_request* input) {
     return reportVanillaPostResult("mcdr_dx12VanillaEvaluateReconstruction",
-        vanilla::executePreparedReconstruction(context, input, sizeof(*input),
-            d3d12_mc::evaluatePreparedReconstruction));
+                                   vanilla::executePreparedReconstruction(context, input, sizeof(*input),
+                                       evaluatePreparedReconstruction));
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12SettleDisplayFrameV1(
@@ -135,7 +122,7 @@ extern "C" int32_t MCDR_CALL mcdr_dx12VanillaResetFrame(mcdr_command_ctx* contex
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaPrepareWorldOutput(
     mcdr_command_ctx* context, const mcdr_world_output_input* input) {
     return reportVanillaPostResult("mcdr_dx12VanillaPrepareWorldOutput",
-        vanilla::prepareWorldOutput(context, input, sizeof(*input)));
+                                   vanilla::prepareWorldOutput(context, input, sizeof(*input)));
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaBeginRasterPass(
@@ -154,17 +141,18 @@ extern "C" int32_t MCDR_CALL mcdr_dx12VanillaBeginDeclaredPass(
     mcdr_command_ctx* context, uint32_t pass, const mcdr_vanilla_resource_use* uses,
     uint32_t useCount, uint32_t graphicsEffects, void** token) {
     if (context == nullptr || uses == nullptr || token == nullptr || useCount == 0) return -1;
-    std::vector<d3d12_mc::vanilla::PassResourceUse> declarations;
+    std::vector<vanilla::PassResourceUse> declarations;
     declarations.reserve(useCount);
     for (uint32_t index = 0; index < useCount; ++index) {
         const auto& use = uses[index];
         declarations.push_back({use.object, use.version, use.firstSubresource, use.subresourceCount,
-            static_cast<d3d12_mc::vanilla::ResourceAccess>(use.access), use.requiredState,
-            use.finalState, static_cast<d3d12_mc::vanilla::ExternalResourceState>(use.externalState)});
+                                static_cast<vanilla::ResourceAccess>(use.access), use.requiredState,
+                                use.finalState,
+                                static_cast<vanilla::ExternalResourceState>(use.externalState)});
     }
-    d3d12_mc::vanilla::DeclaredPassToken* opaque = nullptr;
-    const auto result = d3d12_mc::vanilla::beginDeclaredPass(context, pass, declarations.data(),
-        useCount, graphicsEffects, &opaque);
+    vanilla::DeclaredPassToken* opaque = nullptr;
+    const auto result = vanilla::beginDeclaredPass(context, pass, declarations.data(),
+                                                   useCount, graphicsEffects, &opaque);
     *token = opaque;
     if (result != 1) mcdr::abi::setLastError("mcdr_dx12VanillaBeginDeclaredPass", vanilla::lastFailureText());
     return result;
@@ -172,31 +160,33 @@ extern "C" int32_t MCDR_CALL mcdr_dx12VanillaBeginDeclaredPass(
 
 extern "C" int32_t MCDR_CALL mcdr_dx12VanillaFinishDeclaredPass(
     mcdr_command_ctx* context, void* token) {
-    const auto result = d3d12_mc::vanilla::finishDeclaredPass(context,
-        static_cast<d3d12_mc::vanilla::DeclaredPassToken*>(token));
-    if (result != 1) mcdr::abi::setLastError("mcdr_dx12VanillaFinishDeclaredPass", vanilla::lastFailureText());
+    const auto result = vanilla::finishDeclaredPass(context,
+                                                    static_cast<vanilla::DeclaredPassToken*>(token));
+    if (result != 1)
+        mcdr::abi::setLastError("mcdr_dx12VanillaFinishDeclaredPass", vanilla::lastFailureText());
     return result;
 }
 
 extern "C" int32_t MCDR_CALL mcdr_dx12InvalidateReconstructionInputs(mcdr_command_ctx* context) {
     const auto result = d3d12_mc::invalidateReconstructionInputs(context);
-    if (result != 1) return mcdr::abi::failWith("mcdr_dx12InvalidateReconstructionInputs", "Input invalidation rejected");
+    if (result != 1) return mcdr::abi::failWith("mcdr_dx12InvalidateReconstructionInputs",
+                                                "Input invalidation rejected");
     return 1;
 }
 
 extern "C" {
 
 int64_t MCDR_CALL MCDR_D3D12_get_timestamp_frequency(void) {
-    return static_cast<int64_t>(d3d12_mc::getTimestampFrequency());
+    return static_cast<int64_t>(getTimestampFrequency());
 }
 
 mcdr_command_ctx* MCDR_CALL MCDR_D3D12_create_command_encoder(void) {
-    const auto r = d3d12_mc::createCommandEncoder();
+    const auto r = createCommandEncoder();
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::CommandContext>("MCDR_D3D12_create_command_encoder",
-                                                               r.error().message);
+        return mcdr::abi::failWithPtr<CommandContext>("MCDR_D3D12_create_command_encoder",
+                                                      r.error().message);
     }
-    return static_cast<d3d12_mc::CommandContext*>(*r);
+    return static_cast<mcdr_command_ctx*>(*r);
 }
 
 void MCDR_CALL mcdr_dx12DestroyCommandEncoder(mcdr_command_ctx* ctx) { d3d12_mc::destroyCommandEncoder(ctx); }
@@ -229,12 +219,12 @@ uint64_t MCDR_CALL mcdr_dx12Submit(mcdr_command_ctx* ctx) {
     if (!r && !r.error().message.empty()) {
         mcdr::abi::failVoid("mcdr_dx12Submit", r.error().message);
     }
-    return static_cast<uint64_t>(r.value_or(0));
+    return r.value_or(0);
 }
 
 int32_t MCDR_CALL mcdr_dx12WaitForFence(mcdr_command_ctx* ctx, uint64_t value, int64_t timeoutNs) {
     const auto r = d3d12_mc::waitForContextFenceValue(ctx, static_cast<UINT64>(value),
-                                                     static_cast<UINT64>(timeoutNs));
+                                                      static_cast<UINT64>(timeoutNs));
     if (!r) {
         mcdr::abi::failVoid("mcdr_dx12WaitForFence", r.error().message);
         return 0;
@@ -251,12 +241,12 @@ int32_t MCDR_CALL mcdr_dx12SubmitV1(mcdr_command_ctx* ctx, uint64_t* submittedFe
 }
 
 int32_t MCDR_CALL mcdr_dx12SettleCommandSubmissionV1(mcdr_command_ctx* ctx,
-    uint64_t timeoutMs, uint64_t* submittedFence) {
+                                                     uint64_t timeoutMs, uint64_t* submittedFence) {
     return d3d12_mc::settleCommandSubmissionV1(ctx, timeoutMs, submittedFence);
 }
 
 uint64_t MCDR_CALL mcdr_dx12GetFenceValue(mcdr_command_ctx* ctx) {
-    return static_cast<uint64_t>(d3d12_mc::currentFenceValue(ctx));
+    return d3d12_mc::currentFenceValue(ctx);
 }
 
 int64_t MCDR_CALL mcdr_dx12GetTimestampNow(mcdr_command_ctx* ctx) {
@@ -264,13 +254,13 @@ int64_t MCDR_CALL mcdr_dx12GetTimestampNow(mcdr_command_ctx* ctx) {
     if (!r && !r.error().message.empty()) {
         mcdr::abi::failVoid("mcdr_dx12GetTimestampNow", r.error().message);
     }
-    return static_cast<int64_t>(r.value_or(0));
+    return r.value_or(0);
 }
 
 int32_t MCDR_CALL mcdr_dx12IsListOpen(mcdr_command_ctx* ctx) { return d3d12_mc::isListOpen(ctx) ? 1 : 0; }
 
 uint64_t MCDR_CALL mcdr_dx12TerrainOcclusionEpoch(void* context) {
-    return d3d12_mc::terrainOcclusionEpoch(static_cast<CommandContext*>(context));
+    return terrainOcclusionEpoch(static_cast<CommandContext*>(context));
 }
 
 void MCDR_CALL mcdr_dx12CopyBuffer(mcdr_command_ctx* ctx, mcdr_object* src, int64_t srcOffset,
@@ -283,7 +273,8 @@ void MCDR_CALL mcdr_dx12CopyBuffer(mcdr_command_ctx* ctx, mcdr_object* src, int6
 }
 
 int32_t MCDR_CALL mcdr_dx12CopyBufferChecked(mcdr_command_ctx* ctx, mcdr_object* src,
-    int64_t srcOffset, mcdr_object* dst, int64_t dstOffset, int64_t size) {
+                                             int64_t srcOffset, mcdr_object* dst, int64_t dstOffset,
+                                             int64_t size) {
     const auto result = d3d12_mc::copyBufferToBuffer(ctx, src, srcOffset, dst, dstOffset, size);
     if (!result) {
         mcdr::abi::failVoid("mcdr_dx12CopyBufferChecked", result.error().message);
@@ -296,7 +287,8 @@ void MCDR_CALL mcdr_dx12WriteToTexture(mcdr_command_ctx* ctx, mcdr_object* stagi
                                        int64_t stagingOffset, int32_t width, int32_t height,
                                        mcdr_object* dstTexture, int32_t mip, int32_t layer, int32_t dstX,
                                        int32_t dstY) {
-    if (const auto r = d3d12_mc::copyBufferToTexture(ctx, stagingBuffer, stagingOffset, width, height, dstTexture,
+    if (const auto r = d3d12_mc::copyBufferToTexture(ctx, stagingBuffer, stagingOffset, width, height,
+                                                     dstTexture,
                                                      mip, layer, dstX, dstY, width, height);
         !r) {
         mcdr::abi::failVoid("mcdr_dx12WriteToTexture", r.error().message);
@@ -304,11 +296,11 @@ void MCDR_CALL mcdr_dx12WriteToTexture(mcdr_command_ctx* ctx, mcdr_object* stagi
 }
 
 int32_t MCDR_CALL mcdr_dx12WriteToTextureChecked(mcdr_command_ctx* ctx, mcdr_object* stagingBuffer,
-                                               int64_t stagingOffset, int32_t width, int32_t height,
-                                               mcdr_object* dstTexture, int32_t mip, int32_t layer,
-                                               int32_t dstX, int32_t dstY) {
+                                                 int64_t stagingOffset, int32_t width, int32_t height,
+                                                 mcdr_object* dstTexture, int32_t mip, int32_t layer,
+                                                 int32_t dstX, int32_t dstY) {
     const auto result = d3d12_mc::copyBufferToTexture(ctx, stagingBuffer, stagingOffset, width, height,
-                                                    dstTexture, mip, layer, dstX, dstY, width, height);
+                                                      dstTexture, mip, layer, dstX, dstY, width, height);
     if (!result) return mcdr::abi::failWith("mcdr_dx12WriteToTextureChecked", result.error().message);
     return 1;
 }
@@ -318,7 +310,8 @@ void MCDR_CALL mcdr_dx12CopyBufferToTexture(mcdr_command_ctx* ctx, mcdr_object* 
                                             int32_t mip, int32_t layer, int32_t dstX, int32_t dstY,
                                             int32_t width, int32_t height) {
     if (const auto r =
-            d3d12_mc::copyBufferToTexture(ctx, srcBuffer, srcOffset, srcWidth, srcHeight, dstTexture, mip, layer,
+            d3d12_mc::copyBufferToTexture(ctx, srcBuffer, srcOffset, srcWidth, srcHeight, dstTexture, mip,
+                                          layer,
                                           dstX, dstY, width, height);
         !r) {
         mcdr::abi::failVoid("mcdr_dx12CopyBufferToTexture", r.error().message);
@@ -326,11 +319,12 @@ void MCDR_CALL mcdr_dx12CopyBufferToTexture(mcdr_command_ctx* ctx, mcdr_object* 
 }
 
 int32_t MCDR_CALL mcdr_dx12CopyBufferToTextureChecked(mcdr_command_ctx* ctx, mcdr_object* srcBuffer,
-                                                    int64_t srcOffset, int32_t srcWidth, int32_t srcHeight,
-                                                    mcdr_object* dstTexture, int32_t mip, int32_t layer,
-                                                    int32_t dstX, int32_t dstY, int32_t width, int32_t height) {
+                                                      int64_t srcOffset, int32_t srcWidth, int32_t srcHeight,
+                                                      mcdr_object* dstTexture, int32_t mip, int32_t layer,
+                                                      int32_t dstX, int32_t dstY, int32_t width,
+                                                      int32_t height) {
     const auto result = d3d12_mc::copyBufferToTexture(ctx, srcBuffer, srcOffset, srcWidth, srcHeight,
-                                                    dstTexture, mip, layer, dstX, dstY, width, height);
+                                                      dstTexture, mip, layer, dstX, dstY, width, height);
     if (!result) return mcdr::abi::failWith("mcdr_dx12CopyBufferToTextureChecked", result.error().message);
     return 1;
 }
@@ -339,7 +333,7 @@ void MCDR_CALL mcdr_dx12CopyTextureToBuffer(mcdr_command_ctx* ctx, mcdr_object* 
                                             int32_t layer, int32_t srcX, int32_t srcY, int32_t width,
                                             int32_t height, mcdr_object* dstBuffer, int64_t dstOffset) {
     if (const auto r = d3d12_mc::copyTextureToBuffer(ctx, srcTexture, mip, layer, srcX, srcY, width, height,
-                                                    dstBuffer, dstOffset);
+                                                     dstBuffer, dstOffset);
         !r) {
         mcdr::abi::failVoid("mcdr_dx12CopyTextureToBuffer", r.error().message);
     }
@@ -349,7 +343,8 @@ void MCDR_CALL mcdr_dx12CopyTextureToTexture(mcdr_command_ctx* ctx, mcdr_object*
                                              mcdr_object* dstTexture, int32_t mip, int32_t layer,
                                              int32_t srcX, int32_t srcY, int32_t dstX, int32_t dstY,
                                              int32_t width, int32_t height) {
-    if (const auto r = d3d12_mc::copyTextureToTexture(ctx, srcTexture, dstTexture, mip, layer, srcX, srcY, dstX,
+    if (const auto r = d3d12_mc::copyTextureToTexture(ctx, srcTexture, dstTexture, mip, layer, srcX, srcY,
+                                                      dstX,
                                                       dstY, width, height);
         !r) {
         mcdr::abi::failVoid("mcdr_dx12CopyTextureToTexture", r.error().message);
@@ -357,21 +352,21 @@ void MCDR_CALL mcdr_dx12CopyTextureToTexture(mcdr_command_ctx* ctx, mcdr_object*
 }
 
 int32_t MCDR_CALL mcdr_dx12CopyTextureToTextureChecked(mcdr_command_ctx* ctx, mcdr_object* srcTexture,
-                                                     mcdr_object* dstTexture, int32_t mip, int32_t layer,
-                                                     int32_t srcX, int32_t srcY, int32_t dstX, int32_t dstY,
-                                                     int32_t width, int32_t height) {
+                                                       mcdr_object* dstTexture, int32_t mip, int32_t layer,
+                                                       int32_t srcX, int32_t srcY, int32_t dstX, int32_t dstY,
+                                                       int32_t width, int32_t height) {
     const auto result = d3d12_mc::copyTextureToTexture(ctx, srcTexture, dstTexture, mip, layer,
-                                                     srcX, srcY, dstX, dstY, width, height);
+                                                       srcX, srcY, dstX, dstY, width, height);
     if (!result) return mcdr::abi::failWith("mcdr_dx12CopyTextureToTextureChecked", result.error().message);
     return 1;
 }
 
 int32_t MCDR_CALL mcdr_dx12ApplySmaaToTexture(mcdr_command_ctx* ctx, mcdr_object* texture) {
-    if (d3d12_mc::deviceContext().aaMode != 1) {
+    if (deviceContext().aaMode != 1) {
         return 0;
     }
     return reportVanillaPostResult("mcdr_dx12ApplySmaaToTexture",
-        vanilla::executeSmaaWorldPost(ctx, vanillaSmaaAdapter, texture));
+                                   vanilla::executeSmaaWorldPost(ctx, vanillaSmaaAdapter, texture));
 }
 
 int32_t MCDR_CALL mcdr_dx12BlitTextureToTexture(mcdr_command_ctx* ctx, mcdr_object* src,
@@ -398,7 +393,7 @@ int32_t MCDR_CALL mcdr_dx12QueryDlss(char* note, int32_t noteCap) {
     if (noteCap < 0 || (noteCap > 0 && note == nullptr)) {
         return -1;
     }
-    return d3d12_mc::queryDlss(note, static_cast<int>(noteCap));
+    return queryDlss(note, noteCap);
 }
 
 void MCDR_CALL mcdr_dx12ClearColorTexture(mcdr_command_ctx* ctx, mcdr_object* texture, float r, float g,
@@ -464,11 +459,11 @@ mcdr_object* MCDR_CALL mcdr_dx12GetActiveColorTexture(mcdr_command_ctx* ctx) {
 }
 
 mcdr_query_pool* MCDR_CALL mcdr_dx12CreateQueryPool(int32_t size) {
-    const auto r = d3d12_mc::createQueryPool(size);
+    const auto r = createQueryPool(size);
     if (!r) {
-        return mcdr::abi::failWithPtr<d3d12_mc::QueryPool>("mcdr_dx12CreateQueryPool", r.error().message);
+        return mcdr::abi::failWithPtr<QueryPool>("mcdr_dx12CreateQueryPool", r.error().message);
     }
-    return static_cast<d3d12_mc::QueryPool*>(*r);
+    return static_cast<mcdr_query_pool*>(*r);
 }
 
 void MCDR_CALL mcdr_dx12DestroyQueryPool(mcdr_query_pool* pool) { d3d12_mc::destroyQueryPool(pool); }
@@ -505,12 +500,12 @@ int32_t MCDR_CALL mcdr_dx12ReadQueryValues(mcdr_query_pool* pool, int32_t start,
 }
 
 void MCDR_CALL mcdr_dx12InitAsyncRenderer(int32_t workerCount) {
-    if (!d3d12_mc::initAsyncRenderer(static_cast<UINT>(workerCount))) {
+    if (!initAsyncRenderer(static_cast<UINT>(workerCount))) {
         mcdr::abi::failVoid("mcdr_dx12InitAsyncRenderer", std::string());
     }
 }
 
-int32_t MCDR_CALL mcdr_dx12DestroyAsyncRenderer(void) { return d3d12_mc::destroyAsyncRenderer() ? 1 : 0; }
+int32_t MCDR_CALL mcdr_dx12DestroyAsyncRenderer(void) { return destroyAsyncRenderer() ? 1 : 0; }
 
 int32_t MCDR_CALL mcdr_dx12AsyncRenderBeginFrame(mcdr_command_ctx* ctx) {
     const auto r = d3d12_mc::asyncRenderBeginFrame(ctx);
@@ -541,7 +536,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncSendCommandsReady(mcdr_command_ctx* ctx) {
     return 1;
 }
 
-void MCDR_CALL mcdr_dx12ClearAsyncRenderCtx(void) { d3d12_mc::clearAsyncRenderCtx(); }
+void MCDR_CALL mcdr_dx12ClearAsyncRenderCtx(void) { clearAsyncRenderCtx(); }
 
 int32_t MCDR_CALL mcdr_dx12DispatchCompute(mcdr_command_ctx* ctx, mcdr_object* pipeline,
                                            mcdr_object* uavTexture, const int32_t* constants,
@@ -550,10 +545,10 @@ int32_t MCDR_CALL mcdr_dx12DispatchCompute(mcdr_command_ctx* ctx, mcdr_object* p
 }
 
 int32_t MCDR_CALL mcdr_dx12DispatchComputeTexture3(mcdr_command_ctx* ctx, mcdr_object* pipeline,
-                                              mcdr_object* srv0, mcdr_object* srv1,
-                                              mcdr_object* srv2, mcdr_object* image,
-                                              const int32_t* constants, int32_t constantCount,
-                                              int32_t x, int32_t y, int32_t z) {
+                                                   mcdr_object* srv0, mcdr_object* srv1,
+                                                   mcdr_object* srv2, mcdr_object* image,
+                                                   const int32_t* constants, int32_t constantCount,
+                                                   int32_t x, int32_t y, int32_t z) {
     return d3d12_mc::dispatchComputeShadingRate(ctx, pipeline, srv0, srv1, srv2, image, constants,
                                                 constantCount, x, y, z);
 }
