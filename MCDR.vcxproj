@@ -178,7 +178,7 @@
            CreateSwapChainForHwnd returning E_ACCESSDENIED. version: the
            GetFileVersionInfoW family, used by the SDK probe to report the
            FidelityFX / XeSS runtime versions from their file resources. -->
-      <AdditionalDependencies>d3d12.lib;dxgi.lib;d3dcompiler.lib;dcomp.lib;user32.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d12.lib;dxgi.lib;d3dcompiler.lib;dcomp.lib;user32.lib;version.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>

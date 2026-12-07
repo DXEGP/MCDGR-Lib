@@ -1,8 +1,11 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include <bcrypt.h>
+#include <algorithm>
 #include <charconv>
 #include <memory>
+#include <optional>
 #if __has_include(<dxcapi.h>)
 #include <dxcapi.h>
 #include <d3d12shader.h>
@@ -217,24 +220,65 @@ uint64_t fnv1a64(const void* data, size_t len, uint64_t h = 1469598103934665603u
     return h;
 }
 
-std::wstring dxilCachePath(const std::wstring& dir, uint64_t key) {
-    return dir + L"\\" + std::to_wstring(key) + L".dxil";
+constexpr size_t dxilHashDigits = 40;
+constexpr DWORD maxCachedDxilBytes = 64u << 20;
+constexpr uint64_t fileTimeSecond = 10'000'000;
+constexpr uint64_t cacheRetention = 7 * 24 * 60 * 60 * fileTimeSecond;
+constexpr uint64_t publicationGrace = 60 * fileTimeSecond;
+
+std::string dxilSha1(const std::vector<uint8_t>& bytes) {
+    if (bytes.empty() || bytes.size() > maxCachedDxilBytes) return {};
+    std::array<uint8_t, dxilHashDigits / 2> digest{};
+    if (BCryptHash(BCRYPT_SHA1_ALG_HANDLE, nullptr, 0, const_cast<uint8_t*>(bytes.data()),
+                   static_cast<ULONG>(bytes.size()), digest.data(), static_cast<ULONG>(digest.size())) != 0) return {};
+    constexpr char hex[] = "0123456789abcdef";
+    std::string hash;
+    hash.reserve(dxilHashDigits);
+    for (const auto byte : digest) {
+        hash += hex[byte >> 4];
+        hash += hex[byte & 15];
+    }
+    return hash;
 }
 
-bool dxilCacheLoad(const std::wstring& dir, uint64_t key, std::vector<uint8_t>& out) {
-    if (dir.empty()) return false;
-    const HANDLE f = CreateFileW(dxilCachePath(dir, key).c_str(), GENERIC_READ, FILE_SHARE_READ,
+bool isDxilHash(std::string_view hash) {
+    return hash.size() == dxilHashDigits && std::ranges::all_of(hash, [](char digit) {
+        return (digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f');
+    });
+}
+
+std::optional<std::string> readDxilReference(const std::wstring& path, bool accessed) {
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | (accessed ? FILE_WRITE_ATTRIBUTES : 0),
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    std::array<char, dxilHashDigits + 1> buffer{};
+    DWORD read = 0;
+    const bool loaded = ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) != FALSE;
+    const bool valid = loaded && read == dxilHashDigits && isDxilHash({buffer.data(), read});
+    if (valid && accessed) {
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        SetFileTime(file, nullptr, nullptr, &now);
+    }
+    CloseHandle(file);
+    if (!loaded) return std::nullopt;
+    return valid ? std::string(buffer.data(), read) : std::string();
+}
+
+bool dxilCacheLoad(const std::wstring& path, std::vector<uint8_t>& out, std::string_view hash = {}) {
+    const HANDLE f = CreateFileW(path.c_str(), GENERIC_READ | FILE_WRITE_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER size{};
-    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > (64 << 20)) {
+    if (!GetFileSizeEx(f, &size) || size.QuadPart <= 0 || size.QuadPart > maxCachedDxilBytes) {
         CloseHandle(f);
         return false;
     }
     out.resize(static_cast<size_t>(size.QuadPart));
     DWORD read = 0;
     const BOOL ok = ReadFile(f, out.data(), static_cast<DWORD>(out.size()), &read, nullptr);
-    CloseHandle(f);
     bool validContainer = false;
     if (ok && static_cast<size_t>(read) == out.size() && out.size() >= 32 &&
         std::memcmp(out.data(), "DXBC", 4) == 0) {
@@ -256,30 +300,143 @@ bool dxilCacheLoad(const std::wstring& dir, uint64_t key, std::vector<uint8_t>& 
             }
         }
     }
-    if (!validContainer) {
+    const bool valid = validContainer && (hash.empty() || dxilSha1(out) == hash);
+    if (valid) {
+        FILETIME now{};
+        GetSystemTimeAsFileTime(&now);
+        SetFileTime(f, nullptr, nullptr, &now);
+    }
+    CloseHandle(f);
+    if (!valid) {
         out.clear();
         return false;
     }
     return true;
 }
 
-void dxilCacheStore(const std::wstring& dir, uint64_t key, const std::vector<uint8_t>& dxil) {
-    if (dir.empty() || dxil.empty()) return;
-    CreateDirectoryW(dir.c_str(), nullptr);
+bool publishCacheFile(const std::wstring& target, const void* bytes, DWORD size) {
     static std::atomic<uint64_t> serial{0};
-    const std::wstring target = dxilCachePath(dir, key);
     const std::wstring temporary = target + L"." + std::to_wstring(GetCurrentProcessId()) +
                                    L"." + std::to_wstring(serial.fetch_add(1)) + L".tmp";
     const HANDLE f = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr,
                                  CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
+    if (f == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
-    const bool complete = WriteFile(f, dxil.data(), static_cast<DWORD>(dxil.size()), &written, nullptr)
-                          && written == dxil.size();
+    const bool complete = WriteFile(f, bytes, size, &written, nullptr) && written == size;
     CloseHandle(f);
     if (!complete || !MoveFileExW(temporary.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(temporary.c_str());
+        return false;
     }
+    return true;
+}
+
+void dxilCacheStore(const std::wstring& dir, const std::wstring& key, const std::vector<uint8_t>& dxil) {
+    const auto hash = dxilSha1(dxil);
+    if (hash.empty()) return;
+    CreateDirectoryW(dir.c_str(), nullptr);
+    const auto blob = dir + L"\\" + std::wstring(hash.begin(), hash.end()) + L".dxil";
+    if (publishCacheFile(blob, dxil.data(), static_cast<DWORD>(dxil.size()))) {
+        publishCacheFile(dir + L"\\" + key + L".ref", hash.data(), static_cast<DWORD>(hash.size()));
+    }
+}
+
+uint64_t cacheTimestamp(FILETIME time) {
+    return (uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+}
+
+bool isLegacyCacheKey(std::wstring_view name) {
+    return !name.empty() && name.size() <= 20 &&
+        std::ranges::all_of(name, [](wchar_t digit) { return digit >= L'0' && digit <= L'9'; });
+}
+
+bool removeExpiredCacheFile(const std::wstring& path, uint64_t cutoff) {
+    const HANDLE file = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES | DELETE, 0,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    const bool removed = GetFileInformationByHandle(file, &info) &&
+        !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
+        cacheTimestamp(info.ftLastWriteTime) < cutoff &&
+        SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition));
+    CloseHandle(file);
+    return removed;
+}
+
+void pruneDxilCache(const std::wstring& dir) {
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const auto timestamp = cacheTimestamp(now);
+    const auto expired = timestamp - cacheRetention;
+    const auto orphaned = timestamp - publicationGrace;
+    WIN32_FIND_DATAW info{};
+    const HANDLE search = FindFirstFileW((dir + L"\\*").c_str(), &info);
+    if (search == INVALID_HANDLE_VALUE) return;
+    std::unordered_set<std::wstring> referenced;
+    std::vector<std::wstring> blobs;
+    size_t removed = 0;
+    bool complete = true;
+    do {
+        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        const std::wstring_view name(info.cFileName);
+        const auto path = dir + L"\\" + std::wstring(name);
+        const auto modified = cacheTimestamp(info.ftLastWriteTime);
+        if (name.ends_with(L".ref") && isLegacyCacheKey(name.substr(0, name.size() - 4))) {
+            if (modified < expired && removeExpiredCacheFile(path, expired)) continue;
+            const auto hash = readDxilReference(path, false);
+            if (!hash) {
+                complete = false;
+            } else if (!hash->empty()) {
+                referenced.emplace(hash->begin(), hash->end());
+            }
+        } else if (name.ends_with(L".dxil")) {
+            const auto stem = name.substr(0, name.size() - 5);
+            if (isLegacyCacheKey(stem)) {
+                if (modified < expired && removeExpiredCacheFile(path, expired)) ++removed;
+            } else if (modified < orphaned && stem.size() == dxilHashDigits &&
+                       std::ranges::all_of(stem, [](wchar_t digit) {
+                           return (digit >= L'0' && digit <= L'9') || (digit >= L'a' && digit <= L'f');
+                       })) {
+                blobs.emplace_back(stem);
+            }
+        }
+    } while (FindNextFileW(search, &info));
+    complete = complete && GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(search);
+    if (complete) {
+        for (const auto& blob : blobs) {
+            if (!referenced.contains(blob) &&
+                removeExpiredCacheFile(dir + L"\\" + blob + L".dxil", orphaned)) ++removed;
+        }
+    }
+    if (removed != 0) dbgLogDebug("dxil: %zu unused files removed", removed);
+}
+
+void scheduleDxilCleanup(const std::wstring& dir) {
+    struct Work {
+        std::wstring directory;
+        HMODULE module;
+        std::atomic<ULONGLONG>& nextSweep;
+    };
+    static std::atomic<ULONGLONG> nextSweep{0};
+    const auto now = GetTickCount64();
+    auto next = nextSweep.load(std::memory_order_relaxed);
+    if (now < next || !nextSweep.compare_exchange_strong(next, ULLONG_MAX, std::memory_order_relaxed)) return;
+    HMODULE module = nullptr;
+    static constexpr wchar_t callbackAnchor = L'\0';
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, &callbackAnchor, &module)) {
+        auto* work = new Work{dir, module, nextSweep};
+        if (TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE instance, void* context) {
+            const std::unique_ptr<Work> job(static_cast<Work*>(context));
+            FreeLibraryWhenCallbackReturns(instance, job->module);
+            pruneDxilCache(job->directory);
+            job->nextSweep.store(GetTickCount64() + 60'000, std::memory_order_relaxed);
+        }, work, nullptr)) return;
+        delete work;
+        FreeLibrary(module);
+    }
+    nextSweep.store(now + 60'000, std::memory_order_relaxed);
 }
 
 #endif
@@ -323,21 +480,28 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
     const char* cacheEnv = std::getenv("MCDR_DXIL_CACHE");
     const bool cacheEnabled = !runtime.versionTag.empty() && !(cacheEnv != nullptr && cacheEnv[0] == '0');
     const std::wstring cacheDir = cacheEnabled ? dxilCacheDirectory(runtime.directory) : std::wstring();
-    uint64_t cacheKey = 0;
+    std::wstring cacheKey;
     if (cacheEnabled) {
         constexpr char contract[] = "mcdr-dxc-cache-v3";
-        cacheKey = fnv1a64(contract, sizeof(contract));
-        cacheKey = fnv1a64(runtime.versionTag.data(), runtime.versionTag.size(), cacheKey);
+        uint64_t key = fnv1a64(contract, sizeof(contract));
+        key = fnv1a64(runtime.versionTag.data(), runtime.versionTag.size(), key);
         const uint64_t profileLength = profile.size();
-        cacheKey = fnv1a64(&profileLength, sizeof(profileLength), cacheKey);
-        cacheKey = fnv1a64(profile.data(), profile.size(), cacheKey);
+        key = fnv1a64(&profileLength, sizeof(profileLength), key);
+        key = fnv1a64(profile.data(), profile.size(), key);
         const uint64_t entryLength = entryName.size();
-        cacheKey = fnv1a64(&entryLength, sizeof(entryLength), cacheKey);
-        cacheKey = fnv1a64(entryName.data(), entryName.size(), cacheKey);
-        cacheKey = fnv1a64(source.data(), source.size(), cacheKey);
-        if (dxilCacheLoad(cacheDir, cacheKey, outDxil)) {
-            dbgLogInfo("compileHlslToDxil: %s entry=%s -> %zu bytes DXIL (disk cache hit)",
-                       profile.c_str(), entryName.c_str(), outDxil.size());
+        key = fnv1a64(&entryLength, sizeof(entryLength), key);
+        key = fnv1a64(entryName.data(), entryName.size(), key);
+        key = fnv1a64(source.data(), source.size(), key);
+        cacheKey = std::to_wstring(key);
+        const auto hash = readDxilReference(cacheDir + L"\\" + cacheKey + L".ref", true);
+        if (hash && !hash->empty() &&
+            dxilCacheLoad(cacheDir + L"\\" + std::wstring(hash->begin(), hash->end()) + L".dxil", outDxil, *hash)) {
+            scheduleDxilCleanup(cacheDir);
+            return {};
+        }
+        if (dxilCacheLoad(cacheDir + L"\\" + cacheKey + L".dxil", outDxil)) {
+            dxilCacheStore(cacheDir, cacheKey, outDxil);
+            scheduleDxilCleanup(cacheDir);
             return {};
         }
     }
@@ -347,10 +511,11 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
                                        source.size(), entryName, profile, outDxil);
         if (!compiled) return std::unexpected<mcdr::Error>(std::move(compiled.error()));
     }
-    dbgLogInfo("compileHlslToDxil: %s entry=%s -> %zu bytes DXIL (took %.0f ms)", profile.c_str(),
-               entryName.c_str(), outDxil.size(), nowMs() - p98CompileT0);
+    dbgLogInfo("dxil: %s %s (%.0f ms)", profile.c_str(), entryName.empty() ? "-" : entryName.c_str(),
+               nowMs() - p98CompileT0);
     if (cacheEnabled) {
         dxilCacheStore(cacheDir, cacheKey, outDxil);
+        scheduleDxilCleanup(cacheDir);
     }
     return {};
 #endif

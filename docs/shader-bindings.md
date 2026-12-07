@@ -5,6 +5,15 @@
 
 原生内置着色器和普通图形 bindless 前置声明放在 `shaders/`，由 `shaders/shaders.rc` 编入 `MCDR.dll`。DXC 从 DLL 资源取得源码。
 
+## DXIL 磁盘缓存
+
+默认在 `MCDR.dll` 同级的 `MCDR_dxil_cache/` 保存编译产物。每个 DXIL 以自身字节的 SHA-1 命名。
+按源码、入口、profile 和 DXC 版本查找时，先读对应的 `.ref`，再读取并校验 DXIL。旧格式命中时会自动写入新格式。
+
+每次成功编译或命中缓存都可派发后台清理，同一进程两次清理至少间隔一分钟。
+清理删除七天未使用的索引和旧格式 DXIL，再删除未被索引引用且至少一分钟前写入的 SHA-1 文件。
+编译调用直接返回 DXIL，后台线程独立扫描和删除文件。
+
 ## Buffer SRV
 
 `mcdr_binding_slot` 的 `type=2` 表示 buffer SRV，`texelFormat` 为原版 GpuFormat ordinal，或 `-1` 表示 RAW。
