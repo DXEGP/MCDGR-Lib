@@ -29,7 +29,7 @@ extern "C" {
 // Bumped whenever ANY struct layout or signature below changes; the Java side asserts equality at load
 // time and aborts backend creation on mismatch. Any new aggregate or signature must update the matching
 // Kotlin mirrors and native metadata; the loader rejects a partial update before device creation.
-#define MCDR_ABI_VERSION 37u
+#define MCDR_ABI_VERSION 38u
 
 // The same value at runtime, so a stale Java-side constant cannot be optimised away and a mismatched
 // pair fails at load time rather than at first draw.
@@ -811,6 +811,19 @@ MCDR_API void MCDR_CALL mcdr_dx12CopyBuffer(mcdr_command_ctx* ctx, mcdr_object* 
 MCDR_API int32_t MCDR_CALL mcdr_dx12CopyBufferChecked(mcdr_command_ctx* ctx, mcdr_object* src,
                                                       int64_t srcOffset, mcdr_object* dst, int64_t dstOffset,
                                                       int64_t size);
+
+using mcdr_buffer_copy_region = struct mcdr_buffer_copy_region {
+    uint64_t srcHandle;
+    int64_t srcOffset;
+    uint64_t dstHandle;
+    int64_t dstOffset;
+    int64_t size;
+};
+
+// The caller retains both buffer generations and the recording context for the duration of the call.
+// Validation failure records no copies. A zero count accepts a null region array.
+MCDR_API int32_t MCDR_CALL mcdr_dx12CopyBufferBatchChecked(mcdr_command_ctx* ctx,
+                                                           const mcdr_buffer_copy_region* regions, int32_t count);
 
 MCDR_API void MCDR_CALL mcdr_dx12WriteToTexture(mcdr_command_ctx* ctx, mcdr_object* stagingBuffer,
                                                 int64_t stagingOffset, int32_t width, int32_t height,

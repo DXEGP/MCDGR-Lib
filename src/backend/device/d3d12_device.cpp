@@ -11,11 +11,13 @@ module;
 #include "mcdr_dlss_impl.h"
 #include "mcdr_abi.h"
 #include <charconv>
+#include <condition_variable>
 #include <cstdio>
 #include <cwchar>
 #include <map>
 #include <process.h>
 #include <psapi.h>
+#include <unordered_set>
 #pragma comment(lib, "psapi.lib")
 #if __has_include(<sl.h>)
 #include <sl.h>
@@ -83,6 +85,8 @@ std::mutex gQueueSubmissionMutex;
 std::mutex gAsyncSubmissionMutex;
 std::mutex gRecordingContextsMutex;
 std::unordered_map<void*, CommandContext*> gRecordingContexts;
+std::mutex gLiveBuffersMutex;
+std::unordered_set<Dx12Object*> gLiveBuffers;
 std::atomic<uint64_t> gNextObjectGeneration{1};
 std::atomic<uint64_t> gTerrainDescriptorWrites{0};
 constexpr int kTerrainRawSrvUsage = 0x10000;
@@ -92,63 +96,137 @@ struct PendingDelete {
     UINT64 requiredFence;
 };
 
-std::vector<PendingDelete> gPendingDeletes;
-int gOpenListCount = 0;
-constexpr UINT64 kFenceBlockedByOpenList = UINT64_MAX;
-
-Dx12Object* volatile gPdDeletingObj = nullptr;
-volatile long gPdDeletingIndex = -1;
-volatile long gPdDeletingTotal = 0;
-volatile long gPdInProgress = 0;
-
 std::vector<UINT> gFreeSrvSlots;
 std::vector<UINT> gFreeSamplerSlots;
-
-std::mutex gPendingMutex;
 std::mutex gFreeSlotMutex;
 std::mutex gBufferSrvMutex;
 std::mutex gDeviceInitMutex;
+std::atomic<int> gOpenListCount{0};
+std::atomic<bool> gDeviceClosing{false};
+std::atomic<bool> gDeviceReady{false};
+
+// Only successful queue signals publish retirement progress. A list may be closed but not submitted yet.
+std::atomic<UINT64> gRetirementFence{0};
+std::atomic<UINT64> gClosedListsFence{0};
+void publishRetirementFence(UINT64 value) {
+    gRetirementFence.store(value, std::memory_order_release);
+    if (gOpenListCount.load(std::memory_order_acquire) == 0)
+        gClosedListsFence.store(value, std::memory_order_release);
+}
+
+struct ReleaseBatch {
+    Dx12Object* first = nullptr;
+    Dx12Object* last = nullptr;
+
+    void append(Dx12Object* object) {
+        if (last) last->releaseNext = object;
+        else first = object;
+        last = object;
+    }
+};
+
+struct DeviceRetirement {
+    std::mutex mutex;
+    std::condition_variable work;
+    std::condition_variable drained;
+    std::vector<PendingDelete> pending;
+    ReleaseBatch ready;
+    HANDLE thread = nullptr;
+    bool busy = false;
+    bool stopping = false;
+    std::atomic<size_t> pendingCount{0};
+    std::atomic<Dx12Object*> releasing{nullptr};
+};
+DeviceRetirement gRetirement;
+std::mutex gTerrainStatsMutex;
 
 using BufferPoolKey = std::pair<D3D12_HEAP_TYPE, UINT64>;
 std::multimap<BufferPoolKey, Dx12Object*> gFreeBuffers;
 size_t gFreeBufferBytes = 0;
 std::mutex gFreeBufferMutex;
 constexpr size_t kMaxFreeBufferBytes = 96ull * 1024 * 1024;
+constexpr int kBufferUavUsage = 1024;
 
-UINT64 bufferCapacity(const Dx12Object* o) {
-    if (o->resource) {
-        return o->resource->GetDesc().Width;
+struct BufferTraffic {
+    uint64_t count = 0;
+    uint64_t bytes = 0;
+    void add(uint64_t capacity) {
+        ++count;
+        bytes += capacity;
     }
-    return (static_cast<UINT64>(o->size) + 255ULL) & ~255ULL;
-}
+};
+
+struct TerrainPagePool {
+    static constexpr uint64_t maxBytes = 192ull * 1024 * 1024;
+    static constexpr uint64_t idleFrames = 1200;
+    struct Slot {
+        Dx12Object* buffer = nullptr;
+        uint64_t frame = 0;
+    };
+    std::array<Slot, 64> slots{};
+    uint64_t bytes = 0;
+    uint64_t frame = 0;
+    uint64_t requests = 0;
+    uint64_t hits = 0;
+    BufferTraffic pooled;
+    BufferTraffic queued;
+    BufferTraffic released;
+
+    Dx12Object* take(D3D12_HEAP_TYPE heap, UINT64 capacity, int usage) {
+        ++requests;
+        for (auto& slot : slots) {
+            auto* buffer = slot.buffer;
+            if (!buffer || buffer->heapType != heap || buffer->bufferCapacity != capacity ||
+                buffer->usage != usage) continue;
+            const auto& srv = buffer->terrainRawSrv;
+            if (!srv.lease) continue;
+            const auto* owner = static_cast<const TerrainDescriptorOwner*>(srv.lease.get());
+            if (owner->pool != gCtx.terrainDescriptors || owner->resource.Get() != buffer->resource.Get() ||
+                owner->index != srv.index || !srv.generation || srv.lease.use_count() != 1 ||
+                buffer->recordingReferences.load(std::memory_order_acquire) != 0) continue;
+            ++hits;
+            bytes -= capacity;
+            slot = {};
+            return buffer;
+        }
+        return nullptr;
+    }
+
+    bool put(Dx12Object* buffer) {
+        if (buffer->bufferCapacity > maxBytes - bytes || buffer->terrainRawSrv.lease.use_count() != 1)
+            return false;
+        for (auto& slot : slots) {
+            if (slot.buffer) continue;
+            slot = {buffer, frame};
+            bytes += buffer->bufferCapacity;
+            pooled.add(buffer->bufferCapacity);
+            return true;
+        }
+        return false;
+    }
+
+    void expire(ReleaseBatch& ready) {
+        ++frame;
+        for (auto& slot : slots) {
+            if (!slot.buffer || frame - slot.frame < idleFrames) continue;
+            bytes -= slot.buffer->bufferCapacity;
+            queued.add(slot.buffer->bufferCapacity);
+            ready.append(slot.buffer);
+            slot = {};
+            break;
+        }
+    }
+};
+TerrainPagePool gTerrainPages;
 
 Dx12Object* takePooledBuffer(D3D12_HEAP_TYPE heapType, UINT64 capacity) {
-    std::lock_guard<std::mutex> lk(gFreeBufferMutex);
+    const std::lock_guard lock(gFreeBufferMutex);
     const auto best = gFreeBuffers.lower_bound(BufferPoolKey{heapType, capacity});
     if (best == gFreeBuffers.end() || best->first.first != heapType) return nullptr;
     Dx12Object* obj = best->second;
-    gFreeBufferBytes -= static_cast<size_t>(best->first.second);
+    gFreeBufferBytes -= best->first.second;
     gFreeBuffers.erase(best);
     return obj;
-}
-
-extern std::atomic<long long> gLiveBuf;
-void accountLiveBuffer(D3D12_HEAP_TYPE heapType, long long bytes);
-
-void recyclePooledBuffer(Dx12Object* obj) {
-    UINT64 capacity = bufferCapacity(obj);
-    const bool poolable = obj->heapType != D3D12_HEAP_TYPE_READBACK && !obj->terrainRawSrv.lease;
-    if (poolable) {
-        std::lock_guard<std::mutex> lk(gFreeBufferMutex);
-        if (gFreeBufferBytes + capacity <= kMaxFreeBufferBytes) {
-            gFreeBuffers.emplace(BufferPoolKey{obj->heapType, capacity}, obj);
-            gFreeBufferBytes += capacity;
-            return;
-        }
-    }
-    --gLiveBuf;
-    accountLiveBuffer(obj->heapType, -static_cast<long long>(capacity));
-    delete obj;
 }
 
 UINT gNextSrv = 0;
@@ -201,8 +279,73 @@ void accountLiveBuffer(D3D12_HEAP_TYPE heapType, long long bytes) {
 std::atomic<uint64_t> gStatEncoderCreate{0};
 
 size_t pendingDeletesCount() {
-    std::lock_guard<std::mutex> lk(gPendingMutex);
-    return gPendingDeletes.size();
+    return gRetirement.pendingCount.load(std::memory_order_relaxed);
+}
+
+void releaseDeviceObjects(ReleaseBatch batch) {
+    while (batch.first) {
+        std::unique_ptr<Dx12Object> object(batch.first);
+        batch.first = std::exchange(object->releaseNext, nullptr);
+        const auto capacity = object->bufferCapacity;
+        const bool terrain = object->terrainRawSrv.lease != nullptr;
+        if (object->kind == Dx12Object::Kind::Buffer) {
+            if (!terrain && !gDeviceClosing.load(std::memory_order_acquire) &&
+                object->heapType != D3D12_HEAP_TYPE_READBACK &&
+                !(object->usage & kBufferUavUsage)) {
+                const std::lock_guard lock(gFreeBufferMutex);
+                if (capacity <= kMaxFreeBufferBytes - gFreeBufferBytes) {
+                    gFreeBuffers.emplace(BufferPoolKey{object->heapType, capacity}, object.get());
+                    gFreeBufferBytes += capacity;
+                    object.release();
+                    continue;
+                }
+            }
+            --gLiveBuf;
+            accountLiveBuffer(object->heapType, -static_cast<long long>(capacity));
+        } else if (object->kind == Dx12Object::Kind::Texture) {
+            --gLiveTex;
+        }
+        gRetirement.releasing.store(object.get(), std::memory_order_relaxed);
+        object.reset();
+        gRetirement.releasing.store(nullptr, std::memory_order_relaxed);
+        if (terrain) {
+            const std::lock_guard lock(gTerrainStatsMutex);
+            gTerrainPages.released.add(capacity);
+        }
+    }
+}
+
+unsigned __stdcall deferredReleaseThreadFunc(void*) {
+    SetThreadDescription(GetCurrentThread(), L"MCDR resource release");
+    std::unique_lock lock(gRetirement.mutex);
+    for (;;) {
+        gRetirement.work.wait(lock, [] { return gRetirement.stopping || gRetirement.ready.first; });
+        if (!gRetirement.ready.first) break;
+        const auto batch = std::exchange(gRetirement.ready, {});
+        gRetirement.busy = true;
+        lock.unlock();
+        releaseDeviceObjects(batch);
+        lock.lock();
+        gRetirement.busy = false;
+        gRetirement.drained.notify_all();
+    }
+    return 0;
+}
+
+bool startDeferredReleaseThread() {
+    std::unique_lock lock(gRetirement.mutex);
+    if (gRetirement.thread) return !gRetirement.stopping;
+    gRetirement.stopping = false;
+    gRetirement.thread = reinterpret_cast<HANDLE>(
+        _beginthreadex(nullptr, 0, deferredReleaseThreadFunc, nullptr, 0, nullptr));
+    if (!gRetirement.thread) return false;
+    if (SetThreadPriority(gRetirement.thread, THREAD_PRIORITY_BELOW_NORMAL)) return true;
+    gRetirement.stopping = true;
+    lock.unlock();
+    gRetirement.work.notify_one();
+    WaitForSingleObject(gRetirement.thread, INFINITE);
+    CloseHandle(std::exchange(gRetirement.thread, nullptr));
+    return false;
 }
 
 int popFreeSrvSlot() {
@@ -258,7 +401,7 @@ mcdr::Result<int> allocSamplerSlot() {
                              static_cast<long long>(gNextSampler)) +
                          " free=" + std::to_string(static_cast<long long>(freeSamplerSlotCount())) +
                          " pending=" + std::to_string(static_cast<long long>(pendingDeletesCount())) +
-                         " openLists=" + std::to_string(gOpenListCount) + ")");
+                         " openLists=" + std::to_string(gOpenListCount.load()) + ")");
     }
     return static_cast<int>(gNextSampler++);
 }
@@ -357,104 +500,94 @@ bool deviceRemoved() {
     return gCtx.device->GetDeviceRemovedReason() != S_OK;
 }
 
-void flushPendingDeletes(bool force) {
-    if (InterlockedExchange(&gPdInProgress, 1) != 0) {
-        dbgLog("flushPendingDeletes: concurrent/re-entrant call skipped (pending=%lld)",
-               static_cast<long long>(pendingDeletesCount()));
-        return;
-    }
-    UINT64 gpuDone = UINT64_MAX;
-    if (!force && gCtx.queueFence) {
-        gpuDone = gCtx.queueFence->GetCompletedValue();
-    }
-    const bool canResolveBlocked = (gOpenListCount == 0);
-    const UINT64 resolveFence = gCtx.queueFenceValue;
-    std::vector<PendingDelete> local;
-    {
-        std::lock_guard<std::mutex> lk(gPendingMutex);
-        std::vector<PendingDelete> keep;
-        keep.reserve(gPendingDeletes.size());
-        for (PendingDelete& pd : gPendingDeletes) {
-            if (pd.obj->recordingReferences.load(std::memory_order_acquire) != 0) {
-                keep.push_back(pd);
-                continue;
-            }
-            if (force) {
-                local.push_back(pd);
-                continue;
-            }
-            if (pd.requiredFence == kFenceBlockedByOpenList) {
-                if (!canResolveBlocked) {
-                    keep.push_back(pd);
-                    continue;
-                }
-                pd.requiredFence = resolveFence;
-            }
-            if (pd.requiredFence <= gpuDone) {
-                local.push_back(pd);
-            } else {
-                keep.push_back(pd);
-            }
-        }
-        gPendingDeletes.swap(keep);
-    }
-    gPdDeletingTotal = static_cast<long>(local.size());
-    if (gPdDeletingTotal > 0) {
-        dbgLogDebug("flushPendingDeletes: begin count=%ld deferred=%lld gpuDone=%llu", gPdDeletingTotal,
-                    static_cast<long long>(pendingDeletesCount()), static_cast<unsigned long long>(gpuDone));
-    }
-    long idx = 0;
-    for (const PendingDelete& pd : local) {
-        Dx12Object* o = pd.obj;
-        gPdDeletingObj = o;
-        gPdDeletingIndex = idx++;
-        if (o->descSlot >= 0) {
-            std::lock_guard<std::mutex> lk(gFreeSlotMutex);
-            if (o->kind == Dx12Object::Kind::TextureView || o->kind == Dx12Object::Kind::Texture) {
-                gFreeSrvSlots.push_back(static_cast<UINT>(o->descSlot));
-            } else if (o->kind == Dx12Object::Kind::Sampler) {
-                gFreeSamplerSlots.push_back(static_cast<UINT>(o->descSlot));
-            }
-        }
-        if (!o->bufferSrvs.empty()) {
-            const std::scoped_lock lock(gBufferSrvMutex, gFreeSlotMutex);
-            for (const auto& view : o->bufferSrvs) gFreeSrvSlots.push_back(view.index);
-            o->bufferSrvs.clear();
-        }
-        if (!force && o->kind == Dx12Object::Kind::Buffer) {
-            recyclePooledBuffer(o);
+namespace {
+
+// The producer owns a closed object until both its GPU work and every recording lease retire.
+void collectRetiredObjects() {
+    const auto completed = gCtx.queueFence->GetCompletedValue();
+    if (completed == UINT64_MAX) return;
+    const auto closed = gClosedListsFence.load(std::memory_order_acquire);
+    const auto safe = (std::min)(completed, closed);
+    auto& pending = gRetirement.pending;
+    size_t kept = 0;
+    for (const auto item : pending) {
+        auto* object = item.obj;
+        if (item.requiredFence > safe || object->recordingReferences.load(std::memory_order_acquire)) {
+            pending[kept++] = item;
             continue;
         }
-        if (o->kind == Dx12Object::Kind::Texture) --gLiveTex;
-        else if (o->kind == Dx12Object::Kind::Buffer) {
-            --gLiveBuf;
-            if (o->resource) accountLiveBuffer(o->heapType,
-                                               -static_cast<long long>(o->resource->GetDesc().Width));
+        if (object->descSlot >= 0 || !object->bufferSrvs.empty()) {
+            const std::lock_guard lock(gFreeSlotMutex);
+            if (object->descSlot >= 0) {
+                auto& slots = object->kind == Dx12Object::Kind::Sampler ? gFreeSamplerSlots : gFreeSrvSlots;
+                slots.push_back(static_cast<UINT>(object->descSlot));
+                object->descSlot = -1;
+            }
+            for (const auto& view : object->bufferSrvs) gFreeSrvSlots.push_back(view.index);
+            object->bufferSrvs.clear();
         }
-        delete o;
+        if (object->terrainRawSrv.lease) {
+            if (!(object->usage & kBufferUavUsage) && gTerrainPages.put(object)) continue;
+            gTerrainPages.queued.add(object->bufferCapacity);
+        }
+        gRetirement.ready.append(object);
     }
-    gPdDeletingObj = nullptr;
-    gPdDeletingIndex = -1;
-    gPdDeletingTotal = 0;
-    InterlockedExchange(&gPdInProgress, 0);
-    dbgLogDebug("flushPendingDeletes: done");
+    pending.resize(kept);
+    gRetirement.pendingCount.store(kept, std::memory_order_relaxed);
+}
+
+bool drainDeviceRetirement() {
+    std::unique_lock lock(gRetirement.mutex);
+    if (!gRetirement.thread) return gRetirement.pending.empty();
+    for (;;) {
+        if (gRetirement.ready.first) gRetirement.work.notify_one();
+        gRetirement.drained.wait(lock, [] { return !gRetirement.busy && !gRetirement.ready.first; });
+        if (gRetirement.pending.empty()) break;
+        // Releasing a view drops a reference to its source texture.
+        const auto before = gRetirement.pending.size();
+        collectRetiredObjects();
+        if (before == gRetirement.pending.size()) return false;
+    }
+    for (auto& slot : gTerrainPages.slots) {
+        if (slot.buffer) gRetirement.ready.append(std::exchange(slot.buffer, nullptr));
+    }
+    {
+        const std::lock_guard poolLock(gFreeBufferMutex);
+        for (const auto& entry : gFreeBuffers) gRetirement.ready.append(entry.second);
+        gFreeBuffers.clear();
+        gFreeBufferBytes = 0;
+    }
+    gRetirement.stopping = true;
+    lock.unlock();
+    gRetirement.work.notify_one();
+    if (WaitForSingleObject(gRetirement.thread, INFINITE) != WAIT_OBJECT_0) return false;
+    lock.lock();
+    CloseHandle(std::exchange(gRetirement.thread, nullptr));
+    gTerrainPages = {};
+    return true;
+}
+
+}
+
+void flushPendingDeletes() {
+    const std::lock_guard lock(gRetirement.mutex);
+    if (!gRetirement.thread || gRetirement.stopping || gRetirement.pending.empty()) return;
+    collectRetiredObjects();
+    if (gRetirement.ready.first) gRetirement.work.notify_one();
+}
+
+void retirePresentedFrame() {
+    const std::lock_guard lock(gRetirement.mutex);
+    if (!gRetirement.thread || gRetirement.stopping) return;
+    gTerrainPages.expire(gRetirement.ready);
+    if (!gRetirement.pending.empty()) collectRetiredObjects();
+    if (gRetirement.ready.first) gRetirement.work.notify_one();
 }
 
 void dumpPendingDeleteCrashContext() {
-    std::fprintf(stderr,
-                 "FATAL context: pendingDeletes=%lld openList=%d flushInProgress=%ld "
-                 "deletingObj=%p deletingIndex=%ld deletingTotal=%ld\n",
-                 static_cast<long long>(gPendingDeletes.size()), gOpenListCount, gPdInProgress,
-                 reinterpret_cast<void*>(gPdDeletingObj), gPdDeletingIndex, gPdDeletingTotal);
-    Dx12Object* dObj = gPdDeletingObj;
-    if (dObj) {
-        std::fprintf(stderr,
-                     "FATAL deletingObj: kind=%d descSlot=%d resource=%p "
-                     "sourceTexture=%p mappedPtr=%p size=%lld\n",
-                     static_cast<int>(dObj->kind), dObj->descSlot,
-                     reinterpret_cast<void*>(dObj->resource.Get()),
-                     reinterpret_cast<void*>(dObj->sourceTexture), dObj->mappedPtr, dObj->size);
-    }
+    std::fprintf(stderr, "FATAL context: pendingDeletes=%zu openLists=%d releasing=%p\n",
+                 pendingDeletesCount(), gOpenListCount.load(),
+                 static_cast<void*>(gRetirement.releasing.load(std::memory_order_relaxed)));
 }
 
 void recordPipelineCreation() { ++gStatPsoCreate; }
@@ -1098,20 +1231,17 @@ void applyStreamline(ID3D12Device* device) {
 #endif
 
 void resetDescriptorAllocationState() {
+    gNextSampler = 0;
     gNextSrv = 0;
     gNextRtv = 0;
     gNextFrameRtv = 0;
     gNextDsv = 0;
     std::lock_guard<std::mutex> lk(gFreeSlotMutex);
+    gFreeSrvSlots.reserve(kSrvHeapSize);
+    gFreeSamplerSlots.reserve(kSamplerHeapSize);
     gFreeSrvSlots.clear();
     gFreeSamplerSlots.clear();
     gOrdinaryCbvPages.fill(false);
-}
-
-bool deviceReady() {
-    return gCtx.device && gCtx.queue && gCtx.queueFence && gCtx.srvHeap && gCtx.srvCpuHeap && gCtx.rtvHeap
-           && gCtx.frameRtvHeap && gCtx.dsvHeap && gCtx.samplerHeap && gCtx.drawHeap && gCtx.cmdSigIndexed
-           && gCtx.cmdSigNonIndexed;
 }
 
 thread_local bool t_deviceInitInProgress = false;
@@ -1121,13 +1251,15 @@ mcdr::Result<void> ensureDevice() {
     applyAgilitySdk();
     loadPixCapturer();
     installCrashHandlerOnce();
-    if (deviceReady())
+    if (gDeviceClosing.load(std::memory_order_acquire)) return mcdr::err("ensureDevice", "Device is closing");
+    if (gDeviceReady.load(std::memory_order_acquire))
         return {};
     if (t_deviceInitInProgress) {
         return mcdr::err("ensureDevice", "recursive ensureDevice() during device initialization");
     }
     std::lock_guard<std::mutex> initLock(gDeviceInitMutex);
-    if (deviceReady())
+    if (gDeviceClosing.load(std::memory_order_acquire)) return mcdr::err("ensureDevice", "Device is closing");
+    if (gDeviceReady.load(std::memory_order_acquire))
         return {};
     t_deviceInitInProgress = true;
     struct InitInProgressReset {
@@ -1293,6 +1425,9 @@ mcdr::Result<void> ensureDevice() {
             return mcdr::err("ensureDevice", "CreateCommandSignature(non-indexed) failed");
         }
     }
+    if (!startDeferredReleaseThread())
+        return mcdr::err("ensureDevice", "Deferred release thread creation failed");
+    gDeviceReady.store(true, std::memory_order_release);
     return {};
 }
 
@@ -1302,6 +1437,13 @@ void destroyDevice() {
 }
 
 mcdr::Result<void> destroyDeviceChecked() {
+    {
+        const std::lock_guard lock(gDeviceInitMutex);
+        if (gDeviceClosing.exchange(true)) return mcdr::err("destroyDevice", "Device is closing");
+    }
+    struct ClosingGuard {
+        ~ClosingGuard() { gDeviceClosing.store(false, std::memory_order_release); }
+    } closingGuard;
     dbgLogProgress("destroyDevice stage: enter");
     if (getActiveSurface() != nullptr) return mcdr::err("destroyDevice",
                                                         "A surface still owns device resources");
@@ -1311,6 +1453,7 @@ mcdr::Result<void> destroyDeviceChecked() {
                                                           "Command contexts still own device resources");
     }
     if (!waitForRenderThreadSubmit()) return mcdr::err("destroyDevice", "Render submission did not drain");
+    if (!destroyAsyncRenderer()) return mcdr::err("destroyDevice", "Present thread did not stop");
     if (auto idle = deviceWaitIdle(); !idle) return std::unexpected<mcdr::Error>(idle.error());
     if (!fgReleaseProviderWithWait(nullptr)) return mcdr::err("destroyDevice",
                                                               "Frame generation teardown is still active");
@@ -1321,7 +1464,12 @@ mcdr::Result<void> destroyDeviceChecked() {
     dbgLogProgress("destroyDevice stage: dlss shutdown done");
     gCtx.dlssOutputOverride = nullptr;
     gCtx.dlssOutputOverrideLease.reset();
-    flushPendingDeletes(true);
+    // Provider shutdown can enqueue more objects after the first idle signal.
+    if (auto idle = deviceWaitIdle(); !idle) return std::unexpected<mcdr::Error>(idle.error());
+    if (!drainDeviceRetirement()) return mcdr::err("destroyDevice", "Pending resources still have owners");
+    gDeviceReady.store(false, std::memory_order_release);
+    gRetirementFence.store(0, std::memory_order_release);
+    gClosedListsFence.store(0, std::memory_order_release);
     if (gCtx.queueFenceEvent) CloseHandle(gCtx.queueFenceEvent);
     gCtx = DeviceContext{};
     resetDescriptorAllocationState();
@@ -1568,21 +1716,32 @@ mcdr::Result<void*> createBuffer(int usage, long long size, BufferPlacement plac
                               ? D3D12_HEAP_TYPE_CUSTOM
                               : pickBufferHeapType(usage);
 
-    const bool uavBuffer = (usage & 1024) != 0;
+    const bool uavBuffer = (usage & kBufferUavUsage) != 0;
     const bool terrainRawSrv = gCtx.terrainDescriptors && (usage & kTerrainRawSrvUsage) != 0;
 
     const UINT64 alignedSize = (static_cast<UINT64>(size) + 255ULL) & ~255ULL;
     if (terrainRawSrv && (heapType == D3D12_HEAP_TYPE_READBACK || alignedSize > UINT32_MAX))
         return mcdr::err("createBuffer", "Invalid terrain raw buffer heap or size");
-    if (!uavBuffer && !terrainRawSrv) {
-        if (Dx12Object* reused = takePooledBuffer(heapType, alignedSize)) {
-            reused->generation = gNextObjectGeneration.fetch_add(1, std::memory_order_relaxed);
-            reused->closeRequested.store(false, std::memory_order_relaxed);
-            reused->usage = usage;
-            reused->size = size;
-            reused->mappedPtr = nullptr;
-            DBG_LOG_DEBUG("createBuffer: reused pooled buffer size=%lld usage=0x%x", (long long)size, usage);
-            return reused;
+    if (!uavBuffer) {
+        Dx12Object* reused = nullptr;
+        if (terrainRawSrv) {
+            const std::lock_guard lock(gRetirement.mutex);
+            reused = gTerrainPages.take(heapType, alignedSize, usage);
+        } else {
+            reused = takePooledBuffer(heapType, alignedSize);
+        }
+        if (reused) {
+            std::unique_ptr<Dx12Object> prior(reused);
+            auto next = std::make_unique<Dx12Object>();
+            next->resource = std::move(prior->resource);
+            next->terrainRawSrv = std::move(prior->terrainRawSrv);
+            next->bufferCapacity = prior->bufferCapacity;
+            next->heapType = heapType;
+            next->usage = usage;
+            next->size = size;
+            const std::lock_guard lock(gLiveBuffersMutex);
+            gLiveBuffers.insert(next.get());
+            return next.release();
         }
     }
 
@@ -1605,6 +1764,7 @@ mcdr::Result<void*> createBuffer(int usage, long long size, BufferPlacement plac
     obj->usage = usage;
     obj->size = size;
     obj->heapType = heapType;
+    obj->bufferCapacity = alignedSize;
     if (uavBuffer) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     ++gStatBufCreate;
     HRESULT hr = frame_calls::createCommittedResource(gCtx.device,
@@ -1627,6 +1787,8 @@ mcdr::Result<void*> createBuffer(int usage, long long size, BufferPlacement plac
     }
     ++gLiveBuf;
     accountLiveBuffer(heapType, static_cast<long long>(alignedSize));
+    const std::scoped_lock lock(gLiveBuffersMutex);
+    gLiveBuffers.insert(obj.get());
     return obj.release();
 }
 
@@ -1902,17 +2064,20 @@ void* recordingContextForCommandList(void* commandList) {
 
 void destroyObject(Dx12Object* obj) {
     if (!obj) return;
-    obj->closeRequested.store(true, std::memory_order_release);
+    if (obj->kind == Dx12Object::Kind::Buffer) {
+        const std::scoped_lock lock(gLiveBuffersMutex);
+        if (!gLiveBuffers.erase(obj)) return;
+    }
+    if (obj->closeRequested.exchange(true, std::memory_order_acq_rel)) return;
     if (obj->mappedPtr) {
         if (obj->resource) obj->resource->Unmap(0, nullptr);
         obj->mappedPtr = nullptr;
     }
     DBG_LOG_DEBUG("destroyObject: kind=%d size=%lld", (int)obj->kind, (long long)obj->size);
-    UINT64 required = (gOpenListCount > 0) ? kFenceBlockedByOpenList : (gCtx.queueFenceValue + 1);
-    {
-        std::lock_guard<std::mutex> lk(gPendingMutex);
-        gPendingDeletes.push_back(PendingDelete{obj, required});
-    }
+    const std::lock_guard lock(gRetirement.mutex);
+    const auto required = gRetirementFence.load(std::memory_order_acquire) + 1;
+    gRetirement.pending.push_back({obj, required});
+    gRetirement.pendingCount.store(gRetirement.pending.size(), std::memory_order_relaxed);
 }
 
 namespace {
@@ -2444,6 +2609,7 @@ mcdr::Result<void> deviceWaitIdle() {
         if (FAILED(gCtx.queue->Signal(gCtx.queueFence.Get(), fenceValue))) {
             return mcdr::err("deviceWaitIdle", "deviceWaitIdle: Signal failed");
         }
+        publishRetirementFence(fenceValue);
     }
     return waitForQueueFenceValue(fenceValue, 5'000'000'000ULL);
 }
@@ -2520,7 +2686,7 @@ int destroyCommandEncoderChecked(CommandContext* ctx) {
     if (ctx->listOpen) {
         ctx->listOpen = 0;
         if (gOpenListCount > 0) --gOpenListCount;
-        dbgLog("destroyCommandEncoder: openList now=%d", gOpenListCount);
+        dbgLog("destroyCommandEncoder: openList now=%d", gOpenListCount.load());
         if (gOpenListCount == 0) flushPendingDeletes();
     }
     if (ctx->fenceEvent) CloseHandle(ctx->fenceEvent);
@@ -2878,7 +3044,7 @@ mcdr::Result<void> endCommandList(CommandContext* ctx) {
     }
     ctx->listOpen = 0;
     if (gOpenListCount > 0) --gOpenListCount;
-    dbgLogDebug("endCommandList: openList now=%d ctx=%p", gOpenListCount, reinterpret_cast<void*>(ctx));
+    dbgLogDebug("endCommandList: openList now=%d ctx=%p", gOpenListCount.load(), reinterpret_cast<void*>(ctx));
     return {};
 }
 
@@ -2903,6 +3069,15 @@ static void logMemoryClass(uint64_t frame) {
                     adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocalInfo));
         }
     }
+    TerrainPagePool stats;
+    {
+        const std::scoped_lock lock(gRetirement.mutex, gTerrainStatsMutex);
+        stats = gTerrainPages;
+    }
+    dbgLogInfo("terrain pool: hits=%llu requests=%llu idleBytes=%llu", stats.hits, stats.requests, stats.bytes);
+    dbgLogInfo("terrain pool: pooled=%llu bytes=%llu", stats.pooled.count, stats.pooled.bytes);
+    dbgLogInfo("terrain pool: queued=%llu bytes=%llu", stats.queued.count, stats.queued.bytes);
+    dbgLogInfo("terrain pool: released=%llu bytes=%llu", stats.released.count, stats.released.bytes);
     if (haveVid) {
         dbgLogInfo(
             "frame=%llu private=%lluMB ws=%lluMB local=%lluMB/%lluMB nonLocal=%lluMB/%lluMB liveTex=%lld liveBuf=%lld bufTotal=%llu upMB=%lld defMB=%lld rbMB=%lld pd=%lld",
@@ -2978,6 +3153,7 @@ mcdr::Result<UINT64> submitRecordedCommandList(CommandContext* ctx) {
             fgAbortDisplayFrame(ctx);
             return mcdr::err("submitCommandList", "submitCommandList: Signal(queue) failed");
         }
+        publishRetirementFence(qv);
         ctx->lastSubmitQueueFence = qv;
         ctx->prevFenceValue = value;
         dbgLogDebug("renderThread: submitCommandList done ctx=%p value=%llu qf=%llu lastQF=%llu",
@@ -3280,6 +3456,23 @@ mcdr::Result<long long> getTimestampNow(CommandContext* ctx) {
     return ts;
 }
 
+namespace {
+
+bool bufferContainsRange(const Dx12Object& buffer, int64_t offset, int64_t size) {
+    return offset >= 0 && offset <= buffer.size && size >= 0 && size <= buffer.size - offset;
+}
+
+void recordBufferCopy(CommandContext* ctx, Dx12Object* src, Dx12Object* dst,
+                      const mcdr_buffer_copy_region& region) {
+    transitionBufferTo(ctx, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transitionBufferTo(ctx, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+    ctx->commandList->CopyBufferRegion(dst->resource.Get(), static_cast<UINT64>(region.dstOffset),
+                                       src->resource.Get(), static_cast<UINT64>(region.srcOffset),
+                                       static_cast<UINT64>(region.size));
+}
+
+}
+
 mcdr::Result<void> copyBufferToBuffer(CommandContext* ctx, Dx12Object* src, long long srcOffset,
                                       Dx12Object* dst, long long dstOffset, long long size) {
     if (!ctx || !ctx->listOpen) {
@@ -3288,17 +3481,64 @@ mcdr::Result<void> copyBufferToBuffer(CommandContext* ctx, Dx12Object* src, long
     if (!src || !dst || src->kind != Dx12Object::Kind::Buffer || dst->kind != Dx12Object::Kind::Buffer) {
         return mcdr::err("copyBufferToBuffer", "copyBufferToBuffer: invalid buffer handle");
     }
-    if (srcOffset < 0 || dstOffset < 0 || size < 0 || srcOffset > src->size || dstOffset > dst->size
-        || size > src->size - srcOffset || size > dst->size - dstOffset) {
+    if (!bufferContainsRange(*src, srcOffset, size) || !bufferContainsRange(*dst, dstOffset, size)) {
         return mcdr::err("copyBufferToBuffer", "copyBufferToBuffer: range out of bounds");
     }
     retainObjectForRecording(ctx, src);
     retainObjectForRecording(ctx, dst);
-    transitionBufferTo(ctx, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    transitionBufferTo(ctx, dst, D3D12_RESOURCE_STATE_COPY_DEST);
-    ctx->commandList->CopyBufferRegion(dst->resource.Get(), static_cast<UINT64>(dstOffset),
-                                       src->resource.Get(), static_cast<UINT64>(srcOffset),
-                                       static_cast<UINT64>(size));
+    recordBufferCopy(ctx, src, dst, {0, srcOffset, 0, dstOffset, size});
+    return {};
+}
+
+mcdr::Result<void> copyBufferBatch(void* context, const void* regions, int32_t count) {
+    constexpr auto operation = "copyBufferBatch";
+    auto* ctx = static_cast<CommandContext*>(context);
+    if (count < 0 || (count > 0 && (!regions ||
+        reinterpret_cast<uintptr_t>(regions) % alignof(mcdr_buffer_copy_region) != 0))) {
+        return mcdr::err(operation, "Invalid buffer copy array");
+    }
+    {
+        const std::scoped_lock lock(gRecordingContextsMutex);
+        const bool contextLive = std::ranges::any_of(gRecordingContexts, [ctx](const auto& entry) {
+            return entry.second == ctx;
+        });
+        if (!contextLive || !ctx->listOpen || !ctx->commandList || !ctx->recordingIdentity ||
+            ctx->submissionFailed.load(std::memory_order_acquire) ||
+            ctx->recordingFailed.load(std::memory_order_acquire) ||
+            gAsyncRenderCtx.load(std::memory_order_acquire) == ctx) {
+            return mcdr::err(operation, "No writable command recording");
+        }
+    }
+    const auto copies = std::span(static_cast<const mcdr_buffer_copy_region*>(regions),
+                                  static_cast<size_t>(count));
+    {
+        const std::scoped_lock lock(gLiveBuffersMutex);
+        for (const auto& region : copies) {
+            const auto src = reinterpret_cast<Dx12Object*>(region.srcHandle);
+            const auto dst = reinterpret_cast<Dx12Object*>(region.dstHandle);
+            if (!gLiveBuffers.contains(src) || !gLiveBuffers.contains(dst)) {
+                return mcdr::err(operation, "Invalid buffer copy handle");
+            }
+            if (!bufferContainsRange(*src, region.srcOffset, region.size) ||
+                !bufferContainsRange(*dst, region.dstOffset, region.size)) {
+                return mcdr::err(operation, "Buffer copy range out of bounds");
+            }
+            if (region.size > 0 && (src->resource.Get() == dst->resource.Get() ||
+                src->heapType == D3D12_HEAP_TYPE_READBACK || dst->heapType == D3D12_HEAP_TYPE_UPLOAD)) {
+                return mcdr::err(operation, "Invalid buffer copy source or destination");
+            }
+        }
+        for (const auto& region : copies) {
+            if (region.size == 0) continue;
+            retainObjectForRecording(ctx, reinterpret_cast<Dx12Object*>(region.srcHandle));
+            retainObjectForRecording(ctx, reinterpret_cast<Dx12Object*>(region.dstHandle));
+        }
+    }
+    for (const auto& region : copies) {
+        if (region.size == 0) continue;
+        recordBufferCopy(ctx, reinterpret_cast<Dx12Object*>(region.srcHandle),
+                         reinterpret_cast<Dx12Object*>(region.dstHandle), region);
+    }
     return {};
 }
 
@@ -7557,7 +7797,11 @@ UINT64 gPresentedFrames = 0;
 std::atomic<bool> gPresentRetirementFailed{false};
 
 unsigned __stdcall renderThreadFunc(void*) {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    // The next recording waits for this thread to publish its submission fence.
+    if (!SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)) {
+        const auto error = GetLastError();
+        dbgLogWarn("renderThread: priority change failed (%lu)", static_cast<unsigned long>(error));
+    }
     dbgLogInfo("renderThread: started tid=%lu", static_cast<unsigned long>(GetCurrentThreadId()));
 
     while (true) {
@@ -7690,6 +7934,7 @@ unsigned __stdcall renderThreadFunc(void*) {
                 dbgLogError("renderThread: post-Present Signal failed hr=0x%08X",
                             static_cast<unsigned>(presentSignal));
             } else {
+                publishRetirementFence(pv);
                 presentQueueFenceValue = pv;
                 presentRetirementState = MCDR_PRESENT_RETIREMENT_SIGNALLED;
                 if (s->surfacePresentFences.size() < static_cast<size_t>(kSurfaceBufferCount))
@@ -7700,15 +7945,12 @@ unsigned __stdcall renderThreadFunc(void*) {
 
         completeDisplayPresentReceipt(frameGenerationTicket, presentResult,
                                       presentQueueFenceValue, presentRetirementState);
-        dbgLogDebug("renderThread: post-present qf=%llu openList=%d",
-                    static_cast<unsigned long long>(gCtx.queueFenceValue), gOpenListCount);
-        if (gOpenListCount == 0) flushPendingDeletes();
-
         {
             std::lock_guard<std::mutex> lk(gPresentMtx);
             ++gPresentedFrames;
         }
         gPresentCv.notify_all();
+        retirePresentedFrame();
 
         dbgLogDebug("renderThread: frame done, looping back");
     }

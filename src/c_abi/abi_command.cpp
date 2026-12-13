@@ -283,6 +283,13 @@ int32_t MCDR_CALL mcdr_dx12CopyBufferChecked(mcdr_command_ctx* ctx, mcdr_object*
     return 1;
 }
 
+int32_t MCDR_CALL mcdr_dx12CopyBufferBatchChecked(mcdr_command_ctx* ctx,
+                                                 const mcdr_buffer_copy_region* regions, int32_t count) {
+    const auto result = d3d12_mc::copyBufferBatch(ctx, regions, count);
+    if (!result) return mcdr::abi::failWith("mcdr_dx12CopyBufferBatchChecked", result.error().message);
+    return 1;
+}
+
 void MCDR_CALL mcdr_dx12WriteToTexture(mcdr_command_ctx* ctx, mcdr_object* stagingBuffer,
                                        int64_t stagingOffset, int32_t width, int32_t height,
                                        mcdr_object* dstTexture, int32_t mip, int32_t layer, int32_t dstX,

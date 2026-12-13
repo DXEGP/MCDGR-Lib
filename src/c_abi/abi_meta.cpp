@@ -20,8 +20,15 @@ namespace {
     {#T "." #F, static_cast<uint64_t>(offsetof(T, F)), \
      static_cast<uint64_t>(sizeof((static_cast<T*>(nullptr))->F))}
 
+static_assert(sizeof(mcdr_buffer_copy_region) == 40);
+
 const std::vector<mcdr_abi_field>& layoutTable() {
     static const std::vector<mcdr_abi_field> table = {
+        MCDR_FIELD(mcdr_buffer_copy_region, srcHandle),
+        MCDR_FIELD(mcdr_buffer_copy_region, srcOffset),
+        MCDR_FIELD(mcdr_buffer_copy_region, dstHandle),
+        MCDR_FIELD(mcdr_buffer_copy_region, dstOffset),
+        MCDR_FIELD(mcdr_buffer_copy_region, size),
         MCDR_FIELD(mcdr_present_receipt_v1, schemaVersion),
         MCDR_FIELD(mcdr_present_receipt_v1, structSize),
         MCDR_FIELD(mcdr_present_receipt_v1, serial),

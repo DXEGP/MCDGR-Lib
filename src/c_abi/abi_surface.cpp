@@ -233,6 +233,7 @@ void MCDR_CALL mcdr_dx12PresentSurface(mcdr_surface* surface) {
     if (ticket.serial == 0) ticket = fgCurrentDisplayFrameTicket();
     const auto result = presentSurface(surface, ticket);
     completeDisplayPresentReceipt(ticket, result, 0, MCDR_PRESENT_RETIREMENT_NOT_REQUIRED);
+    retirePresentedFrame();
 }
 
 uint64_t MCDR_CALL mcdr_dx12GetBackBufferHandle(mcdr_surface* surface) {

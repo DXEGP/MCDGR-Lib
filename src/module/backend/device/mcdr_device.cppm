@@ -234,6 +234,8 @@ struct Dx12Object {
 
     uint64_t generation;
     TerrainDescriptor terrainRawSrv;
+    Dx12Object* releaseNext = nullptr;
+    uint64_t bufferCapacity = 0;
     Kind kind = Kind::Buffer;
     std::atomic<uint32_t> recordingReferences{0};
     std::atomic<bool> closeRequested{false};
@@ -301,7 +303,8 @@ int dispatchCompute(CommandContext* ctx, Dx12Object* pipeline, Dx12Object* uavTe
 
 DeviceContext& deviceContext();
 
-void flushPendingDeletes(bool force = false);
+void flushPendingDeletes();
+void retirePresentedFrame();
 
 mcdr::Result<void> writeCBVToDrawHeap(const UINT& slot, const Dx12Object*& buf, const long long& offset,
                                       const long long& size);
@@ -648,6 +651,8 @@ mcdr::Result<long long> getTimestampNow(CommandContext* ctx);
 mcdr::Result<void> copyBufferToBuffer(CommandContext* ctx, Dx12Object* src, long long srcOffset,
                                       Dx12Object* dst,
                                       long long dstOffset, long long size);
+
+mcdr::Result<void> copyBufferBatch(void* context, const void* regions, int32_t count);
 
 void transitionTextureTo(CommandContext* ctx, Dx12Object* tex, D3D12_RESOURCE_STATES to);
 

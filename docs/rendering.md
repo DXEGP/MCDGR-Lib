@@ -44,6 +44,7 @@ SceneDatabase 和 MaterialSystem 分别是本域唯一写者；世界/材质更�
 
 图运行时管理物理分配、预算、fence 和 HistoryController；业务模块管理逻辑资源与失效语义，SDK adapter 管内部 context。
 
+异步提交与呈现共用的线程启动时请求 `THREAD_PRIORITY_ABOVE_NORMAL`，失败时记录警告并沿用系统分配的优先级。资源释放线程使用 `THREAD_PRIORITY_BELOW_NORMAL`。
 命令列表选择上一次提交 fence 最小的 allocator 槽，等该槽及调用方指定的 fence 完成后重置。
 `mcdr_dx12WaitForFence` 返回 `1` 表示目标已完成，`0`
 表示目标尚未完成或等待出错，错误走 ABI 诊断。FSR-FG 有未完成的输入读取时，下一帧等最后一次读取完成再释放租约。
