@@ -156,13 +156,13 @@ void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV6(const void* nodes, int32_t nod
                                                   const uint32_t* uniformRegisters, int32_t uniformCount,
                                                   uint64_t budget, const void* reduce, int32_t reduceBytes,
                                                   uint32_t bindingMode) {
-    if (bindingMode < 1 || bindingMode > 3) {
+    if (bindingMode < 1 || bindingMode > 4) {
         mcdr::abi::failWith("mcdr_dx12CreateTerrainWorkGraphV6",
                             "Resident regions require a terrain page table");
         return nullptr;
     }
     constexpr TerrainEntryRecords layouts[]{TerrainEntryRecords::PageTable, TerrainEntryRecords::DirectHeap,
-                                             TerrainEntryRecords::DirectHeapLayer};
+                                             TerrainEntryRecords::DirectHeapLayer, TerrainEntryRecords::CompactLayer};
     const auto entries = layouts[bindingMode - 1];
     return createTerrainGraphFromAbi(entries, nodes, nodesBytes, initialize, initializeBytes,
                                      finalize, finalizeBytes, uniformRegisters, uniformCount, budget, reduce,
@@ -251,6 +251,14 @@ int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraph(void* context, void* batch,
     return 1;
 }
 
+static void* prepareIndirectLayer(void* context, void* program, const TerrainBatchInputs& inputs,
+                                   const char* operation) {
+    void* layer = nullptr;
+    const auto result = prepareTerrainWorkGraph(context, program, inputs, &layer);
+    if (!result) mcdr::abi::failWith(operation, result.error().message);
+    return layer;
+}
+
 void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayerV2(
     void* context, void* program, void* const* buffers, const uint64_t* offsets,
     const uint64_t* lengths, uint32_t bindingCount, const uint32_t* sectionCounts,
@@ -259,10 +267,40 @@ void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayerV2(
     const TerrainBatchInputs inputs{buffers, offsets, lengths, bindingCount, sectionCounts, meshletCapacities,
                                     batchCount, layerScope, TerrainPageSubmission::IndirectLayer,
                                     vertexBuffers, vertexOffsets, vertexLengths};
-    void* layer = nullptr;
-    const auto result = prepareTerrainWorkGraph(context, program, inputs, &layer);
-    if (!result) mcdr::abi::failWith("mcdr_dx12PrepareTerrainWorkGraphLayerV2", result.error().message);
-    return layer;
+    return prepareIndirectLayer(context, program, inputs, "mcdr_dx12PrepareTerrainWorkGraphLayerV2");
+}
+
+void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayerV3(
+    void* context, void* program, void* const* buffers, const uint64_t* offsets,
+    const uint64_t* lengths, uint32_t rangeCount, const uint32_t* sectionCounts,
+    const uint32_t* meshletCapacities, uint32_t batchCount, uint64_t layerScope,
+    void* const* vertexBuffers, const uint64_t* vertexOffsets, const uint64_t* vertexLengths) {
+    constexpr auto operation = "mcdr_dx12PrepareTerrainWorkGraphLayerV3";
+    constexpr uint32_t pageRanges = 3;
+    if (!batchCount) return nullptr;
+    if (batchCount > maxTerrainWorkGraphLayerPages || rangeCount <= batchCount * pageRanges) {
+        mcdr::abi::failWith(operation, "Invalid terrain layer range count");
+        return nullptr;
+    }
+    const auto shared = rangeCount - batchCount * pageRanges;
+    const TerrainBatchInputs inputs{buffers, offsets, lengths, shared + pageRanges, sectionCounts,
+                                    meshletCapacities, batchCount, layerScope, TerrainPageSubmission::IndirectLayer,
+                                    vertexBuffers, vertexOffsets, vertexLengths, shared};
+    return prepareIndirectLayer(context, program, inputs, operation);
+}
+
+int32_t MCDR_CALL mcdr_dx12TryReuseTerrainLayerV1(
+    void* context, void* program, uint64_t producerScope, void* globals, uint64_t globalsOffset,
+    uint64_t globalsBytes, void* const* vertexBuffers, const uint64_t* vertexOffsets,
+    const uint64_t* vertexLengths, uint32_t pageCount, void** outLayer) {
+    constexpr auto operation = "mcdr_dx12TryReuseTerrainLayerV1";
+    if (!outLayer) return mcdr::abi::failWith(operation, "Missing terrain output");
+    *outLayer = nullptr;
+    const auto result = tryReuseTerrainLayer(context, program, {producerScope, globals, globalsOffset,
+        globalsBytes, vertexBuffers, vertexOffsets, vertexLengths, pageCount});
+    if (!result) return mcdr::abi::failWith(operation, result.error().message);
+    *outLayer = *result;
+    return 1;
 }
 
 int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraphLayer(void* context, void* batch) {

@@ -631,7 +631,6 @@ int32_t fgCommitPreparedConfiguration(uint64_t token, uint64_t srToken, int32_t 
     if (state.preparedMode->provider != nullptr) {
         state.provider = std::move(state.preparedMode->provider);
         state.applied = description.backend;
-        state.chainOwner = MCDR_FG_CHAIN_APP_NATIVE;
     }
     state.preparedMode.reset();
     state.picked = description.mode == 0
@@ -654,10 +653,13 @@ int32_t fgAbortPreparedMode(uint64_t token) {
     return 1;
 }
 
-bool fgChainRebuildPending(void) {
+bool fgChainRebuildPending(const Dx12Surface& surface) {
     FgRegistry& s = registry();
     std::lock_guard<std::mutex> lk(s.mutex);
-    return s.rebuildPending;
+    const bool needsProxy = s.desiredMode != 0 && s.applied == MCDR_FG_BACKEND_DLSSG &&
+        s.chainOwner != MCDR_FG_CHAIN_SL_PROXY;
+    return s.rebuildPending || needsProxy ||
+        (surface.hybrid && (s.provider || s.picked != MCDR_FG_BACKEND_NONE));
 }
 
 void fgNoteChainRebuildDone(int32_t ownerAfterRebuild, int32_t ok, const char* reason) {
@@ -1101,11 +1103,6 @@ int32_t fgPickedBackend(void) {
     FgRegistry& s = registry();
     std::lock_guard<std::mutex> lk(s.mutex);
     return s.picked;
-}
-
-bool fgWantsAppNativeChain(void) {
-    const int32_t picked = fgPickedBackend();
-    return picked == MCDR_FG_BACKEND_FSRFG || picked == MCDR_FG_BACKEND_XESSFG;
 }
 
 std::string fgStatusText(void) {

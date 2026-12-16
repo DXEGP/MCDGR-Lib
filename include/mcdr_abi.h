@@ -29,7 +29,8 @@ extern "C" {
 // Bumped whenever ANY struct layout or signature below changes; the Java side asserts equality at load
 // time and aborts backend creation on mismatch. Any new aggregate or signature must update the matching
 // Kotlin mirrors and native metadata; the loader rejects a partial update before device creation.
-#define MCDR_ABI_VERSION 38u
+// Version 40 adds shared terrain layer inputs and the layer draw opcode.
+#define MCDR_ABI_VERSION 40u
 
 // The same value at runtime, so a stale Java-side constant cannot be optimised away and a mismatched
 // pair fails at load time rather than at first draw.
@@ -919,6 +920,7 @@ enum mcdr_render_pass_opcode_v1 : uint32_t {
     MCDR_PASS_DRAW_INDEXED_V1 = 9,   // int32_t count, instances, first, baseVertex, firstInstance
     MCDR_PASS_INDIRECT_V1 = 10,      // uint64_t handle, int64_t offset, int32_t count, indexed
     MCDR_PASS_MULTI_DRAW_V1 = 11,    // int32_t instances, firstInstance, indexed, then packed draws
+    MCDR_PASS_TERRAIN_LAYER_V1 = 12, // uint64_t borrowed terrain layer handle
 };
 enum mcdr_render_pass_replay_v1 : uint32_t {
     MCDR_PASS_CONTINUE_V1 = 0,
@@ -1640,7 +1642,8 @@ MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV5(const void* nodes, in
 // V6 accepts one stable section table with appended spatial region rows, plus one BFS membership/fade slice per page.
 // Mode 1 uses descriptor tables. Mode 2 indexes persistent backing views through a t18 page metadata SRV.
 // Mode 2 batch handles belong to the recording thread. Draw, query and destroy them on that thread.
-// Mode 3 shares the direct heap layout and returns one recording-thread handle for the entire layer.
+// Modes 3 and 4 return one recording-thread handle per layer. Match WG and mesh instance strides:
+// mode 3 reserves 32 bytes per section, mode 4 packs XYZ and fade into 16 bytes.
 MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV6(const void* nodes, int32_t nodesBytes,
                                                            const void* initialize, int32_t initializeBytes,
                                                            const void* finalize, int32_t finalizeBytes,
@@ -1695,6 +1698,19 @@ MCDR_API void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayerV2(
     const uint64_t* lengths, uint32_t bindingCount, const uint32_t* sectionCounts,
     const uint32_t* meshletCapacities, uint32_t batchCount, uint64_t layerScope,
     void* const* vertexBuffers, const uint64_t* vertexOffsets, const uint64_t* vertexLengths);
+// V3 columns contain one uniform prefix and globals, then candidates, atlas and membership per page.
+// rangeCount is the total length of each column, including the shared prefix.
+MCDR_API void* MCDR_CALL mcdr_dx12PrepareTerrainWorkGraphLayerV3(
+    void* context, void* program, void* const* buffers, const uint64_t* offsets,
+    const uint64_t* lengths, uint32_t rangeCount, const uint32_t* sectionCounts,
+    const uint32_t* meshletCapacities, uint32_t batchCount, uint64_t layerScope,
+    void* const* vertexBuffers, const uint64_t* vertexOffsets, const uint64_t* vertexLengths);
+// For a depth-independent layer producer with a unique nonzero scope. The caller guarantees identical
+// visibility inputs and retains the same immutable selection. Success with null output requires a fresh layer.
+MCDR_API int32_t MCDR_CALL mcdr_dx12TryReuseTerrainLayerV1(
+    void* context, void* program, uint64_t producerScope, void* globals, uint64_t globalsOffset,
+    uint64_t globalsBytes, void* const* vertexBuffers, const uint64_t* vertexOffsets,
+    const uint64_t* vertexLengths, uint32_t pageCount, void** outLayer);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DrawTerrainWorkGraphLayer(void* context, void* batch);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchWorkGraph(
     mcdr_command_ctx* ctx, void* program, const void* records, uint32_t recordCount,

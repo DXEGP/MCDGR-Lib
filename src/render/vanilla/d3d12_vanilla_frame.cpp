@@ -1,14 +1,17 @@
 module;
 
 #include "_d3d12_module_prelude.h"
-#include "d3d12_frame_calls.h"
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <memory_resource>
+#include <deque>
 #include <string>
 #include <cstdio>
 #include <numbers>
 #include <array>
 #include <optional>
+#include <utility>
 #include "mcdr_abi.h"
 #include "vanilla_pass_scheduler.h"
 
@@ -22,14 +25,75 @@ struct DeclaredPassToken;
 
 namespace {
 
-struct FrameState {
+struct DeclaredResourceExit {
+    uint32_t initialState;
+    ExternalResourceState externalState;
+};
+
+struct DeclaredPassPlan {
+    scheduler::ScheduleResult schedule;
+    std::vector<DeclaredResourceExit> exits;
+    DeclaredPassPlan* parent = nullptr;
+    DeclaredPassToken* token = nullptr;
+    size_t depth = 0;
+    uint32_t pass = 0;
+    bool rasterInputs = false;
+};
+
+struct FrameStorage {
     struct ResourceLayout {
         ComPtr<ID3D12Resource> resource;
         uint32_t subresources = 0;
         D3D12_RESOURCE_FLAGS flags{};
+        uint32_t declaredAt = 0;
+        size_t firstDeclaration = 0;
         std::optional<D3D12_HEAP_TYPE> rawHeap;
+        std::shared_ptr<const void> rawRecording;
     };
 
+    DeclaredPassPlan& planForDepth(size_t depth) {
+        if (depth == declaredPlans.size()) return declaredPlans.emplace_back();
+        return declaredPlans[depth];
+    }
+
+    // Storage has a single recorder. Reserve unique opaque IDs in blocks so draw calls stay local.
+    DeclaredPassToken* nextPassToken() {
+        if (tokenCursor == tokenEnd) {
+            static std::atomic<uintptr_t> nextBlock{1};
+            constexpr uintptr_t blockSize = 4096;
+            auto first = nextBlock.load(std::memory_order_relaxed);
+            do {
+                if (first > UINTPTR_MAX - blockSize) return nullptr;
+            } while (!nextBlock.compare_exchange_weak(first, first + blockSize, std::memory_order_relaxed));
+            tokenCursor = first;
+            tokenEnd = first + blockSize;
+        }
+        return reinterpret_cast<DeclaredPassToken*>(tokenCursor++);
+    }
+
+    uintptr_t tokenCursor = 0;
+    uintptr_t tokenEnd = 0;
+    std::pmr::unsynchronized_pool_resource resourcePool;
+    scheduler::PassResourceScheduler resources{&resourcePool};
+    std::pmr::unordered_map<ID3D12Resource*, ResourceLayout> resourceLayouts{&resourcePool};
+    // Growing the depth must preserve the plans borrowed by active ancestors.
+    std::deque<DeclaredPassPlan> declaredPlans;
+    std::vector<scheduler::ResourceUse> declarations;
+    std::vector<Dx12Object*> declaredObjects;
+    std::vector<PassResourceUse> rasterAttachmentUses;
+};
+
+// Only an idle recording's storage is cached. An active frame owns it exclusively.
+thread_local std::unique_ptr<FrameStorage> idleFrameStorage;
+
+struct NativeRecordingResources {
+    std::shared_ptr<const void> identity;
+    std::vector<ComPtr<ID3D12Resource>> resources;
+};
+
+struct FrameState {
+    std::shared_ptr<NativeRecordingResources> nativeResources;
+    std::unique_ptr<FrameStorage> storage;
     void* context = nullptr;
     FrameInput frame{};
     mcdr_vanilla_frame_input inputs{};
@@ -40,14 +104,7 @@ struct FrameState {
     Phase phase = Phase::Idle;
     uint32_t executedPasses = 0;
     uint32_t nextPass = 1;
-    scheduler::PassResourceScheduler resources;
-    std::unordered_map<ID3D12Resource*, ComPtr<ID3D12Resource>> resourceLeases;
-    DeclaredPassToken* activeToken = nullptr;
-    std::vector<std::shared_ptr<void>> declaredTokens;
-    std::shared_ptr<DeclaredPassToken> rasterInputToken;
-    std::vector<scheduler::ResourceUse> rasterDeclarations;
-    std::vector<PassResourceUse> rasterAttachmentUses;
-    std::unordered_map<ID3D12Resource*, ResourceLayout> resourceLayouts;
+    DeclaredPassPlan* activePass = nullptr;
 };
 
 static_assert(sizeof(FrameState) > 0);
@@ -62,7 +119,10 @@ static_assert(sizeof(mcdr_reconstruction_request) == 64);
 FrameState& stateFor(void* rawContext) {
     auto* context = static_cast<CommandContext*>(rawContext);
     if (!context->vanillaFrameState) {
-        context->vanillaFrameState = std::make_shared<FrameState>();
+        auto state = std::make_shared<FrameState>();
+        state->storage = std::move(idleFrameStorage);
+        if (!state->storage) state->storage = std::make_unique<FrameStorage>();
+        context->vanillaFrameState = std::move(state);
     }
     return *static_cast<FrameState*>(context->vanillaFrameState.get());
 }
@@ -173,30 +233,11 @@ Dx12Object* resourceObject(void* object) {
                : nullptr;
 }
 
-bool subresourceCount(const D3D12_RESOURCE_DESC& desc, uint32_t& count) {
-    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        count = 1;
-        return true;
-    }
-    D3D12_FEATURE_DATA_FORMAT_INFO format{};
-    format.Format = desc.Format;
-    if (!deviceContext().device || FAILED(deviceContext().device->CheckFeatureSupport(
-            D3D12_FEATURE_FORMAT_INFO, &format, sizeof(format))) || format.PlaneCount == 0)
-        return false;
-    const uint32_t arrays = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-                                ? 1u
-                                : static_cast<uint32_t>(desc.DepthOrArraySize);
-    const uint64_t total = static_cast<uint64_t>(desc.MipLevels) * arrays * format.PlaneCount;
-    if (total == 0 || total > UINT32_MAX) return false;
-    count = static_cast<uint32_t>(total);
-    return true;
-}
-
 bool compatibleResourceState(D3D12_RESOURCE_FLAGS flags, D3D12_HEAP_TYPE heapType,
                              uint32_t required, uint32_t finalState) {
     const auto compatible = [&](uint32_t state) {
         if (state == UINT32_MAX) return true;
-        if (heapType == D3D12_HEAP_TYPE_UPLOAD) return state == D3D12_RESOURCE_STATE_GENERIC_READ;
+        if (isUploadHeap(heapType)) return state == D3D12_RESOURCE_STATE_GENERIC_READ;
         if (heapType == D3D12_HEAP_TYPE_READBACK) return state == D3D12_RESOURCE_STATE_COPY_DEST;
         if ((state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0 &&
             (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0)
@@ -216,24 +257,66 @@ bool compatibleResourceState(D3D12_RESOURCE_FLAGS flags, D3D12_HEAP_TYPE heapTyp
     return compatible(required) && compatible(finalState);
 }
 
-FrameState::ResourceLayout* resourceLayout(FrameState& state, ID3D12Resource* resource) {
-    if (const auto found = state.resourceLayouts.find(resource); found != state.resourceLayouts.end())
+FrameStorage::ResourceLayout* resourceLayout(FrameStorage& storage, ID3D12Resource* resource,
+                                               const Dx12Object* object) {
+    if (const auto found = storage.resourceLayouts.find(resource); found != storage.resourceLayouts.end())
         return &found->second;
-    const auto desc = resource->GetDesc();
-    uint32_t subresources = 0;
-    if (!subresourceCount(desc, subresources)) return nullptr;
-    return &state.resourceLayouts.try_emplace(resource,
-                                              FrameState::ResourceLayout{
-                                                  ComPtr<ID3D12Resource>(resource), subresources, desc.Flags,
-                                                  std::nullopt}).first->second;
+    FrameStorage::ResourceLayout layout;
+    if (object && object->kind == Dx12Object::Kind::Buffer) {
+        layout.subresources = 1;
+        layout.flags = object->bufferFlags;
+    } else if (object && object->textureLayout.subresources) {
+        layout.subresources = object->textureLayout.subresources;
+        layout.flags = object->textureLayout.flags;
+    } else {
+        const auto desc = resource->GetDesc();
+        layout.flags = desc.Flags;
+        layout.subresources = 1;
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            const auto texture = describeTexture(desc);
+            if (!texture) return nullptr;
+            layout.subresources = texture->subresources;
+        }
+    }
+    layout.resource = resource;
+    return &storage.resourceLayouts.try_emplace(resource, std::move(layout)).first->second;
 }
 
-void retainNativeResource(CommandContext& context, FrameState& state, ID3D12Resource* resource) {
-    const auto [lease, inserted] = state.resourceLeases.try_emplace(resource, resource);
-    if (inserted) {
-        context.recordingLeases[context.currentListSlot].push_back(
-            std::make_shared<ComPtr<ID3D12Resource>>(lease->second));
+mcdr::Result<void> recordPassBarriers(CommandContext& context, const scheduler::ScheduleResult& plan) {
+    if (plan.barriers.empty()) return {};
+    TransitionBatch batch(context);
+    for (size_t index = 0; index < plan.barriers.size();) {
+        const auto& barrier = plan.barriers[index++];
+        auto* resource = static_cast<ID3D12Resource*>(barrier.resource);
+        if (barrier.uav) {
+            batch.orderUav(resource);
+            continue;
+        }
+        uint32_t count = 1;
+        while (index < plan.barriers.size()) {
+            const auto& next = plan.barriers[index];
+            if (next.resource != resource || next.uav || next.subresource != barrier.subresource + count ||
+                next.before != barrier.before || next.after != barrier.after) break;
+            ++count;
+            ++index;
+        }
+        if (auto result = batch.transition({resource, barrier.subresource, count, barrier.totalSubresources,
+                                            barrier.before, barrier.after}); !result) return result;
     }
+    return {};
+}
+
+void retainNativeResource(CommandContext& context, FrameState& frame, FrameStorage::ResourceLayout& layout) {
+    // Layouts expire at frame reset. The slot keeps every raw resource alive through its own fence.
+    auto& lease = frame.nativeResources;
+    if (!lease || lease->identity != context.recordingIdentity) {
+        lease = std::make_shared<NativeRecordingResources>();
+        lease->identity = context.recordingIdentity;
+        context.recordingLeases[context.currentListSlot].push_back(lease);
+    }
+    if (layout.rawRecording && layout.rawRecording == lease->identity) return;
+    lease->resources.push_back(layout.resource);
+    layout.rawRecording = lease->identity;
 }
 
 thread_local std::string postFailure;
@@ -246,20 +329,6 @@ int reject(const char* reason) {
 
 }
 
-struct DeclaredPassToken {
-    FrameState* state = nullptr;
-    void* context = nullptr;
-    DeclaredPassToken* parent = nullptr;
-    uint32_t pass = 0;
-    uint32_t schedulePass = 0;
-    uint32_t effects = 0;
-    scheduler::ScheduleResult plan;
-    std::vector<PassResourceUse> sources;
-    std::vector<uint32_t> initialStates;
-    bool finished = false;
-    bool rasterInputs = false;
-};
-
 bool resourceUsesOverlap(const scheduler::ResourceUse& left, const scheduler::ResourceUse& right) {
     if (left.resource != right.resource) return false;
     if (left.subresource == UINT32_MAX || right.subresource == UINT32_MAX) return true;
@@ -268,10 +337,10 @@ bool resourceUsesOverlap(const scheduler::ResourceUse& left, const scheduler::Re
     return left.subresource < rightEnd && right.subresource < leftEnd;
 }
 
-bool overlapsAncestors(const DeclaredPassToken* parent, const std::vector<scheduler::ResourceUse>& uses) {
+bool overlapsAncestors(const DeclaredPassPlan* parent, const std::vector<scheduler::ResourceUse>& uses) {
     for (const auto* ancestor = parent; ancestor != nullptr; ancestor = ancestor->parent) {
         for (const auto& childUse : uses) {
-            for (const auto& ancestorUse : ancestor->plan.uses) {
+            for (const auto& ancestorUse : ancestor->schedule.uses) {
                 if (resourceUsesOverlap(childUse, ancestorUse)) return true;
             }
         }
@@ -291,7 +360,7 @@ uint64_t frozenResourceVersion(void* context) {
     const auto& state = *static_cast<FrameState*>(recording->vanillaFrameState.get());
     return state.context == context && (state.phase == Phase::Recording ||
                                         state.phase == Phase::OpaqueReady || state.phase == Phase::OpaquePost)
-           && !state.resources.failed()
+           && !state.storage->resources.failed()
                ? state.frame.resourceVersion
                : 0;
 }
@@ -335,9 +404,7 @@ int beginFrame(void* context, const void* rawInput, uint32_t byteCount) {
     state.phase = Phase::Recording;
     state.executedPasses = 0;
     state.nextPass = 1;
-    state.resources.reset();
-    state.resourceLayouts.clear();
-    state.resourceLeases.clear();
+    state.storage->resources.reset();
     postFailure.clear();
     return 1;
 }
@@ -348,7 +415,7 @@ int markWorldReady(void* context, const void* rawInput, uint32_t byteCount) {
     mcdr_frame_identity input{};
     std::memcpy(&input, rawInput, sizeof(input));
     auto& state = stateFor(context);
-    if (state.activeToken || state.context != context ||
+    if (state.activePass || state.context != context ||
         (state.phase != Phase::Recording && state.phase != Phase::OpaquePost) ||
         !validIdentity(input) || !sameIdentity(input, state.inputs.identity)) {
         return reject("world-ready phase is missing, duplicated, or stale");
@@ -371,7 +438,7 @@ int markGuiReady(void* context, const void* rawInput, uint32_t byteCount) {
     mcdr_frame_identity input{};
     std::memcpy(&input, rawInput, sizeof(input));
     auto& state = stateFor(context);
-    if (state.activeToken || state.context != context || (
+    if (state.activePass || state.context != context || (
             state.phase != Phase::WorldReady && state.phase != Phase::WorldPost) ||
         !validIdentity(input) || !sameIdentity(input, state.inputs.identity) || !state.preparedPublished ||
         (state.prepared.consumer != 0 && !state.reconstructionAttempted)) {
@@ -443,14 +510,14 @@ int publishPreparedFrame(void* context, const void* rawInput, uint32_t byteCount
         return reject("prepared frame arguments are invalid");
     auto& state = stateFor(context);
     const auto failed = [&](const char* reason) {
-        state.resources.fail();
+        state.storage->resources.fail();
         state.phase = Phase::Failed;
         return reject(reason);
     };
     mcdr_prepared_frame input{};
     std::memcpy(&input, rawInput, sizeof(input));
     auto* recording = static_cast<CommandContext*>(context);
-    if (state.context != context || state.activeToken || !recording->listOpen || !recording->commandList ||
+    if (state.context != context || state.activePass || !recording->listOpen || !recording->commandList ||
         recording->submissionFailed.load() || state.preparedPublished ||
         (state.phase != Phase::WorldReady && state.phase != Phase::WorldPost &&
          state.phase != Phase::OpaqueReady && state.phase != Phase::OpaquePost) ||
@@ -517,7 +584,7 @@ int executePreparedReconstruction(void* context, const void* rawInput, uint32_t 
         return reject("reconstruction request arguments are invalid");
     auto& state = stateFor(context);
     const auto failed = [&](const char* reason) {
-        state.resources.fail();
+        state.storage->resources.fail();
         state.phase = Phase::Failed;
         return reject(reason);
     };
@@ -595,7 +662,7 @@ int prepareWorldOutput(void* context, const void* rawInput, uint32_t byteCount) 
     const auto input = *static_cast<const mcdr_world_output_input*>(rawInput);
     auto& state = stateFor(context);
     const auto failed = [&](const char* reason) {
-        state.resources.fail();
+        state.storage->resources.fail();
         state.phase = Phase::Failed;
         return reject(reason);
     };
@@ -603,7 +670,7 @@ int prepareWorldOutput(void* context, const void* rawInput, uint32_t byteCount) 
         !sameIdentity(input.identity, state.inputs.identity) || state.context != context ||
         (input.sourceStage == MCDR_WORLD_SOURCE_COMPLETE_WORLD
              ? state.phase != Phase::WorldReady
-             : state.phase != Phase::Recording) || state.activeToken || state.preparedPublished ||
+             : state.phase != Phase::Recording) || state.activePass || state.preparedPublished ||
         input.sourceStage > MCDR_WORLD_SOURCE_OPAQUE_BEFORE_COMPOSITE || input.reservedStage != 0 ||
         input.motionCoverage > 2 || input.motionGuideCoverage > 5 || input.reserved != 0 ||
         !std::isfinite(input.dlssPostSharpness) || input.dlssPostSharpness < 0.0f || input.dlssPostSharpness >
@@ -798,7 +865,7 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
         postFailure = diagnostic;
         dbgLogError("VanillaFrameExecutor rejected post: %s", postFailure.c_str());
         if (selectedState != nullptr) {
-            selectedState->resources.fail();
+            selectedState->storage->resources.fail();
             selectedState->phase = Phase::Failed;
         }
         return -1;
@@ -807,7 +874,7 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
     if (adapter == nullptr) return 0;
     auto& state = stateFor(context);
     selectedState = &state;
-    if (state.activeToken || !validPass(input) || state.context != context ||
+    if (state.activePass || !validPass(input) || state.context != context ||
         (state.phase != Phase::WorldReady && state.phase != Phase::WorldPost &&
          state.phase != Phase::OpaqueReady && state.phase != Phase::OpaquePost)) {
         return reject("invalid post input, adapter, context, or phase");
@@ -832,7 +899,7 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
         if (!object || use.version != state.frame.resourceVersion) {
             return reject("invalid resource handle, frozen version, or subresource metadata");
         }
-        const auto* layout = resourceLayout(state, object->resource.Get());
+        const auto* layout = resourceLayout(*state.storage, object->resource.Get(), object);
         if (!layout) return reject("invalid resource handle, frozen version, or subresource metadata");
         const auto total = layout->subresources;
         if (!compatibleResourceState(layout->flags, object->heapType, use.requiredState, use.finalState)) {
@@ -854,7 +921,7 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
         }
         uint32_t initial = D3D12_RESOURCE_STATE_COMMON;
         if (object->kind == Dx12Object::Kind::Buffer) {
-            if (object->heapType == D3D12_HEAP_TYPE_UPLOAD) initial = D3D12_RESOURCE_STATE_GENERIC_READ;
+            if (isUploadHeap(object->heapType)) initial = D3D12_RESOURCE_STATE_GENERIC_READ;
             if (object->heapType == D3D12_HEAP_TYPE_READBACK) initial = D3D12_RESOURCE_STATE_COPY_DEST;
         }
         for (uint32_t subresource = first; subresource < first + count; ++subresource) {
@@ -869,7 +936,7 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
         }
         objects.push_back(object);
     }
-    auto plan = state.resources.prepare(state.nextPass, declarations.data(),
+    auto plan = state.storage->resources.prepare(state.nextPass, declarations.data(),
                                         static_cast<uint32_t>(declarations.size()), graphicsEffects);
     if (!plan.ok) return reject(plan.error);
     struct RestoreScope {
@@ -883,12 +950,11 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
     state.phase = Phase::Failed;
     for (auto* object : objects) {
         retainObjectForRecording(context, object);
-        state.resourceLeases.try_emplace(object->resource.Get(), object->resource);
     }
     if (nativeContext->inRenderPass) {
         const auto ended = endRenderPass(nativeContext);
         if (!ended) {
-            state.resources.fail();
+            state.storage->resources.fail();
             return reject("could not settle the preceding render pass");
         }
         for (uint32_t index = 0; index < declarations.size(); ++index) {
@@ -896,28 +962,16 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
             use.initialState = resourceSubresourceState(context, use.resource, use.subresource,
                                                         initialStates[index]);
         }
-        plan = state.resources.prepare(state.nextPass, declarations.data(),
+        plan = state.storage->resources.prepare(state.nextPass, declarations.data(),
                                        static_cast<uint32_t>(declarations.size()), graphicsEffects);
         if (!plan.ok) {
-            state.resources.fail();
+            state.storage->resources.fail();
             return reject(plan.error);
         }
     }
-    for (const auto& barrier : plan.barriers) {
-        auto* resource = static_cast<ID3D12Resource*>(barrier.resource);
-        if (barrier.uav) {
-            D3D12_RESOURCE_BARRIER nativeBarrier{};
-            nativeBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            nativeBarrier.UAV.pResource = resource;
-            frame_calls::resourceBarrier(nativeContext->commandList, 1, &nativeBarrier);
-        } else {
-            const auto transitioned = transitionResourceRange(context, resource, barrier.subresource,
-                                                              1, barrier.before, barrier.after);
-            if (!transitioned) {
-                state.resources.fail();
-                return reject("declared resource transition failed");
-            }
-        }
+    if (!recordPassBarriers(*nativeContext, plan)) {
+        state.storage->resources.fail();
+        return reject("declared resource transition failed");
     }
     const int result = adapter(context, payload);
     if (result > 0) {
@@ -928,25 +982,25 @@ int executeDeclaredWorldPost(void* context, const PassInput& input,
                 const auto adopted = adoptResourceRangeState(context, use.resource, use.subresource,
                                                              1, initialStates[index], source.finalState);
                 if (!adopted) {
-                    state.resources.fail();
+                    state.storage->resources.fail();
                     return reject("external resource state adoption failed");
                 }
             }
             const uint32_t actual = resourceSubresourceState(context, use.resource,
                                                              use.subresource, initialStates[index]);
             if (source.finalState != UINT32_MAX && actual != source.finalState) {
-                state.resources.fail();
+                state.storage->resources.fail();
                 return reject("external adapter violated its declared final state");
             }
             use.postExternalState = actual;
         }
-        if (!state.resources.commit(plan)) {
-            state.resources.fail();
+        if (!state.storage->resources.commit(plan)) {
+            state.storage->resources.fail();
             return reject("resource schedule commit failed");
         }
     }
     if (result <= 0) {
-        state.resources.fail();
+        state.storage->resources.fail();
         char reason[128]{};
         std::snprintf(reason, sizeof(reason),
                       "selected post adapter result=%d; recording failed; reset is required", result);
@@ -968,36 +1022,45 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
     auto* nativeContext = static_cast<CommandContext*>(context);
     if (state.context != context || state.phase == Phase::Idle || state.phase == Phase::Failed ||
         !nativeContext->listOpen || !nativeContext->commandList || nativeContext->submissionFailed.load()) {
-        state.resources.fail();
+        state.storage->resources.fail();
         state.phase = Phase::Failed;
         return reject("declared pass requires an active, unpoisoned frame and open command list");
     }
-    std::vector<scheduler::ResourceUse> declarations;
-    std::vector<Dx12Object*> objects;
-    std::vector<uint32_t> initialStates;
-    std::vector<PassResourceUse> expandedSources;
+    if (!state.nextPass) {
+        state.storage->resources.fail();
+        state.phase = Phase::Failed;
+        return reject("declared pass sequence exhausted");
+    }
+    auto& storage = *state.storage;
+    auto* parent = state.activePass;
+    const size_t depth = parent ? parent->depth + 1 : 0;
+    auto& passPlan = storage.planForDepth(depth);
+    auto& declarations = storage.declarations;
+    auto& objects = storage.declaredObjects;
+    declarations.clear();
+    objects.clear();
+    passPlan.exits.clear();
     declarations.reserve(useCount);
-    initialStates.reserve(useCount);
-    expandedSources.reserve(useCount);
     objects.reserve(useCount);
+    passPlan.exits.reserve(useCount);
     for (uint32_t index = 0; index < useCount; ++index) {
         const auto& use = uses[index];
         auto* object = resourceObject(use.object);
         auto* rawResource = static_cast<ID3D12Resource*>(use.resource);
         if ((use.object && !object) || (object && rawResource && object->resource.Get() != rawResource)) {
-            state.resources.fail();
+            storage.resources.fail();
             state.phase = Phase::Failed;
             return reject("declared pass object and raw resource disagree");
         }
         auto* resource = object ? object->resource.Get() : rawResource;
         if (!resource || use.version != state.frame.resourceVersion) {
-            state.resources.fail();
+            storage.resources.fail();
             state.phase = Phase::Failed;
             return reject("invalid declared pass resource identity, version, or layout");
         }
-        auto* layout = resourceLayout(state, resource);
+        auto* layout = resourceLayout(storage, resource, object);
         if (!layout) {
-            state.resources.fail();
+            storage.resources.fail();
             state.phase = Phase::Failed;
             return reject("invalid declared pass resource identity, version, or layout");
         }
@@ -1005,14 +1068,14 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
         D3D12_HEAP_TYPE heapType = object ? object->heapType : D3D12_HEAP_TYPE_DEFAULT;
         if (!object) {
             if (use.initialState == UINT32_MAX) {
-                state.resources.fail();
+                storage.resources.fail();
                 state.phase = Phase::Failed;
                 return reject("raw declared resources require known heap properties and an initial state");
             }
             if (!layout->rawHeap) {
                 D3D12_HEAP_PROPERTIES heap{};
                 if (FAILED(resource->GetHeapProperties(&heap, nullptr))) {
-                    state.resources.fail();
+                    storage.resources.fail();
                     state.phase = Phase::Failed;
                     return reject(
                         "raw declared resources require known heap properties and an initial state");
@@ -1022,7 +1085,7 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
             heapType = *layout->rawHeap;
         }
         if (!compatibleResourceState(layout->flags, heapType, use.requiredState, use.finalState)) {
-            state.resources.fail();
+            storage.resources.fail();
             state.phase = Phase::Failed;
             return reject("declared resource state conflicts with its heap or resource flags");
         }
@@ -1035,40 +1098,46 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
             (use.externalState != ExternalResourceState::Tracked && use.externalState !=
              ExternalResourceState::Adopt) ||
             (use.externalState == ExternalResourceState::Adopt && use.finalState == UINT32_MAX)) {
-            state.resources.fail();
+            storage.resources.fail();
             state.phase = Phase::Failed;
             return reject("invalid declared pass subresource or external effect");
         }
         uint32_t initial = D3D12_RESOURCE_STATE_COMMON;
-        if (heapType == D3D12_HEAP_TYPE_UPLOAD) initial = D3D12_RESOURCE_STATE_GENERIC_READ;
+        if (isUploadHeap(heapType)) initial = D3D12_RESOURCE_STATE_GENERIC_READ;
         if (heapType == D3D12_HEAP_TYPE_READBACK) initial = D3D12_RESOURCE_STATE_COPY_DEST;
         if (!object) initial = use.initialState;
         if (!compatibleResourceState(layout->flags, heapType, initial, UINT32_MAX)) {
-            state.resources.fail();
+            storage.resources.fail();
             state.phase = Phase::Failed;
             return reject("declared initial resource state conflicts with its heap or resource flags");
         }
+        // A range contains distinct subresources. Only earlier ranges of this resource can alias it.
+        const auto previousEnd = declarations.size();
+        if (layout->declaredAt != state.nextPass) {
+            layout->declaredAt = state.nextPass;
+            layout->firstDeclaration = previousEnd;
+        }
         for (uint32_t subresource = first; subresource < first + count; ++subresource) {
             const uint32_t tracked = resourceSubresourceState(context, resource, subresource, initial);
-            const auto alias = std::find_if(declarations.begin(), declarations.end(), [&](const auto& prior) {
-                return prior.resource == resource && prior.subresource == subresource &&
-                       prior.version == use.version && prior.totalSubresources == total && prior.initialState
-                       == tracked;
-            });
-            if (alias != declarations.end()) {
+            const auto end = declarations.begin() + previousEnd;
+            const auto alias = std::find_if(declarations.begin() + layout->firstDeclaration, end,
+                [&](const auto& prior) {
+                    return prior.resource == resource && prior.subresource == subresource &&
+                           prior.version == use.version && prior.totalSubresources == total &&
+                           prior.initialState == tracked;
+                });
+            if (alias != end) {
                 const auto aliasIndex = static_cast<size_t>(alias - declarations.begin());
-                auto& source = expandedSources[aliasIndex];
+                const auto& exit = passPlan.exits[aliasIndex];
                 if (use.access == ResourceAccess::Read && alias->access == scheduler::Access::Read &&
                     use.externalState == ExternalResourceState::Tracked &&
-                    source.externalState == ExternalResourceState::Tracked &&
+                    exit.externalState == ExternalResourceState::Tracked &&
                     use.requiredState != 0 && alias->requiredState != 0 &&
                     ((use.requiredState | alias->requiredState) & ~scheduler::kReadStates) == 0 &&
                     (use.finalState == UINT32_MAX || use.finalState == use.requiredState) &&
                     alias->postExternalState == alias->requiredState) {
                     alias->requiredState |= use.requiredState;
                     alias->postExternalState = alias->requiredState;
-                    source.requiredState = alias->requiredState;
-                    source.finalState = alias->requiredState;
                     continue;
                 }
             }
@@ -1076,56 +1145,49 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
                                     static_cast<scheduler::Access>(use.access), use.requiredState, tracked,
                                     use.finalState == UINT32_MAX ? use.requiredState : use.finalState,
                                     scheduler::ExternalState::Known});
-            initialStates.push_back(initial);
-            expandedSources.push_back(use);
+            passPlan.exits.push_back({initial, use.externalState});
         }
         if (object) objects.push_back(object);
-        else retainNativeResource(*nativeContext, state, resource);
+        else retainNativeResource(*nativeContext, state, *layout);
     }
-    auto* parent = state.activeToken;
-    const uint32_t schedulePass = state.nextPass;
-    auto plan = state.resources.prepare(schedulePass, declarations.data(),
-                                        static_cast<uint32_t>(declarations.size()), graphicsEffects);
+    auto& plan = passPlan.schedule;
+    storage.resources.prepareInto(plan, state.nextPass, declarations.data(),
+                                  static_cast<uint32_t>(declarations.size()), graphicsEffects);
     if (!plan.ok) {
-        state.resources.fail();
+        storage.resources.fail();
         state.phase = Phase::Failed;
         return reject(plan.error);
     }
     if (parent != nullptr && overlapsAncestors(parent, plan.uses)) {
-        state.resources.fail();
+        storage.resources.fail();
         state.phase = Phase::Failed;
         return reject("nested declared pass overlaps an active ancestor resource");
     }
-    for (const auto& barrier : plan.barriers) {
-        auto* resource = static_cast<ID3D12Resource*>(barrier.resource);
-        if (barrier.uav) {
-            D3D12_RESOURCE_BARRIER nativeBarrier{};
-            nativeBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            nativeBarrier.UAV.pResource = resource;
-            frame_calls::resourceBarrier(nativeContext->commandList, 1, &nativeBarrier);
-        } else if (!transitionResourceRange(context, resource, barrier.subresource, 1,
-                                            barrier.before, barrier.after)) {
-            state.resources.fail();
-            state.phase = Phase::Failed;
-            return reject("declared pass resource transition failed");
-        }
+    if (!recordPassBarriers(*nativeContext, plan)) {
+        storage.resources.fail();
+        state.phase = Phase::Failed;
+        return reject("declared pass resource transition failed");
     }
-    if (!state.resources.commit(plan)) {
-        state.resources.fail();
+    if (!storage.resources.commit(plan)) {
+        storage.resources.fail();
         state.phase = Phase::Failed;
         return reject("declared pass schedule commit failed");
     }
-    auto owner = std::make_shared<DeclaredPassToken>(DeclaredPassToken{
-        &state, context, parent, pass, schedulePass,
-        graphicsEffects, std::move(plan), std::move(expandedSources), std::move(initialStates), false});
-    auto* pending = owner.get();
-    state.declaredTokens.push_back(std::move(owner));
+    passPlan.token = storage.nextPassToken();
+    if (!passPlan.token) {
+        storage.resources.fail();
+        state.phase = Phase::Failed;
+        return reject("declared pass token space exhausted");
+    }
+    passPlan.parent = parent;
+    passPlan.depth = depth;
+    passPlan.pass = pass;
+    passPlan.rasterInputs = false;
     for (auto* object : objects) {
         retainObjectForRecording(context, object);
-        state.resourceLeases.try_emplace(object->resource.Get(), object->resource);
     }
-    state.activeToken = pending;
-    *token = pending;
+    state.activePass = &passPlan;
+    *token = passPlan.token;
     ++state.nextPass;
     return 1;
 }
@@ -1133,48 +1195,52 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
 int finishDeclaredPass(void* context, DeclaredPassToken* token) {
     if (!context || !token) return reject("declared pass token is null");
     auto& state = stateFor(context);
-    if (state.activeToken != token || token->finished || token->context != context || token->state != &state
-        ||
+    if (!state.activePass || state.activePass->token != token || state.context != context ||
         state.phase == Phase::Failed) {
-        state.resources.fail();
+        state.storage->resources.fail();
         state.phase = Phase::Failed;
         return reject("declared pass token is stale, repeated, or from another frame");
     }
-    token->finished = true;
-    state.activeToken = nullptr;
-    for (uint32_t index = 0; index < token->plan.uses.size(); ++index) {
-        const auto& use = token->plan.uses[index];
-        if (token->rasterInputs) {
-            if (resourceSubresourceState(context, use.resource, use.subresource, use.initialState) !=
-                use.postExternalState) {
-                state.resources.fail();
-                state.phase = Phase::Failed;
-                return reject("raster input ended in a state different from the frozen read union");
+    const auto& plan = *std::exchange(state.activePass, nullptr);
+    for (uint32_t index = 0; index < plan.schedule.uses.size(); ++index) {
+        const auto& use = plan.schedule.uses[index];
+        if (plan.rasterInputs) {
+            const auto* native = static_cast<CommandContext*>(context);
+            const bool split = use.subresourceCount > 1 &&
+                native->subresourceState.contains(static_cast<ID3D12Resource*>(use.resource));
+            const uint32_t end = use.subresource + (split ? use.subresourceCount : 1u);
+            for (uint32_t subresource = use.subresource; subresource < end; ++subresource) {
+                if (resourceSubresourceState(context, use.resource, subresource, use.initialState) !=
+                    use.postExternalState) {
+                    state.storage->resources.fail();
+                    state.phase = Phase::Failed;
+                    return reject("raster input ended in a state different from the frozen read union");
+                }
             }
             continue;
         }
-        const auto& source = token->sources[index];
-        if (source.externalState == ExternalResourceState::Adopt &&
+        const auto& exit = plan.exits[index];
+        if (exit.externalState == ExternalResourceState::Adopt &&
             !adoptResourceRangeState(context, use.resource, use.subresource, 1,
-                                     token->initialStates[index], source.finalState)) {
-            state.resources.fail();
+                                     exit.initialState, use.postExternalState)) {
+            state.storage->resources.fail();
             state.phase = Phase::Failed;
             return reject("declared pass external state adoption failed");
         }
         const uint32_t actual = resourceSubresourceState(context, use.resource, use.subresource,
-                                                         token->initialStates[index]);
+                                                         exit.initialState);
         if (actual != use.postExternalState) {
-            state.resources.fail();
+            state.storage->resources.fail();
             state.phase = Phase::Failed;
             char diagnostic[256]{};
             std::snprintf(diagnostic, sizeof(diagnostic),
                           "declared pass 0x%x resource %u subresource %u ended in 0x%x, expected 0x%x",
-                          token->pass, index, use.subresource, actual, use.postExternalState);
+                          plan.pass, index, use.subresource, actual, use.postExternalState);
             return reject(diagnostic);
         }
     }
-    restoreState(context, token->effects);
-    state.activeToken = token->parent;
+    restoreState(context, plan.schedule.effects);
+    state.activePass = plan.parent;
     return 1;
 }
 
@@ -1184,23 +1250,30 @@ int beginRasterAttachmentPass(void* context, void** token) {
     if (!nativeContext || !token || !nativeContext->inRenderPass || !nativeContext->vanillaFrameState)
         return reject("raster attachment declaration requires the active native pass and frame");
     auto& state = *static_cast<FrameState*>(nativeContext->vanillaFrameState.get());
-    if (state.context != context || state.activeToken || state.phase == Phase::Idle || state.phase ==
+    if (state.context != context || state.activePass || state.phase == Phase::Idle || state.phase ==
         Phase::Failed) {
-        state.resources.fail();
+        state.storage->resources.fail();
         state.phase = Phase::Failed;
         return reject("raster attachment declaration has a stale or nested frame owner");
     }
-    auto& uses = state.rasterAttachmentUses;
+    const auto& frame = state.inputs;
+    const auto& settings = frame.settings;
+    const bool preserve = settings.antiAliasing == 0 && settings.reconstructionBackend == MCDR_SR_BACKEND_NONE &&
+                          settings.renderScalePercent == 100 && settings.frameGenerationMode == 0 &&
+                          frame.renderWidth == frame.displayWidth && frame.renderHeight == frame.displayHeight &&
+                          !nativeContext->rasterMotionTarget;
+    auto& uses = state.storage->rasterAttachmentUses;
     uses.clear();
     uses.reserve(nativeContext->activeAttachmentRanges.size());
     for (const auto& range : nativeContext->activeAttachmentRanges) {
         uses.push_back({range.object, state.frame.resourceVersion, range.firstSubresource,
                         range.subresourceCount, ResourceAccess::ReadWrite, range.state,
-                        D3D12_RESOURCE_STATE_COMMON});
+                        preserve ? range.state : D3D12_RESOURCE_STATE_COMMON});
     }
     DeclaredPassToken* pending = nullptr;
     const int result = beginDeclaredPass(context, 0x10000, uses.data(), static_cast<uint32_t>(uses.size()), 0,
                                          &pending);
+    if (result == 1 && preserve) nativeContext->attachmentExit = AttachmentExit::Preserve;
     *token = pending;
     return result;
 }
@@ -1210,30 +1283,25 @@ int declareAdditionalRasterAttachment(void* context, void* target) {
     if (!nativeContext || !nativeContext->vanillaFrameState || !target)
         return reject("additional raster attachment has no frame or resource");
     auto& state = *static_cast<FrameState*>(nativeContext->vanillaFrameState.get());
-    auto* attachment = state.activeToken;
+    auto* attachment = state.activePass;
     auto* object = resourceObject(target);
-    if (!attachment || attachment->pass != 0x10000 || attachment->finished || !object ||
+    if (!attachment || attachment->pass != 0x10000 || !object ||
         state.context != context || state.phase == Phase::Failed)
         return reject("additional raster attachment has no active attachment declaration");
-    if (std::any_of(attachment->plan.uses.begin(), attachment->plan.uses.end(), [&](const auto& use) {
+    auto& attachmentUses = attachment->schedule.uses;
+    if (std::any_of(attachmentUses.begin(), attachmentUses.end(), [&](const auto& use) {
         return use.resource == object->resource.Get();
     }))
         return 1;
+    const uint32_t exitState = nativeContext->attachmentExit == AttachmentExit::Preserve
+                               ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COMMON;
     const PassResourceUse use{target, state.frame.resourceVersion, 0, 1,
-                              ResourceAccess::ReadWrite, D3D12_RESOURCE_STATE_RENDER_TARGET,
-                              D3D12_RESOURCE_STATE_COMMON};
-    attachment->plan.uses.reserve(attachment->plan.uses.size() + 1);
-    attachment->sources.reserve(attachment->sources.size() + 1);
-    attachment->initialStates.reserve(attachment->initialStates.size() + 1);
+                              ResourceAccess::ReadWrite, D3D12_RESOURCE_STATE_RENDER_TARGET, exitState};
     DeclaredPassToken* appended = nullptr;
     if (beginDeclaredPass(context, 0x10000, &use, 1, 0, &appended) != 1) return -1;
-    attachment->plan.uses.insert(attachment->plan.uses.end(), appended->plan.uses.begin(),
-                                 appended->plan.uses.end());
-    attachment->sources.insert(attachment->sources.end(), appended->sources.begin(), appended->sources.end());
-    attachment->initialStates.insert(attachment->initialStates.end(), appended->initialStates.begin(),
-                                     appended->initialStates.end());
-    appended->finished = true;
-    state.activeToken = attachment;
+    const auto& appendedPlan = *std::exchange(state.activePass, attachment);
+    attachmentUses.append_range(appendedPlan.schedule.uses);
+    attachment->exits.append_range(appendedPlan.exits);
     return 1;
 }
 
@@ -1241,7 +1309,7 @@ void failRasterInputPass(void* context) {
     auto* nativeContext = static_cast<CommandContext*>(context);
     if (!nativeContext || !nativeContext->vanillaFrameState) return;
     auto& state = *static_cast<FrameState*>(nativeContext->vanillaFrameState.get());
-    state.resources.fail();
+    state.storage->resources.fail();
     state.phase = Phase::Failed;
 }
 
@@ -1257,13 +1325,13 @@ int beginRasterInputPass(void* context, uint32_t indexed, void* indirectCommands
         failRasterInputPass(context);
         return reject(message);
     };
-    if (state.phase == Phase::Failed || state.resources.failed()) return failed(
+    if (state.phase == Phase::Failed || state.storage->resources.failed()) return failed(
         "raster input frame is poisoned");
     if (state.phase == Phase::Idle) return 0;
     if (state.context != context || !nativeContext->listOpen || !nativeContext->inRenderPass ||
         !nativeContext->commandList)
         return failed("raster input has no active recording owner");
-    if (!state.activeToken || state.activeToken->pass != 0x10000) return 0;
+    if (!state.activePass || state.activePass->pass != 0x10000) return 0;
     if (const auto collected = collectGraphicsInputs(context, indexed != 0, indirectCommands); !collected)
         return failed(collected.error().message.c_str());
     if (extraBindingCount != 0) {
@@ -1271,13 +1339,16 @@ int beginRasterInputPass(void* context, uint32_t indexed, void* indirectCommands
             appended)
             return failed(appended.error().message.c_str());
     }
-    auto& declarations = state.rasterDeclarations;
+    auto& storage = *state.storage;
+    auto& declarations = storage.declarations;
     declarations.clear();
+    declarations.reserve(nativeContext->graphicsInputRanges.size());
     for (const auto& range : nativeContext->graphicsInputRanges) {
         auto* object = resourceObject(range.object);
         if (!object)
             return failed("raster input has an invalid resource or fixed heap state");
-        const auto* layout = resourceLayout(state, object->resource.Get());
+        auto* resource = object->resource.Get();
+        const auto* layout = resourceLayout(storage, resource, object);
         if (!layout) return failed("raster input subresource metadata is invalid");
         if (!compatibleResourceState(layout->flags, object->heapType, range.state, range.state))
             return failed("raster input has an invalid resource or fixed heap state");
@@ -1285,53 +1356,55 @@ int beginRasterInputPass(void* context, uint32_t indexed, void* indirectCommands
         if (range.firstSubresource >= total || range.subresourceCount == 0 ||
             range.subresourceCount > total - range.firstSubresource)
             return failed("raster input range exceeds the actual resource layout");
-        const uint32_t initial = object->heapType == D3D12_HEAP_TYPE_UPLOAD
+        const uint32_t initial = isUploadHeap(object->heapType)
                                      ? D3D12_RESOURCE_STATE_GENERIC_READ
                                      : D3D12_RESOURCE_STATE_COMMON;
-        for (uint32_t subresource = range.firstSubresource;
-             subresource < range.firstSubresource + range.subresourceCount; ++subresource) {
-            declarations.push_back({object->resource.Get(), state.frame.resourceVersion, subresource, 1,
-                                    total,
-                                    static_cast<scheduler::Access>(range.access), range.state,
-                                    resourceSubresourceState(context, object->resource.Get(), subresource,
-                                                             initial),
-                                    range.state, scheduler::ExternalState::Known});
+        const auto access = static_cast<scheduler::Access>(range.access);
+        const bool canMerge = access == scheduler::Access::Read &&
+                              (range.state & ~scheduler::kReadStates) == 0;
+        if (canMerge && (range.subresourceCount == 1 || !nativeContext->subresourceState.contains(resource))) {
+            const uint32_t tracked = resourceSubresourceState(context, resource, range.firstSubresource, initial);
+            declarations.push_back({resource, state.frame.resourceVersion, range.firstSubresource,
+                range.subresourceCount, total, access, range.state, tracked, range.state, scheduler::ExternalState::Known});
+            continue;
+        }
+        const uint32_t end = range.firstSubresource + range.subresourceCount;
+        for (uint32_t subresource = range.firstSubresource; subresource < end; ++subresource) {
+            const uint32_t tracked = resourceSubresourceState(context, resource, subresource, initial);
+            if (canMerge && subresource != range.firstSubresource &&
+                declarations.back().initialState == tracked) {
+                ++declarations.back().subresourceCount;
+                continue;
+            }
+            declarations.push_back({resource, state.frame.resourceVersion, subresource, 1, total, access,
+                                    range.state, tracked, range.state, scheduler::ExternalState::Known});
         }
     }
     if (declarations.empty()) return 1;
-    if (overlapsAncestors(state.activeToken, declarations)) return failed(
+    if (overlapsAncestors(state.activePass, declarations)) return failed(
         "raster inputs overlap an active attachment");
-    if (!state.rasterInputToken) state.rasterInputToken = std::make_shared<DeclaredPassToken>();
-    auto& pending = *state.rasterInputToken;
-    state.resources.prepareInto(pending.plan, state.nextPass, declarations.data(),
-                                static_cast<uint32_t>(declarations.size()), 0);
-    if (!pending.plan.ok) return failed(pending.plan.error);
-    for (const auto& barrier : pending.plan.barriers) {
-        if (barrier.uav) {
-            D3D12_RESOURCE_BARRIER nativeBarrier{};
-            nativeBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            nativeBarrier.UAV.pResource = static_cast<ID3D12Resource*>(barrier.resource);
-            frame_calls::resourceBarrier(nativeContext->commandList, 1, &nativeBarrier);
-        } else if (!transitionResourceRange(context, barrier.resource, barrier.subresource, 1, barrier.before,
-                                            barrier.after))
-            return failed("raster input transition failed");
-    }
-    if (!state.resources.commit(pending.plan)) return failed("raster input schedule commit failed");
+    const size_t depth = state.activePass->depth + 1;
+    auto& passPlan = storage.planForDepth(depth);
+    passPlan.exits.clear();
+    auto& plan = passPlan.schedule;
+    storage.resources.prepareInto(plan, state.nextPass, declarations.data(),
+                                  static_cast<uint32_t>(declarations.size()));
+    if (!plan.ok) return failed(plan.error);
+    if (!recordPassBarriers(*nativeContext, plan)) return failed("raster input transition failed");
+    if (!storage.resources.commit(plan)) return failed("raster input schedule commit failed");
     for (const auto& range : nativeContext->graphicsInputRanges) {
         auto* object = resourceObject(range.object);
         if (!range.owner) retainObjectForRecording(context, object);
-        state.resourceLeases.try_emplace(object->resource.Get(), object->resource);
     }
-    pending.state = &state;
-    pending.context = context;
-    pending.parent = state.activeToken;
-    pending.pass = 0x10001;
-    pending.schedulePass = state.nextPass++;
-    pending.effects = 0;
-    pending.finished = false;
-    pending.rasterInputs = true;
-    state.activeToken = &pending;
-    *token = &pending;
+    passPlan.token = storage.nextPassToken();
+    if (!passPlan.token) return failed("raster input token space exhausted");
+    passPlan.parent = state.activePass;
+    passPlan.depth = depth;
+    passPlan.pass = 0x10001;
+    passPlan.rasterInputs = true;
+    ++state.nextPass;
+    state.activePass = &passPlan;
+    *token = passPlan.token;
     return 1;
 }
 
@@ -1360,14 +1433,30 @@ void reset(void* context) {
         completed = state.phase == Phase::GuiReady;
         if (state.phase != Phase::GuiReady || !state.preparedPublished || state.prepared.consumer == 0)
             invalidatePreparedReconstructionHistory();
-        if (state.activeToken != nullptr) {
-            state.resources.fail();
-            state.activeToken->finished = true;
-            state.activeToken = nullptr;
+        if (state.activePass != nullptr) {
+            state.storage->resources.fail();
+            state.activePass = nullptr;
         }
     }
     if (!completed || !fgDisplayFrameQueued(context)) fgAbortDisplayFrame(context);
-    nativeContext->vanillaFrameState.reset();
+    if (auto owner = std::move(nativeContext->vanillaFrameState)) {
+        auto& state = *static_cast<FrameState*>(owner.get());
+        auto& storage = *state.storage;
+        storage.resourceLayouts.clear();
+        storage.resources.reset();
+        storage.declarations.clear();
+        storage.declaredObjects.clear();
+        storage.rasterAttachmentUses.clear();
+        for (auto& pass : storage.declaredPlans) {
+            pass.schedule.uses.clear();
+            pass.schedule.dependencies.clear();
+            pass.schedule.barriers.clear();
+            pass.exits.clear();
+            pass.parent = nullptr;
+            pass.token = nullptr;
+        }
+        idleFrameStorage = std::move(state.storage);
+    }
     postFailure.clear();
 }
 

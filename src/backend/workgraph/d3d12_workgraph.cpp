@@ -335,7 +335,7 @@ Result<void> dispatchBuffers(void* opaqueContext, void* opaqueProgram, const voi
         d3d12_mc::retainObjectForRecording(context, buffers[index]);
     for (uint32_t index = 0; index < resourceStateCount; ++index) {
         const auto& resource = resourceStates[index];
-        if (resource.object->heapType != D3D12_HEAP_TYPE_UPLOAD)
+        if (!d3d12_mc::isUploadHeap(resource.object->heapType))
             d3d12_mc::transitionBufferTo(context, resource.object, resource.state);
     }
     return dispatch(context, handle, records, recordCount, recordStride, addresses.data(), bindingCount);
@@ -374,7 +374,8 @@ static Result<void> dispatchInput(void* opaqueContext, void* opaqueProgram, cons
     auto acquired = retainInstanceForRecording(*handle, *context);
     if (!acquired) return std::unexpected<Error>(acquired.error());
     auto instance = *acquired;
-    if (program.resourceHeapDirectlyIndexed) {
+    const bool switchHeap = program.resourceHeapDirectlyIndexed && !context->terrainDescriptorHeapBound;
+    if (switchHeap) {
         if (auto bound = d3d12_mc::bindTerrainDescriptorHeap(context); !bound) return bound;
     }
     list->SetComputeRootSignature(program.root.Get());
@@ -416,7 +417,7 @@ static Result<void> dispatchInput(void* opaqueContext, void* opaqueProgram, cons
     D3D12_RESOURCE_BARRIER completion{};
     completion.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     d3d12_mc::frame_calls::resourceBarrier(list, 1, &completion);
-    if (program.resourceHeapDirectlyIndexed) d3d12_mc::restoreDrawHeap(context);
+    if (switchHeap) d3d12_mc::restoreDrawHeap(context);
     if (instance->initialization == Initialization::Required)
         instance->initialization = Initialization::Recorded;
     context->cachedPso = nullptr;
@@ -487,7 +488,7 @@ Result<void> dispatchGpuBuffers(void* opaqueContext, void* opaqueProgram, uint32
         auto* buffer = static_cast<Dx12Object*>(buffers[index]);
         retainObjectForRecording(context, buffer);
         const auto kind = handle->program->bindings[index].kind;
-        if (buffer->heapType != D3D12_HEAP_TYPE_UPLOAD) {
+        if (!d3d12_mc::isUploadHeap(buffer->heapType)) {
             auto state = kind == 0
                              ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
                              : (kind == 1

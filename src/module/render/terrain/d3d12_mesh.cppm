@@ -43,7 +43,7 @@ bool meshPipelineSupported(std::string* why);
 
 mcdr::Result<void> dispatchMesh(void* ctx, int x, int y, int z);
 
-enum class TerrainEntryRecords { SinglePage, PageGroup, PageTable, DirectHeap, DirectHeapLayer };
+enum class TerrainEntryRecords { SinglePage, PageGroup, PageTable, DirectHeap, DirectHeapLayer, CompactLayer };
 
 enum class TerrainCandidateLayout { Sections, Regions, ResidentRegions };
 
@@ -83,8 +83,21 @@ struct TerrainBatchInputs {
     void* const* vertexBuffers = nullptr;
     const uint64_t* vertexOffsets = nullptr;
     const uint64_t* vertexLengths = nullptr;
+    uint32_t sharedPrefix = 0;
 };
 
+struct TerrainLayerReuse {
+    uint64_t producerScope;
+    void* globals;
+    uint64_t globalsOffset;
+    uint64_t globalsBytes;
+    void* const* vertexBuffers;
+    const uint64_t* vertexOffsets;
+    const uint64_t* vertexLengths;
+    uint32_t pageCount;
+};
+
+mcdr::Result<void*> tryReuseTerrainLayer(void* context, void* program, const TerrainLayerReuse& inputs);
 mcdr::Result<void*> createTerrainWorkGraph(const TerrainProgramDescription& description);
 void destroyTerrainWorkGraph(void* program);
 mcdr::Result<void> prepareTerrainWorkGraph(void* context, void* program,

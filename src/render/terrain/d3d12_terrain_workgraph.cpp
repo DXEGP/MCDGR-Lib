@@ -4,6 +4,7 @@ module;
 #include "d3d12_frame_calls.h"
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <utility>
 
@@ -63,9 +64,21 @@ struct TerrainLayerPageMetadata {
 
 static_assert(sizeof(TerrainLayerPageMetadata) == 72);
 
+constexpr uint64_t terrainAllocationBytes(uint64_t bytes) {
+    constexpr uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    return (bytes + alignment - 1) / alignment * alignment;
+}
+
 struct TerrainMetadataUpload {
     ComPtr<ID3D12Resource> buffer;
+    uint64_t capacityBytes = 0;
     void* pages = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS address = 0;
+
+    TerrainMetadataUpload() = default;
+    TerrainMetadataUpload(const TerrainMetadataUpload&) = delete;
+    TerrainMetadataUpload& operator=(const TerrainMetadataUpload&) = delete;
+    mcdr::Result<void> ensureCapacity(ID3D12Device* device, uint64_t bytes);
 
     ~TerrainMetadataUpload() {
         if (pages) buffer->Unmap(0, nullptr);
@@ -77,13 +90,28 @@ bool usesLayerRecords(TerrainEntryRecords records) {
            records == TerrainEntryRecords::DirectHeapLayer;
 }
 
-struct TerrainPrepareScratch {
-    std::vector<vanilla::PassResourceUse> declarations;
-    std::vector<TerrainPageEntryRecord> records;
-    std::vector<D3D12_RESOURCE_BARRIER> initializationBarriers;
+struct TerrainVertexRange {
+    Dx12Object* object = nullptr;
+    uint64_t generation = 0;
+    uint64_t descriptorGeneration = 0;
+    uint32_t index = 0;
+    uint32_t offset = 0;
+    uint32_t bytes = 0;
+    bool operator==(const TerrainVertexRange&) const = default;
 };
 
-thread_local TerrainPrepareScratch terrainPrepareScratch;
+mcdr::Result<TerrainVertexRange> terrainVertexRange(void* buffer, uint64_t offset, uint64_t bytes) {
+    auto* vertex = static_cast<Dx12Object*>(buffer);
+    if (!vertex || vertex->kind != Dx12Object::Kind::Buffer || !vertex->resource ||
+        !vertex->terrainRawSrv.lease || vertex->heapType == D3D12_HEAP_TYPE_READBACK ||
+        vertex->size < 4 || offset > static_cast<uint64_t>(vertex->size) || bytes < 4 ||
+        bytes > static_cast<uint64_t>(vertex->size) - offset || offset > UINT32_MAX ||
+        bytes > UINT32_MAX - offset || (offset | bytes) % 4u != 0)
+        return mcdr::err("terrain.prepare", "Invalid terrain vertex descriptor or byte range");
+    return TerrainVertexRange{vertex, vertex->generation, vertex->terrainRawSrv.generation,
+                              vertex->terrainRawSrv.index, static_cast<uint32_t>(offset),
+                              static_cast<uint32_t>(bytes)};
+}
 
 struct TerrainBatch {
     ComPtr<ID3D12Resource> visible;
@@ -103,25 +131,60 @@ struct TerrainBatch {
     std::shared_ptr<const void> recordingIdentity;
     Dx12Object* globalsObject = nullptr;
     Dx12Object* atlasObject = nullptr;
-    Dx12Object* vertexObject = nullptr;
+};
+
+struct TerrainDepthLayout {
+    uint64_t generation = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    uint64_t bytes = 0;
 };
 
 struct TerrainDepthPyramid {
     ComPtr<ID3D12Resource> buffer;
+    D3D12_GPU_VIRTUAL_ADDRESS address = 0;
     uint64_t bytes = 0;
-    uint64_t scope = 0;
     ID3D12Resource* depth = nullptr;
-    std::weak_ptr<const void> recording;
 };
 
 struct TerrainRecordingLease {
     std::vector<std::shared_ptr<TerrainBatch>> batches;
-    std::shared_ptr<TerrainDepthPyramid> depth;
-    std::shared_ptr<TerrainMetadataUpload> metadata;
+    std::vector<TerrainVertexRange> vertices;
+    std::weak_ptr<TerrainDepthPyramid> depth;
+    uint64_t depthScope = 0;
+    TerrainMetadataUpload metadata;
     ComPtr<ID3D12Resource> arguments;
-    uint32_t commandCapacity = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS argumentAddress = 0;
+    uint64_t reservedCommandBytes = 0;
     uint32_t commandCount = 0;
+    std::shared_ptr<const void> recordingIdentity;
 };
+
+struct TerrainLayerDraw {
+    std::shared_ptr<TerrainRecordingLease> outputs;
+    std::shared_ptr<const void> recordingIdentity;
+    ID3D12Fence* fence = nullptr;
+    uint64_t serial = 0;
+    uint64_t resourceVersion = 0;
+    Dx12Object* globalsObject = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS globalsAddress = 0;
+};
+
+struct TerrainVisibilitySource {
+    std::shared_ptr<TerrainRecordingLease> outputs;
+    ComPtr<ID3D12Fence> fence;
+    std::shared_ptr<const std::atomic<bool>> discarded;
+    uint64_t serial = 0;
+    uint64_t scope = 0;
+};
+
+struct TerrainPrepareScratch {
+    std::vector<vanilla::PassResourceUse> declarations;
+    std::vector<TerrainPageEntryRecord> records;
+    std::vector<D3D12_RESOURCE_BARRIER> initializationBarriers;
+    std::vector<TerrainLayerPageMetadata> layerPages;
+};
+
+thread_local TerrainPrepareScratch terrainPrepareScratch;
 
 struct TerrainProgram {
     struct IndirectSignature {
@@ -136,14 +199,17 @@ struct TerrainProgram {
     ComPtr<ID3D12PipelineState> finalize;
     ComPtr<ID3D12RootSignature> depthRoot;
     ComPtr<ID3D12PipelineState> reduceDepth;
+    std::vector<std::byte> reductionCode;
+    TerrainDepthLayout depthLayout;
     std::vector<std::shared_ptr<TerrainDepthPyramid>> depthPool;
-    std::vector<std::shared_ptr<TerrainMetadataUpload>> metadataPool;
     std::vector<std::shared_ptr<TerrainRecordingLease>> recordingPool;
+    TerrainVisibilitySource visibility;
     void* graph = nullptr;
     uint32_t uniformCount = 0;
     uint32_t batchCapacity = 1;
     uint32_t recordBytes = singlePageRecordBytes;
     TerrainEntryRecords entryRecords = TerrainEntryRecords::SinglePage;
+    uint32_t instanceStride = 32;
     TerrainCandidateLayout candidateLayout = TerrainCandidateLayout::Sections;
     uint64_t budget = 0;
     uint64_t allocated = 0;
@@ -154,6 +220,15 @@ struct TerrainProgram {
     ~TerrainProgram() { mcdr::workgraph::destroyProgram(graph); }
 };
 
+struct TerrainOcclusionSource {
+    std::weak_ptr<const void> recording;
+    std::weak_ptr<TerrainProgram> producer;
+    std::weak_ptr<TerrainDepthPyramid> pyramid;
+    uint64_t epoch = 0;
+};
+
+thread_local TerrainOcclusionSource lastOcclusion;
+
 struct TerrainProgramHandle {
     std::shared_ptr<TerrainProgram> program;
 };
@@ -161,7 +236,7 @@ struct TerrainProgramHandle {
 struct TerrainBatchHandle {
     std::shared_ptr<TerrainProgram> program;
     std::shared_ptr<TerrainBatch> batch;
-    std::shared_ptr<TerrainRecordingLease> layer;
+    TerrainLayerDraw layer;
 };
 
 class TerrainBatchHandles {
@@ -173,8 +248,8 @@ public:
     mcdr::Result<void> publish(const std::shared_ptr<TerrainProgram>& program,
                                const std::vector<std::shared_ptr<TerrainBatch>>& batches,
                                void** handles, uintptr_t owner = 0,
-                               const std::shared_ptr<TerrainRecordingLease>& layer = {}) {
-        const size_t count = layer ? 1 : batches.size();
+                               const TerrainLayerDraw& layer = {}) {
+        const size_t count = layer.outputs ? 1 : batches.size();
         const size_t following = slots.size() + count - std::min(count, freeCount);
         if (following > slotCount) {
             return mcdr::err("terrain.prepare", "Terrain batch handle slots exhausted");
@@ -188,7 +263,7 @@ public:
                 freeHead = slot.nextFree;
                 --freeCount;
             }
-            slot.handle = {program, batches[page], layer};
+            slot.handle = {program, layer.outputs ? nullptr : batches[page], layer};
             const uintptr_t token = (owner << ownerShift) | (slot.generation << slotBits) | index;
             handles[page] = reinterpret_cast<void*>(token);
         }
@@ -245,7 +320,7 @@ private:
         const auto index = token & (slotCount - 1u);
         if (index >= slots.size()) return nullptr;
         auto& slot = slots[index];
-        if (!slot.handle.batch || slot.generation != ((token >> slotBits) & maxGeneration)) return nullptr;
+        if (!slot.handle.program || slot.generation != ((token >> slotBits) & maxGeneration)) return nullptr;
         return &slot;
     }
 
@@ -297,36 +372,55 @@ void terrainUavBarrier(CommandContext& context, ID3D12Resource* resource) {
 }
 
 mcdr::Result<std::shared_ptr<TerrainDepthPyramid>> recordDepthPyramid(
-    CommandContext& ctx, TerrainProgram& program, uint64_t scope) {
+    CommandContext& ctx, const std::shared_ptr<TerrainProgram>& owner, uint64_t scope) {
+    auto& program = *owner;
     auto* depth = ctx.activeDepthTarget;
     if (!scope || !depth || depth->dxgiFormat != DXGI_FORMAT_D32_FLOAT || !ctx.inRenderPass || !ctx.
         graphicsDrawState.viewportValid)
         return nullptr;
-    const auto desc = depth->resource->GetDesc();
-    const auto vp = ctx.graphicsDrawState.viewport;
-    if (desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1 || desc.MipLevels != 1 ||
-        vp.TopLeftX != 0 || vp.TopLeftY != 0 || vp.Width != static_cast<float>(desc.Width) || vp.Height !=
-        static_cast<float>(desc.Height) ||
-        vp.MinDepth != 0 || vp.MaxDepth != 1)
-        return nullptr;
-    for (auto& item : program.depthPool)
-        if (
-            item->scope == scope && item->depth == depth->resource.Get() && item->recording.lock() == ctx.
-            recordingIdentity)
-            return item;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-    program.device->GetCopyableFootprints(&desc, 0, 1, 512, &footprint, nullptr, nullptr, nullptr);
-    const UINT width = static_cast<UINT>(desc.Width), height = desc.Height, pitch = footprint.Footprint.
-                   RowPitch;
-    uint64_t bytes = 512ull + static_cast<uint64_t>(pitch) * height;
-    for (UINT w = width, h = height;;) {
-        w = (w + 1) / 2;
-        h = (h + 1) / 2;
-        bytes += static_cast<uint64_t>(w) * h * 4;
-        if (w == 1 && h == 1) break;
-    }
+    // Texture storage is immutable for a handle generation. Cache the layout, never the depth contents.
     const uint64_t depthBudget = program.budget / 4;
-    if (bytes > UINT_MAX || bytes > depthBudget) return nullptr;
+    if (!depth->generation || program.depthLayout.generation != depth->generation) {
+        const auto desc = depth->resource->GetDesc();
+        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1 ||
+            desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || !desc.Width || !desc.Height ||
+            desc.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || desc.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            return nullptr;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        program.device->GetCopyableFootprints(&desc, 0, 1, 512, &footprint, nullptr, nullptr, nullptr);
+        const auto& image = footprint.Footprint;
+        if (footprint.Offset != 512 || image.Width != desc.Width || image.Height != desc.Height ||
+            image.RowPitch < desc.Width * 4ull) return nullptr;
+        uint64_t bytes = footprint.Offset + static_cast<uint64_t>(image.RowPitch) * image.Height;
+        for (UINT w = image.Width, h = image.Height;;) {
+            w = (w + 1) / 2;
+            h = (h + 1) / 2;
+            bytes += static_cast<uint64_t>(w) * h * 4;
+            if (w == 1 && h == 1) break;
+        }
+        if (bytes > UINT_MAX || bytes > depthBudget) return nullptr;
+        program.depthLayout = {depth->generation, footprint, bytes};
+    }
+    const auto& footprint = program.depthLayout.footprint;
+    const auto& image = footprint.Footprint;
+    const UINT width = image.Width, height = image.Height, pitch = image.RowPitch;
+    const auto bytes = program.depthLayout.bytes;
+    const auto& vp = ctx.graphicsDrawState.viewport;
+    if (vp.TopLeftX != 0 || vp.TopLeftY != 0 || vp.Width != static_cast<float>(width) ||
+        vp.Height != static_cast<float>(height) || vp.MinDepth != 0 || vp.MaxDepth != 1) return nullptr;
+    // Pages in one layer must see its original depth, even after an intervening clear.
+    for (const auto& lease : program.recordingPool) {
+        if (lease->depthScope != scope || lease->recordingIdentity != ctx.recordingIdentity) continue;
+        if (auto frozen = lease->depth.lock(); frozen && frozen->depth == depth->resource.Get()) return frozen;
+    }
+    const auto epoch = program.entryRecords == TerrainEntryRecords::DirectHeapLayer
+                         ? terrainOcclusionEpoch(&ctx) : 0;
+    if (epoch && epoch == lastOcclusion.epoch && lastOcclusion.recording.lock() == ctx.recordingIdentity) {
+        const auto producer = lastOcclusion.producer.lock();
+        auto pyramid = lastOcclusion.pyramid.lock();
+        if (producer && pyramid && pyramid->depth == depth->resource.Get() &&
+            producer->reductionCode == program.reductionCode) return pyramid;
+    }
     std::shared_ptr<TerrainDepthPyramid> target;
     for (auto& item : program.depthPool)
         if (item.use_count() == 1 && item->bytes >= bytes) {
@@ -343,7 +437,8 @@ mcdr::Result<std::shared_ptr<TerrainDepthPyramid>> recordDepthPyramid(
         auto resource = terrainBuffer(program.device.Get(), bytes);
         if (!resource) return std::unexpected(resource.error());
         target = std::make_shared<TerrainDepthPyramid>();
-        target->buffer = *resource;
+        target->buffer = std::move(*resource);
+        target->address = target->buffer->GetGPUVirtualAddress();
         target->bytes = bytes;
         program.depthPool.push_back(target);
         program.depthBytes += bytes;
@@ -368,10 +463,11 @@ mcdr::Result<std::shared_ptr<TerrainDepthPyramid>> recordDepthPyramid(
     if (auto r = transition(depth->resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE); !r)
         return
             std::unexpected(r.error());
-    auto rtvs = ctx.activePassRtvs;
-    if (ctx.additionalColorTarget) rtvs.push_back(ctx.additionalColorRtv);
-    if (ctx.rasterMotionSelected) rtvs.push_back(ctx.activeMotionRtv);
-    const UINT bound = ctx.activePassBoundColorCount == 0 ? 0 : static_cast<UINT>(rtvs.size());
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2> rtvs{};
+    auto end = std::ranges::copy(ctx.activePassRtvs, rtvs.begin()).out;
+    if (ctx.additionalColorTarget) *end++ = ctx.additionalColorRtv;
+    if (ctx.rasterMotionSelected) *end++ = ctx.activeMotionRtv;
+    const UINT bound = ctx.activePassBoundColorCount == 0 ? 0 : static_cast<UINT>(end - rtvs.begin());
     ctx.commandList->OMSetRenderTargets(bound, bound ? rtvs.data() : nullptr, FALSE, &ctx.activePassDsv);
     if (auto r = transition(buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); !r)
         return
@@ -379,7 +475,7 @@ mcdr::Result<std::shared_ptr<TerrainDepthPyramid>> recordDepthPyramid(
     ctx.commandList->SetComputeRootSignature(program.depthRoot.Get());
     ctx.commandList->SetPipelineState(program.reduceDepth.Get());
     ctx.cachedPso = nullptr;
-    ctx.commandList->SetComputeRootUnorderedAccessView(1, buffer->GetGPUVirtualAddress());
+    ctx.commandList->SetComputeRootUnorderedAccessView(1, target->address);
     const bool grouped = usesLayerRecords(program.entryRecords);
     const uint32_t maxLevels = grouped ? depthLevelsPerDispatch : 1;
     UINT w = width, h = height, srcPitch = pitch, offset = 512;
@@ -400,15 +496,31 @@ mcdr::Result<std::shared_ptr<TerrainDepthPyramid>> recordDepthPyramid(
         ctx.commandList->SetComputeRoot32BitConstants(
             0, grouped ? depthRootConstants : legacyDepthRootConstants, constants, 0);
         ctx.commandList->Dispatch(dispatchWidth, dispatchHeight, 1);
-        terrainUavBarrier(ctx, buffer);
+        if (w > 1 || h > 1) terrainUavBarrier(ctx, buffer);
     } while (w > 1 || h > 1);
     if (auto r = transition(buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); !r)
         return
             std::unexpected(r.error());
-    target->scope = scope;
     target->depth = depth->resource.Get();
-    target->recording = ctx.recordingIdentity;
+    if (epoch) lastOcclusion = {ctx.recordingIdentity, owner, target, epoch};
     return target;
+}
+
+mcdr::Result<void> reserveTerrainOutputBudget(TerrainProgram& program, uint64_t minimum) {
+    if (minimum > program.budget)
+        return mcdr::err("terrain.allocate",
+                         "Terrain output exceeds the configured budget");
+    if (program.allocated > program.budget - minimum) {
+        std::erase_if(program.batches, [&](const auto& batch) {
+            if (program.allocated <= program.budget - minimum || batch.use_count() != 1) return false;
+            program.allocated -= batch->visibleBytes + batch->argumentBytes;
+            return true;
+        });
+        if (program.allocated > program.budget - minimum) {
+            return mcdr::err("terrain.allocate", "In-flight terrain outputs exceed the configured budget");
+        }
+    }
+    return {};
 }
 
 mcdr::Result<std::shared_ptr<TerrainBatch>> acquireTerrainBatch(TerrainProgram& program,
@@ -422,24 +534,9 @@ mcdr::Result<std::shared_ptr<TerrainBatch>> acquireTerrainBatch(TerrainProgram& 
         }
     }
     if (best) return *best;
-    const uint64_t minimum = visibleBytes + argumentBytes;
-    if (minimum > program.budget)
-        return mcdr::err("terrain.allocate",
-                         "Terrain output exceeds the configured budget");
-    for (auto it = program.batches.begin(); program.allocated > program.budget - minimum && it != program.
-                                            batches.end();) {
-        if (it->use_count() != 1) {
-            ++it;
-            continue;
-        }
-        program.allocated -= (*it)->visibleBytes + (*it)->argumentBytes;
-        it = program.batches.erase(it);
-    }
-    if (program.allocated > program.budget - minimum) {
-        return mcdr::err("terrain.allocate", "In-flight terrain outputs exceed the configured budget");
-    }
-    constexpr uint64_t alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    const auto rounded = (visibleBytes + alignment - 1) / alignment * alignment;
+    if (auto room = reserveTerrainOutputBudget(program, visibleBytes + argumentBytes); !room)
+        return std::unexpected(room.error());
+    const auto rounded = terrainAllocationBytes(visibleBytes);
     if (rounded <= program.budget - program.allocated - argumentBytes) visibleBytes = rounded;
     const uint64_t required = visibleBytes + argumentBytes;
     auto visible = terrainBuffer(program.device.Get(), visibleBytes);
@@ -478,40 +575,68 @@ mcdr::Result<std::shared_ptr<TerrainBatch>> acquireTerrainBatch(TerrainProgram& 
     return batch;
 }
 
+mcdr::Result<void> packLayerVisibility(TerrainProgram& program, TerrainRecordingLease& lease,
+                                       std::vector<TerrainLayerPageMetadata>& pages) {
+    // Each shader uses offsets.w for the header, section records and compact meshlet stream.
+    // Split only between pages so even a large caller budget never wraps a shader byte address.
+    size_t first = 0;
+    while (first < pages.size()) {
+        uint64_t bytes = 0;
+        auto end = first;
+        while (end < pages.size()) {
+            auto& page = pages[end].page;
+            if (page.lengths[3] > INT_MAX - bytes) break;
+            page.offsets[3] = static_cast<uint32_t>(bytes);
+            bytes += page.lengths[3];
+            ++end;
+        }
+        if (end == first) return mcdr::err("terrain.prepare", "Invalid visibility block size");
+        auto acquired = acquireTerrainBatch(program, bytes, 0);
+        if (!acquired) return std::unexpected(acquired.error());
+        const auto& block = *lease.batches.emplace_back(std::move(*acquired));
+        for (auto page = first; page < end; ++page) {
+            pages[page].page.indices[3] = block.visibleUav.index;
+            pages[page].visibleSrv = block.visibleSrv.index;
+        }
+        first = end;
+    }
+    std::memcpy(lease.metadata.pages, pages.data(), pages.size() * sizeof(TerrainLayerPageMetadata));
+    return {};
+}
+
 struct TerrainPageTables {
     uint64_t reads;
     uint64_t writes;
 };
 
-mcdr::Result<std::shared_ptr<TerrainMetadataUpload>> acquireTerrainMetadata(TerrainProgram& program) {
-    for (const auto& upload : program.metadataPool) {
-        if (upload.use_count() == 1) return upload;
-    }
+mcdr::Result<void> TerrainMetadataUpload::ensureCapacity(ID3D12Device* device, uint64_t bytes) {
+    if (bytes <= capacityBytes) return {};
     D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    heap.Type = deviceContext().caps.terrainUploadHeap();
     D3D12_RESOURCE_DESC description{};
     description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    description.Width = program.batchCapacity * (program.entryRecords == TerrainEntryRecords::DirectHeapLayer
-                                                      ? sizeof(TerrainLayerPageMetadata)
-                                                      : sizeof(TerrainPageMetadata));
+    description.Width = terrainAllocationBytes(bytes);
     description.Height = 1;
     description.DepthOrArraySize = 1;
     description.MipLevels = 1;
     description.SampleDesc.Count = 1;
     description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    auto upload = std::make_shared<TerrainMetadataUpload>();
+    ComPtr<ID3D12Resource> replacement;
     const HRESULT result = frame_calls::createCommittedResource(
-        program.device.Get(), &heap, D3D12_HEAP_FLAG_NONE, &description,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&upload->buffer));
+        device, &heap, D3D12_HEAP_FLAG_NONE, &description,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&replacement));
     if (FAILED(result)) return mcdr::err("terrain.allocate", "Terrain metadata allocation failed");
     constexpr D3D12_RANGE readRange{};
     void* mapped = nullptr;
-    if (FAILED(upload->buffer->Map(0, &readRange, &mapped))) {
+    if (FAILED(replacement->Map(0, &readRange, &mapped))) {
         return mcdr::err("terrain.allocate", "Terrain metadata mapping failed");
     }
-    upload->pages = mapped;
-    program.metadataPool.push_back(upload);
-    return upload;
+    if (pages) buffer->Unmap(0, nullptr);
+    buffer = std::move(replacement);
+    pages = mapped;
+    address = buffer->GetGPUVirtualAddress();
+    capacityBytes = description.Width;
+    return {};
 }
 
 mcdr::Result<TerrainPageTables> bindTerrainPageTables(CommandContext& context, ID3D12Device& device,
@@ -553,6 +678,14 @@ mcdr::Result<TerrainPageTables> bindTerrainPageTables(CommandContext& context, I
     return TerrainPageTables{table->gpu.ptr, table->gpu.ptr + writeOffset};
 }
 
+void appendTerrainBufferRead(std::vector<vanilla::PassResourceUse>& declarations,
+                              Dx12Object* object, uint64_t version, D3D12_RESOURCE_STATES state) {
+    const auto required = isUploadHeap(object->heapType)
+                              ? D3D12_RESOURCE_STATE_GENERIC_READ : state;
+    declarations.push_back({object, version, 0, 1, vanilla::ResourceAccess::Read,
+                            static_cast<uint32_t>(required)});
+}
+
 void appendTerrainGraphicsInputs(std::vector<vanilla::PassResourceUse>& declarations,
                                  const CommandContext& context, uint64_t version) {
     for (const auto& range : context.graphicsInputRanges) {
@@ -561,7 +694,7 @@ void appendTerrainGraphicsInputs(std::vector<vanilla::PassResourceUse>& declarat
                                 static_cast<vanilla::ResourceAccess>(range.access), range.state,
                                 UINT32_MAX, vanilla::ExternalResourceState::Tracked,
                                 range.owner ? range.object->resource.Get() : nullptr,
-                                static_cast<uint32_t>(range.object->heapType == D3D12_HEAP_TYPE_UPLOAD
+                                static_cast<uint32_t>(isUploadHeap(range.object->heapType)
                                     ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON)});
     }
 }
@@ -581,12 +714,14 @@ mcdr::Result<void*> createTerrainWorkGraph(const TerrainProgramDescription& desc
     if (!program->device) return mcdr::err("terrain.create", "No active D3D12 device");
     program->uniformCount = description.uniformCount;
     program->budget = description.budget;
-    program->entryRecords = description.entryRecords;
+    const bool compact = description.entryRecords == TerrainEntryRecords::CompactLayer;
+    program->entryRecords = compact ? TerrainEntryRecords::DirectHeapLayer : description.entryRecords;
+    program->instanceStride = compact ? 16u : 32u;
     program->candidateLayout = description.candidateLayout;
     const bool table = description.entryRecords == TerrainEntryRecords::PageTable;
-    const bool indirectLayer = description.entryRecords == TerrainEntryRecords::DirectHeapLayer;
+    const bool indirectLayer = program->entryRecords == TerrainEntryRecords::DirectHeapLayer;
     const bool directHeap = description.entryRecords == TerrainEntryRecords::DirectHeap || indirectLayer;
-    const bool layer = usesLayerRecords(description.entryRecords);
+    const bool layer = usesLayerRecords(program->entryRecords);
     if (layer && deviceContext().caps.resourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3) {
         return mcdr::err("terrain.create", "Terrain layer bindings require Resource Binding Tier 3");
     }
@@ -698,6 +833,10 @@ mcdr::Result<void*> createTerrainWorkGraph(const TerrainProgramDescription& desc
         if (FAILED(
             program->device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&program->reduceDepth))))
             return mcdr::err("terrain.create", "Depth pyramid PSO creation failed");
+        if (indirectLayer) {
+            const auto* bytes = static_cast<const std::byte*>(description.reduceDepth);
+            program->reductionCode.assign(bytes, bytes + description.reduceDepthBytes);
+        }
     }
     return new TerrainProgramHandle{std::move(program)};
 }
@@ -740,37 +879,51 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
     const uint32_t candidatesIndex = globalsIndex + 1;
     const uint32_t atlasIndex = globalsIndex + 2;
     const uint32_t membershipIndex = atlasIndex + 1;
+    if (inputs.sharedPrefix && (!indirectLayer || !residentRegions || inputs.sharedPrefix != candidatesIndex))
+        return mcdr::err("terrain.prepare", "Invalid shared terrain binding prefix");
+    const uint32_t pageStride = inputs.bindingCount - inputs.sharedPrefix;
     const uint64_t globalsMinBytes = program.reduceDepth ? 48ull : 32ull;
-    auto& [declarations, records, initializationBarriers] = terrainPrepareScratch;
+    auto& [declarations, records, initializationBarriers, layerPages] = terrainPrepareScratch;
+    layerPages.clear();
+    if (indirectLayer) layerPages.reserve(inputs.batchCount);
     declarations.clear();
     declarations.reserve(
         program.uniformCount + (inputs.bindingCount - globalsIndex + 2u) * inputs.batchCount + 2u);
     std::array<uint64_t, maxGraphRootBindings> graphAddresses{};
     records.clear();
     records.reserve(inputs.batchCount);
-    initializationBarriers.resize(inputs.batchCount + (indirectLayer ? 1u : 0u));
+    initializationBarriers.clear();
+    // Drop the cache before selecting idle outputs. Each reader still owns its command slot's lease.
+    program.visibility = {};
+    TerrainLayerDraw draw;
     std::shared_ptr<TerrainRecordingLease> lease;
     for (const auto& available : program.recordingPool) {
         if (available.use_count() != 1) continue;
         available->batches.clear();
+        available->vertices.clear();
         available->depth.reset();
-        available->metadata.reset();
+        available->depthScope = 0;
+        available->recordingIdentity.reset();
         if (!lease) lease = available;
     }
     if (!lease) {
         lease = std::make_shared<TerrainRecordingLease>();
         program.recordingPool.push_back(lease);
     }
-    lease->batches.reserve(inputs.batchCount);
+    if (indirectLayer) lease->vertices.reserve(inputs.batchCount);
+    else lease->batches.reserve(inputs.batchCount);
     if (directHeap) {
-        auto metadata = acquireTerrainMetadata(program);
-        if (!metadata) return std::unexpected(metadata.error());
-        lease->metadata = std::move(*metadata);
+        const auto stride = indirectLayer ? sizeof(TerrainLayerPageMetadata) : sizeof(TerrainPageMetadata);
+        if (auto metadata = lease->metadata.ensureCapacity(program.device.Get(), inputs.batchCount * stride);
+            !metadata) return std::unexpected(metadata.error());
     }
 
+    std::array<Dx12Object*, maxTerrainUniforms + 4> previousReads{};
+    Dx12Object* previousVertex = nullptr;
     uint32_t layerSlots = 0;
     for (uint32_t page = 0; page < inputs.batchCount; ++page) {
-        const auto first = page * inputs.bindingCount;
+        // Later V3 pages only address the suffix starting at candidatesIndex.
+        const auto first = page * pageStride;
         const auto* buffers = inputs.buffers + first;
         const auto* offsets = inputs.offsets + first;
         const auto* lengths = inputs.lengths + first;
@@ -780,13 +933,14 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
             meshletCapacity == 0 || meshletCapacity > UINT32_MAX - meshletsPerIndirectSlot + 1u) {
             return mcdr::err("terrain.prepare", "Invalid terrain candidate count");
         }
-        const uint64_t visibleBytes = 32ull + sectionCount * 32ull + meshletCapacity * 8ull;
+        const uint64_t visibleBytes = 32ull + uint64_t{sectionCount} * program.instanceStride + meshletCapacity * 8ull;
         if (visibleBytes > INT_MAX) return mcdr::err("terrain.prepare", "Terrain visible table exceeds 2 GB");
         const uint32_t sectionGroups = (sectionCount + terrainEntriesPerGroup - 1u) / terrainEntriesPerGroup;
         const uint64_t candidateBytes = sectionCount * terrainSectionBytes + (regions
                                             ? sectionGroups * terrainRegionBytes
                                             : 0u);
-        if (lengths[globalsIndex] < globalsMinBytes || lengths[candidatesIndex] < candidateBytes ||
+        const auto globalsBytes = inputs.sharedPrefix ? inputs.lengths[globalsIndex] : lengths[globalsIndex];
+        if (globalsBytes < globalsMinBytes || lengths[candidatesIndex] < candidateBytes ||
             (regions && lengths[candidatesIndex] != candidateBytes) ||
             lengths[atlasIndex] < 16 || lengths[atlasIndex] % 16 != 0) {
             return mcdr::err("terrain.prepare", "Terrain input schema does not match buffer lengths");
@@ -807,9 +961,10 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
             }
             regionCount = static_cast<uint32_t>(count);
         }
-        if (page != 0 && (!std::equal(buffers, buffers + globalsIndex, inputs.buffers) ||
-                          !std::equal(offsets, offsets + globalsIndex, inputs.offsets) ||
-                          !std::equal(lengths, lengths + globalsIndex, inputs.lengths))) {
+        if (!inputs.sharedPrefix && page != 0 &&
+            (!std::equal(buffers, buffers + globalsIndex, inputs.buffers) ||
+             !std::equal(offsets, offsets + globalsIndex, inputs.offsets) ||
+             !std::equal(lengths, lengths + globalsIndex, inputs.lengths))) {
             return mcdr::err("terrain.prepare", "Terrain pages must share uniform slices");
         }
 
@@ -818,7 +973,8 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
         D3D12_GPU_VIRTUAL_ADDRESS atlasAddress = 0;
         TerrainLayerPageMetadata layerMetadata{};
         auto& metadata = layerMetadata.page;
-        for (uint32_t index = page == 0 ? 0u : globalsIndex; index < inputs.bindingCount; ++index) {
+        const auto firstBinding = inputs.sharedPrefix ? candidatesIndex : globalsIndex;
+        for (uint32_t index = page == 0 ? 0u : firstBinding; index < inputs.bindingCount; ++index) {
             auto* buffer = static_cast<Dx12Object*>(buffers[index]);
             const bool constant = index <= globalsIndex;
             if (!buffer || buffer->kind != Dx12Object::Kind::Buffer || !buffer->resource || buffer->size < 0
@@ -829,7 +985,8 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
                 0) {
                 return mcdr::err("terrain.prepare", "Invalid terrain raw buffer or uniform range");
             }
-            const auto address = buffer->resource->GetGPUVirtualAddress() + offsets[index];
+            const bool changed = std::exchange(previousReads[index], buffer) != buffer;
+            const auto address = buffer->bufferAddress + offsets[index];
             if (address % (constant ? 256u : 4u) != 0) {
                 return mcdr::err("terrain.prepare", "Misaligned terrain raw buffer or uniform range");
             }
@@ -853,103 +1010,103 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
                 }
                 if (!layer) graphAddresses[pageGraphBinding + index - candidatesIndex] = address;
             }
-            const auto requested = constant
-                                       ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-                                       : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            const auto required = buffer->heapType == D3D12_HEAP_TYPE_UPLOAD
-                                      ? D3D12_RESOURCE_STATE_GENERIC_READ
-                                      : requested;
-            declarations.push_back({buffer, resourceVersion, 0, 1,
-                                    vanilla::ResourceAccess::Read, static_cast<uint32_t>(required)});
+            if (changed) {
+                appendTerrainBufferRead(declarations, buffer, resourceVersion,
+                                        constant ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                                                 : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            }
         }
 
         const uint32_t perCommand = indirectLayer ? meshletsPerLayerCommand : meshletsPerIndirectSlot;
         const uint32_t slots = (meshletCapacity + perCommand - 1u) / perCommand;
-        Dx12Object* vertex = nullptr;
-        if (indirectLayer) {
-            vertex = static_cast<Dx12Object*>(inputs.vertexBuffers[page]);
-            const auto offset = inputs.vertexOffsets[page];
-            const auto bytes = inputs.vertexLengths[page];
-            if (!vertex || vertex->kind != Dx12Object::Kind::Buffer || !vertex->resource ||
-                !vertex->terrainRawSrv.lease || vertex->heapType == D3D12_HEAP_TYPE_READBACK ||
-                vertex->size < 4 || offset > static_cast<uint64_t>(vertex->size) || bytes < 4 ||
-                bytes > static_cast<uint64_t>(vertex->size) - offset ||
-                offset > UINT32_MAX || bytes > UINT32_MAX - offset || (offset | bytes) % 4u != 0) {
-                return mcdr::err("terrain.prepare", "Invalid terrain vertex descriptor or byte range");
-            }
-            layerMetadata.vertexSrv = vertex->terrainRawSrv.index;
-            layerMetadata.vertexOffset = static_cast<uint32_t>(offset);
-            layerMetadata.vertexBytes = static_cast<uint32_t>(bytes);
-            const auto state = vertex->heapType == D3D12_HEAP_TYPE_UPLOAD
-                                   ? D3D12_RESOURCE_STATE_GENERIC_READ
-                                   : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            declarations.push_back({vertex, resourceVersion, 0, 1,
-                                    vanilla::ResourceAccess::Read, static_cast<uint32_t>(state)});
-            layerSlots += slots;
-        }
-        auto acquired = acquireTerrainBatch(program, visibleBytes, indirectLayer ? 0u : slots * 16ull);
-        if (!acquired) return std::unexpected<mcdr::Error>(acquired.error());
-        auto& batch = *acquired;
-        batch->atlasObject = static_cast<Dx12Object*>(buffers[atlasIndex]);
-        batch->vertexObject = vertex;
-        batch->globalsObject = static_cast<Dx12Object*>(buffers[globalsIndex]);
-        batch->atlasAddress = atlasAddress;
-        batch->globalsAddress = globalsAddress;
-        batch->slots = slots;
-        batch->fence = context->fence.Get();
-        batch->serial = context->fenceValue + 1;
-        batch->resourceVersion = resourceVersion;
-        batch->recordingIdentity = context->recordingIdentity;
-        lease->batches.push_back(batch);
         const uint32_t gridX = regionCount != 0
                                    ? (regionCount + terrainEntriesPerGroup - 1u) / terrainEntriesPerGroup
                                    : sectionGroups;
         records.push_back({gridX, 1, 1, sectionCount, meshletCapacity, page, 0u, regionCount});
         if (directHeap) {
-            metadata.indices[3] = batch->visibleUav.index;
             metadata.lengths[3] = static_cast<uint32_t>(visibleBytes);
             metadata.sectionCount = sectionCount;
             metadata.meshletCapacity = meshletCapacity;
-            if (indirectLayer) {
-                layerMetadata.visibleSrv = batch->visibleSrv.index;
-                static_cast<TerrainLayerPageMetadata*>(lease->metadata->pages)[page] = layerMetadata;
-            } else {
-                static_cast<TerrainPageMetadata*>(lease->metadata->pages)[page] = metadata;
-            }
         }
-        if (!layer) graphAddresses[pageGraphBinding + 2u] = batch->visibleAddress;
-        initializationBarriers[page].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        initializationBarriers[page].UAV.pResource = batch->visible.Get();
+        if (indirectLayer) {
+            const auto range = terrainVertexRange(inputs.vertexBuffers[page], inputs.vertexOffsets[page],
+                                                  inputs.vertexLengths[page]);
+            if (!range) return std::unexpected(range.error());
+            const auto& vertices = lease->vertices.emplace_back(*range);
+            auto* vertex = vertices.object;
+            layerMetadata.vertexSrv = vertices.index;
+            layerMetadata.vertexOffset = vertices.offset;
+            layerMetadata.vertexBytes = vertices.bytes;
+            if (previousVertex != vertex) {
+                appendTerrainBufferRead(declarations, vertex, resourceVersion,
+                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                previousVertex = vertex;
+            }
+            layerSlots += slots;
+            layerPages.push_back(layerMetadata);
+            continue;
+        }
+        auto acquired = acquireTerrainBatch(program, visibleBytes, slots * 16ull);
+        if (!acquired) return std::unexpected(acquired.error());
+        auto& batch = *lease->batches.emplace_back(std::move(*acquired));
+        batch.atlasObject = static_cast<Dx12Object*>(buffers[atlasIndex]);
+        batch.globalsObject = static_cast<Dx12Object*>(buffers[globalsIndex]);
+        batch.atlasAddress = atlasAddress;
+        batch.globalsAddress = globalsAddress;
+        batch.slots = slots;
+        batch.fence = context->fence.Get();
+        batch.serial = context->fenceValue + 1;
+        batch.resourceVersion = resourceVersion;
+        batch.recordingIdentity = context->recordingIdentity;
+        if (directHeap) {
+            metadata.indices[3] = batch.visibleUav.index;
+            static_cast<TerrainPageMetadata*>(lease->metadata.pages)[page] = metadata;
+        }
+        if (!layer) graphAddresses[pageGraphBinding + 2u] = batch.visibleAddress;
+    }
 
+    if (indirectLayer) {
+        lease->recordingIdentity = context->recordingIdentity;
+        draw = {lease, context->recordingIdentity, context->fence.Get(), context->fenceValue + 1,
+                resourceVersion, static_cast<Dx12Object*>(inputs.buffers[globalsIndex]), graphAddresses[globalsIndex]};
+        lease->commandCount = layerSlots;
+        const uint64_t required = terrainLayerCountBytes + static_cast<uint64_t>(layerSlots) * terrainLayerCommandBytes;
+        if (required > lease->reservedCommandBytes) {
+            const uint64_t added = required - lease->reservedCommandBytes;
+            if (auto room = reserveTerrainOutputBudget(program, added); !room) return std::unexpected(room.error());
+            // Charge live command slots only. Padding in the last placement block stays inaccessible.
+            if (required > terrainAllocationBytes(lease->reservedCommandBytes)) {
+                auto arguments = terrainBuffer(program.device.Get(), terrainAllocationBytes(required));
+                if (!arguments) return std::unexpected(arguments.error());
+                lease->arguments = std::move(*arguments);
+                lease->argumentAddress = lease->arguments->GetGPUVirtualAddress();
+            }
+            lease->reservedCommandBytes = required;
+            program.allocated += added;
+        }
+        if (auto packed = packLayerVisibility(program, *lease, layerPages); !packed)
+            return std::unexpected(packed.error());
+    }
+    initializationBarriers.resize(lease->batches.size() + (indirectLayer ? 1u : 0u));
+    for (size_t index = 0; index < lease->batches.size(); ++index) {
+        const auto& batch = *lease->batches[index];
+        initializationBarriers[index].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        initializationBarriers[index].UAV.pResource = batch.visible.Get();
         declarations.push_back({nullptr, resourceVersion, 0, 1, vanilla::ResourceAccess::Uav,
                                 static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                                 static_cast<uint32_t>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                                vanilla::ExternalResourceState::Tracked, batch->visible.Get(),
+                                vanilla::ExternalResourceState::Tracked, batch.visible.Get(),
                                 D3D12_RESOURCE_STATE_COMMON});
         if (!indirectLayer) {
             declarations.push_back({nullptr, resourceVersion, 0, 1, vanilla::ResourceAccess::Uav,
                                     static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                                     static_cast<uint32_t>(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
-                                    vanilla::ExternalResourceState::Tracked, batch->arguments.Get(),
+                                    vanilla::ExternalResourceState::Tracked, batch.arguments.Get(),
                                     D3D12_RESOURCE_STATE_COMMON});
         }
     }
 
     if (indirectLayer) {
-        lease->commandCount = layerSlots;
-        if (lease->commandCapacity < layerSlots) {
-            const auto commands = static_cast<uint64_t>(layerSlots) * terrainLayerCommandBytes;
-            const uint64_t oldBytes = lease->arguments
-                                          ? lease->arguments->GetDesc().Width : 0u;
-            const uint64_t added = commands + terrainLayerCountBytes - oldBytes;
-            if (added > program.budget - program.allocated)
-                return mcdr::err("terrain.allocate", "Terrain layer commands exceed the configured budget");
-            auto arguments = terrainBuffer(program.device.Get(), commands + terrainLayerCountBytes);
-            if (!arguments) return std::unexpected(arguments.error());
-            lease->arguments = std::move(*arguments);
-            lease->commandCapacity = layerSlots;
-            program.allocated += added;
-        }
         declarations.push_back({nullptr, resourceVersion, 0, 1, vanilla::ResourceAccess::Uav,
                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                                 vanilla::ExternalResourceState::Tracked, lease->arguments.Get(),
@@ -962,7 +1119,7 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
     const uint32_t firstPageBinding = globalsIndex + 1u;
     uint32_t addressCount = firstPageBinding;
     if (directHeap) {
-        graphAddresses[addressCount++] = lease->metadata->buffer->GetGPUVirtualAddress();
+        graphAddresses[addressCount++] = lease->metadata.address;
     } else if (table) {
         auto pageTables = bindTerrainPageTables(*context, *program.device.Get(), inputs, firstPageBinding,
                                                 *lease);
@@ -986,17 +1143,18 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
     recordingLeases.push_back(handle->program);
     recordingLeases.push_back(lease);
     if (program.reduceDepth) {
-        auto depth = recordDepthPyramid(*context, program, inputs.layerScope);
+        auto depth = recordDepthPyramid(*context, handle->program, inputs.layerScope);
         if (!depth) return failRecording(depth.error());
-        lease->depth = *depth;
-        if (lease->depth)
+        if (*depth) {
+            lease->depthScope = inputs.layerScope;
+            lease->recordingIdentity = context->recordingIdentity;
+            lease->depth = *depth;
             declarations.push_back({nullptr, resourceVersion, 0, 1, vanilla::ResourceAccess::Read,
                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, UINT32_MAX,
                                     vanilla::ExternalResourceState::Tracked,
-                                    lease->depth->buffer.Get(), D3D12_RESOURCE_STATE_COMMON});
-        graphAddresses[addressCount++] = lease->depth
-                                             ? lease->depth->buffer->GetGPUVirtualAddress()
-                                             : graphAddresses[globalsIndex] + 32u;
+                                    (*depth)->buffer.Get(), D3D12_RESOURCE_STATE_COMMON});
+        }
+        graphAddresses[addressCount++] = *depth ? (*depth)->address : graphAddresses[globalsIndex] + 32u;
     }
 
     vanilla::DeclaredPassToken* token = nullptr;
@@ -1013,9 +1171,8 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
     context->cachedPso = nullptr;
     const auto bindLayerArguments = [&] {
         const uint32_t constants[]{inputs.batchCount, layerSlots};
-        context->commandList->SetComputeRootShaderResourceView(
-            0, lease->metadata->buffer->GetGPUVirtualAddress());
-        context->commandList->SetComputeRootUnorderedAccessView(1, lease->arguments->GetGPUVirtualAddress());
+        context->commandList->SetComputeRootShaderResourceView(0, lease->metadata.address);
+        context->commandList->SetComputeRootUnorderedAccessView(1, lease->argumentAddress);
         context->commandList->SetComputeRoot32BitConstants(2, 2, constants, 0);
     };
     if (indirectLayer) {
@@ -1040,10 +1197,6 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
                                                 program.recordBytes, graphAddresses.data(), addressCount);
     if (!dispatched) return failRecording(dispatched.error());
 
-    if (indirectLayer) {
-        if (const auto bound = bindTerrainDescriptorHeap(context); !bound)
-            return failRecording(bound.error());
-    }
     context->commandList->SetComputeRootSignature(program.root.Get());
     context->commandList->SetPipelineState(program.finalize.Get());
     if (indirectLayer) {
@@ -1056,27 +1209,22 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
             context->commandList->Dispatch((batch.slots + 63u) / 64u, 1, 1);
         }
     }
-    for (uint32_t page = 0; page < inputs.batchCount; ++page) {
-        const auto& batch = *lease->batches[page];
-        if (const auto transitioned = transitionResourceRange(context, batch.visible.Get(), 0, 1,
-                                                              D3D12_RESOURCE_STATE_COMMON,
-                                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            !transitioned) {
-            return failRecording(transitioned.error());
-        }
-        if (!indirectLayer) {
-            if (const auto transitioned = transitionResourceRange(context, batch.arguments.Get(), 0, 1,
-                                                              D3D12_RESOURCE_STATE_COMMON,
-                                                              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-                !transitioned) return failRecording(transitioned.error());
-        }
+    TransitionBatch outputs(*context);
+    for (const auto& batch : lease->batches) {
+        if (const auto visible = outputs.transition({batch->visible.Get(), 0, 1, 1,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}); !visible)
+            return failRecording(visible.error());
+        if (indirectLayer) continue;
+        if (const auto arguments = outputs.transition({batch->arguments.Get(), 0, 1, 1,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT}); !arguments)
+            return failRecording(arguments.error());
     }
     if (indirectLayer) {
-        if (const auto transitioned = transitionResourceRange(context, lease->arguments.Get(), 0, 1,
-                                                              D3D12_RESOURCE_STATE_COMMON,
-                                                              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            !transitioned) return failRecording(transitioned.error());
+        if (const auto arguments = outputs.transition({lease->arguments.Get(), 0, 1, 1,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT}); !arguments)
+            return failRecording(arguments.error());
     }
+    outputs.flush();
     if (vanilla::finishDeclaredPass(opaqueContext, token) != 1) {
         vanilla::failRasterInputPass(opaqueContext);
         return mcdr::err("terrain.prepare", vanilla::lastFailureText());
@@ -1087,9 +1235,11 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
             return failRecording(mcdr::Error{"terrain.prepare", "Terrain recording thread owners exhausted"});
         }
         if (const auto published = recordingThreadTerrainBatches.publish(
-            handle->program, lease->batches, outBatches, terrainBatchOwner, indirectLayer ? lease : nullptr);
-            !published) {
+            handle->program, lease->batches, outBatches, terrainBatchOwner, draw); !published) {
             return failRecording(published.error());
+        }
+        if (indirectLayer && residentRegions && !program.reduceDepth && inputs.layerScope) {
+            program.visibility = {lease, context->fence, context->recordingDiscarded, draw.serial, inputs.layerScope};
         }
     } else {
         const std::scoped_lock lock(legacyTerrainBatchMutex);
@@ -1108,7 +1258,7 @@ mcdr::Result<void> drawTerrainWorkGraph(void* opaqueContext, void* opaqueBatch,
     const auto handle = lookupTerrainBatch(opaqueBatch);
     auto* vertex = static_cast<Dx12Object*>(opaqueVertexBuffer);
     if (!context || !context->listOpen || !context->inRenderPass || !handle ||
-        !context->currentPipeline || !context->currentPipeline->isMesh || handle->layer ||
+        !context->currentPipeline || !context->currentPipeline->isMesh || handle->layer.outputs ||
         context->currentPipeline->terrainLayerSignature ||
         !context->currentPipeline->meshVisibleWork || !vertex || vertex->kind != Dx12Object::Kind::Buffer ||
         !vertex->resource || vertex->heapType == D3D12_HEAP_TYPE_READBACK || vertex->size < 4 ||
@@ -1158,14 +1308,14 @@ mcdr::Result<void> drawTerrainWorkGraph(void* opaqueContext, void* opaqueBatch,
     if (const auto collected = collectGraphicsInputs(opaqueContext, false, nullptr); !collected) {
         return failDraw(std::unexpected(collected.error()));
     }
-    const auto vertexState = vertex->heapType == D3D12_HEAP_TYPE_UPLOAD
+    const auto vertexState = isUploadHeap(vertex->heapType)
                                  ? D3D12_RESOURCE_STATE_GENERIC_READ
                                  : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    const auto globalsState = batch.globalsObject->heapType == D3D12_HEAP_TYPE_UPLOAD
+    const auto globalsState = isUploadHeap(batch.globalsObject->heapType)
                                   ? D3D12_RESOURCE_STATE_GENERIC_READ
                                   : D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    const auto atlasState = batch.atlasObject->heapType == D3D12_HEAP_TYPE_UPLOAD
+    const auto atlasState = isUploadHeap(batch.atlasObject->heapType)
                                 ? D3D12_RESOURCE_STATE_GENERIC_READ
                                 : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -1203,7 +1353,7 @@ mcdr::Result<void> drawTerrainWorkGraph(void* opaqueContext, void* opaqueBatch,
         context->commandList->SetPipelineState(graphicsPso);
         context->cachedPso = graphicsPso;
     }
-    const auto vertexAddress = vertex->resource->GetGPUVirtualAddress() + vertexOffset;
+    const auto vertexAddress = vertex->bufferAddress + vertexOffset;
     const UINT segmentParam = pipeline->segmentParam;
     const UINT geometryParam = pipeline->geometryParam;
     if (context->submissionFailed.load() || context->recordingFailed.load()) {
@@ -1228,6 +1378,50 @@ mcdr::Result<void> drawTerrainWorkGraph(void* opaqueContext, void* opaqueBatch,
     return {};
 }
 
+mcdr::Result<void*> tryReuseTerrainLayer(void* opaqueContext, void* opaqueProgram,
+                                          const TerrainLayerReuse& inputs) {
+    auto* context = static_cast<CommandContext*>(opaqueContext);
+    auto* handle = static_cast<TerrainProgramHandle*>(opaqueProgram);
+    if (!context || !context->listOpen || !context->commandList || !context->recordingIdentity ||
+        context->submissionFailed.load() || context->recordingFailed.load() || !handle ||
+        handle->program->device.Get() != deviceContext().device.Get() || !inputs.producerScope ||
+        !inputs.pageCount || inputs.pageCount > handle->program->batchCapacity ||
+        !inputs.vertexBuffers || !inputs.vertexOffsets || !inputs.vertexLengths)
+        return mcdr::err("terrain.reuse", "Invalid terrain reuse inputs");
+    const auto& source = handle->program->visibility;
+    // An aborted list can leave the same serial available to a later, unrelated submission.
+    if (!source.outputs || source.scope != inputs.producerScope || source.fence.Get() != context->fence.Get() ||
+        source.serial > context->fenceValue || !source.discarded || source.discarded->load(std::memory_order_acquire) ||
+        source.outputs->vertices.size() != inputs.pageCount || !terrainBatchOwner) return nullptr;
+    const auto version = vanilla::frozenResourceVersion(opaqueContext);
+    auto* globals = static_cast<Dx12Object*>(inputs.globals);
+    if (!version || !globals || globals->kind != Dx12Object::Kind::Buffer || !globals->resource ||
+        globals->heapType == D3D12_HEAP_TYPE_READBACK || globals->size < 32 || inputs.globalsBytes < 32 ||
+        inputs.globalsOffset % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT ||
+        inputs.globalsOffset > static_cast<uint64_t>(globals->size) ||
+        inputs.globalsBytes > static_cast<uint64_t>(globals->size) - inputs.globalsOffset)
+        return mcdr::err("terrain.reuse", "Invalid terrain globals range or resource version");
+    const auto& batches = source.outputs->batches;
+    for (uint32_t page = 0; page < inputs.pageCount; ++page) {
+        const auto range = terrainVertexRange(inputs.vertexBuffers[page], inputs.vertexOffsets[page],
+                                              inputs.vertexLengths[page]);
+        if (!range) return std::unexpected(range.error());
+        if (*range != source.outputs->vertices[page]) return nullptr;
+    }
+    const TerrainLayerDraw draw{source.outputs, context->recordingIdentity, context->fence.Get(),
+                                context->fenceValue + 1, version, globals,
+                                globals->bufferAddress + inputs.globalsOffset};
+    void* result = nullptr;
+    const auto published = recordingThreadTerrainBatches.publish(handle->program, batches, &result, terrainBatchOwner, draw);
+    if (!published) return std::unexpected(published.error());
+    auto& leases = context->recordingLeases[context->currentListSlot];
+    leases.push_back(handle->program);
+    leases.push_back(source.outputs);
+    retainObjectForRecording(context, globals);
+    for (const auto& vertex : source.outputs->vertices) retainObjectForRecording(context, vertex.object);
+    return result;
+}
+
 mcdr::Result<void> drawTerrainWorkGraphLayer(void* opaqueContext, void* opaqueBatch) {
     auto* context = static_cast<CommandContext*>(opaqueContext);
     if (!context || !context->listOpen || !context->inRenderPass ||
@@ -1236,10 +1430,13 @@ mcdr::Result<void> drawTerrainWorkGraphLayer(void* opaqueContext, void* opaqueBa
         return mcdr::err("terrain.draw", "Invalid terrain layer draw context or pipeline");
     }
     const auto handle = lookupTerrainBatch(opaqueBatch);
-    if (!handle || !handle->layer || !context->recordingIdentity ||
-        handle->batch->fence != context->fence.Get() || handle->batch->serial != context->fenceValue + 1 ||
-        handle->batch->recordingIdentity != context->recordingIdentity ||
-        handle->batch->resourceVersion != vanilla::frozenResourceVersion(opaqueContext)) {
+    if (!handle || !handle->layer.outputs || !context->recordingIdentity)
+        return mcdr::err("terrain.draw", "Terrain layer handle is stale");
+    const auto& draw = handle->layer;
+    const auto& layer = *draw.outputs;
+    if (draw.fence != context->fence.Get() || draw.serial != context->fenceValue + 1 ||
+        draw.recordingIdentity != context->recordingIdentity ||
+        draw.resourceVersion != vanilla::frozenResourceVersion(opaqueContext)) {
         return mcdr::err("terrain.draw", "Terrain layer handle is stale");
     }
     const auto failDraw = [&](mcdr::Error error) -> mcdr::Result<void> {
@@ -1248,22 +1445,21 @@ mcdr::Result<void> drawTerrainWorkGraphLayer(void* opaqueContext, void* opaqueBa
     };
     if (const auto collected = collectGraphicsInputs(opaqueContext, false, nullptr); !collected)
         return failDraw(collected.error());
-    auto& layer = *handle->layer;
-    const auto version = handle->batch->resourceVersion;
+    const auto version = draw.resourceVersion;
     auto& declarations = terrainDrawDeclarationsScratch;
     declarations.clear();
-    declarations.reserve(layer.batches.size() * 3 + context->graphicsInputRanges.size() + 2);
-    const auto readBuffer = [&](Dx12Object* object, D3D12_RESOURCE_STATES state) {
-        declarations.push_back({object, version, 0, 1, vanilla::ResourceAccess::Read,
-                                static_cast<uint32_t>(object->heapType == D3D12_HEAP_TYPE_UPLOAD
-                                                          ? D3D12_RESOURCE_STATE_GENERIC_READ : state)});
-    };
-    if (!layer.metadata || !layer.arguments)
+    declarations.reserve(layer.batches.size() + layer.vertices.size() + context->graphicsInputRanges.size() + 2);
+    if (!layer.metadata.buffer || !layer.arguments)
         return failDraw(mcdr::Error{"terrain.draw", "Terrain layer outputs are missing"});
-    readBuffer(handle->batch->globalsObject, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    appendTerrainBufferRead(declarations, draw.globalsObject, version,
+                            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    Dx12Object* previousVertex = nullptr;
+    for (const auto& vertex : layer.vertices) {
+        if (previousVertex == vertex.object) continue;
+        appendTerrainBufferRead(declarations, vertex.object, version, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        previousVertex = vertex.object;
+    }
     for (const auto& batch : layer.batches) {
-        readBuffer(batch->vertexObject, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        readBuffer(batch->atlasObject, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         declarations.push_back({nullptr, version, 0, 1, vanilla::ResourceAccess::Read,
                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                                 UINT32_MAX, vanilla::ExternalResourceState::Tracked, batch->visible.Get(),
@@ -1282,8 +1478,8 @@ mcdr::Result<void> drawTerrainWorkGraphLayer(void* opaqueContext, void* opaqueBa
         return failDraw(mcdr::Error{"terrain.draw", "Terrain recording failed before drawing"});
     auto* pipeline = context->currentPipeline;
     auto* list = context->commandList;
-    list->SetGraphicsRootConstantBufferView(pipeline->segmentParam, handle->batch->globalsAddress);
-    list->SetGraphicsRootShaderResourceView(pipeline->geometryParam, layer.metadata->buffer->GetGPUVirtualAddress());
+    list->SetGraphicsRootConstantBufferView(pipeline->segmentParam, draw.globalsAddress);
+    list->SetGraphicsRootShaderResourceView(pipeline->geometryParam, layer.metadata.address);
     list->ExecuteIndirect(pipeline->terrainLayerSignature.Get(), layer.commandCount, layer.arguments.Get(),
                           terrainLayerCountBytes, layer.arguments.Get(), 0);
     recordDepthAttachmentDraw(context);
@@ -1293,14 +1489,15 @@ mcdr::Result<void> drawTerrainWorkGraphLayer(void* opaqueContext, void* opaqueBa
     }
     if (vanilla::finishDeclaredPass(opaqueContext, token) != 1)
         return failDraw(mcdr::Error{"terrain.draw", vanilla::lastFailureText()});
-    restoreDrawHeap(context);
+    // ExecuteIndirect resets the slice constants. The next pipeline selects its own heap.
+    context->graphicsDrawState.rootsDirty = true;
     return {};
 }
 
 mcdr::Result<void> copyTerrainVisibilityCounts(CommandContext* ctx, void* opaqueBatch,
                                                Dx12Object* destination, uint64_t offset) {
     const auto handle = lookupTerrainBatch(opaqueBatch);
-    if (!ctx || !ctx->listOpen || !handle || handle->layer ||
+    if (!ctx || !ctx->listOpen || !handle || handle->layer.outputs ||
         handle->batch->recordingIdentity != ctx->recordingIdentity ||
         !destination || !destination->resource || destination->kind != Dx12Object::Kind::Buffer ||
         destination->heapType != D3D12_HEAP_TYPE_READBACK || destination->size < 8 || offset > static_cast<

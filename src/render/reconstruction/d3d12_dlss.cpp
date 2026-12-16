@@ -1706,7 +1706,7 @@ struct ReflexApi {
     sl::Result (*getState)(sl::ReflexState&) = nullptr;
     uint32_t frameCounter = 0;
     int32_t mode = 1;
-    bool resolved = false;
+    bool frameLimitConfigured = false;
     bool optionsApplied = false;
     bool optionsOk = false;
     uint32_t setOptsFailures = 0;
@@ -1720,6 +1720,15 @@ struct ReflexApi {
 
 ReflexApi gReflex;
 
+void clearReflexDevice() {
+    gReflex = ReflexApi{
+        .mode = gReflex.mode,
+        .frameLimitConfigured = gReflex.frameLimitConfigured,
+        .frameLimitUs = gReflex.frameLimitUs,
+    };
+    gLastFrameToken = nullptr;
+}
+
 bool reflexEnabled() {
     static const bool enabled = []() {
         char v[8] = {};
@@ -1729,17 +1738,18 @@ bool reflexEnabled() {
     return enabled;
 }
 
-void resolveReflexApi() {
-    if (gReflex.resolved) return;
+}
+
+// Device initialization owns the interposer. Missing plugins stay unavailable until device recreation.
+void mcdr_reflex_bind_device(void* interposer) {
+    clearReflexDevice();
+    if (!interposer || !reflexEnabled()) return;
+    const auto sl = static_cast<HMODULE>(interposer);
     char lim[16] = {};
     const DWORD limLen = GetEnvironmentVariableA("MCDR_REFLEX_FRAME_LIMIT_US", lim, 16);
-    if (limLen > 0) {
+    if (!gReflex.frameLimitConfigured && limLen > 0 && limLen < sizeof(lim)) {
         gReflex.frameLimitUs = static_cast<uint32_t>(std::strtoul(lim, nullptr, 10));
     }
-    const std::wstring dir = dlssModuleDirectory();
-    if (dir.empty()) return;
-    HMODULE sl = LoadLibraryW((dir + L"sl.interposer.dll").c_str());
-    if (sl == nullptr) return;
     using PFn_GetFeatureFunction = sl::Result (*)(sl::Feature, const char*, void*&);
     auto gff = reinterpret_cast<PFn_GetFeatureFunction>(GetProcAddress(sl, "slGetFeatureFunction"));
     if (gff == nullptr) return;
@@ -1758,14 +1768,13 @@ void resolveReflexApi() {
     }
     gReflex.newFrameToken = reinterpret_cast<decltype(gReflex.newFrameToken)>(
         GetProcAddress(sl, "slGetNewFrameToken"));
-    if (gReflex.setOptions != nullptr && gReflex.sleep != nullptr) {
-        gReflex.resolved = true;
-    }
     raw = nullptr;
     if (gff(sl::kFeatureReflex, "slReflexGetState", raw) == sl::Result::eOk) {
         gReflex.getState = reinterpret_cast<decltype(gReflex.getState)>(raw);
     }
 }
+
+namespace {
 
 bool applyReflexOptions() {
     if (gReflex.setOptions == nullptr) return false;
@@ -1817,21 +1826,19 @@ void emitMarker(sl::PCLMarker marker) {
 }
 
 void mcdr_reflex_set_frame_limit(uint32_t micros) {
-    resolveReflexApi();
+    gReflex.frameLimitConfigured = true;
     gReflex.frameLimitUs = micros;
     gReflex.optionsApplied = false;
 }
 
 void mcdr_reflex_frame_begin(void) {
-    if (!reflexEnabled()) return;
-    resolveReflexApi();
+    if (!gReflex.newFrameToken || !reflexEnabled()) return;
     gLastFrameToken = nullptr;
     ++gStreamlineFrameSerial;
     gDisplayInputsAccepted = false;
     sl::FrameToken* token = nullptr;
     uint32_t frameIndex = ++gReflex.frameCounter;
-    if (gReflex.newFrameToken != nullptr &&
-        gReflex.newFrameToken(token, &frameIndex) == sl::Result::eOk && token != nullptr) {
+    if (gReflex.newFrameToken(token, &frameIndex) == sl::Result::eOk && token != nullptr) {
         gLastFrameToken = token;
     }
     emitMarker(sl::PCLMarker::eSimulationStart);
@@ -1846,24 +1853,18 @@ void mcdr_reflex_set_mode(int32_t mode) {
 }
 
 int32_t mcdr_reflex_available(void) {
-    if (!reflexEnabled()) return 0;
-    resolveReflexApi();
-    return (gReflex.setOptions != nullptr && gReflex.sleep != nullptr && gReflex.marker != nullptr)
-               ? 1
-               : 0;
+    return gReflex.newFrameToken && gReflex.setOptions && gReflex.sleep && gReflex.marker && reflexEnabled();
 }
 
 void mcdr_reflex_marker(int32_t marker) {
     if (!reflexEnabled()) return;
-    resolveReflexApi();
     emitMarker(static_cast<sl::PCLMarker>(marker));
 }
 
 void mcdr_reflex_before_present(void) {
-    if (!reflexEnabled()) return;
-    resolveReflexApi();
+    if (!gReflex.newFrameToken || !reflexEnabled()) return;
     const bool reflexReady = applyReflexOptions();
-    if (gLastFrameToken == nullptr && gReflex.newFrameToken != nullptr) {
+    if (gLastFrameToken == nullptr) {
         sl::FrameToken* token = nullptr;
         uint32_t frameIndex = ++gReflex.frameCounter;
         if (gReflex.newFrameToken(token, &frameIndex) == sl::Result::eOk && token != nullptr) {
@@ -1889,7 +1890,7 @@ void mcdr_reflex_before_present(void) {
 }
 
 void mcdr_reflex_after_present(void) {
-    if (!reflexEnabled()) return;
+    if (!gReflex.newFrameToken || !reflexEnabled()) return;
     emitMarker(sl::PCLMarker::ePresentEnd);
     gLastFrameToken = nullptr;
 }
@@ -2839,7 +2840,7 @@ int32_t mcdr_dlss_inputs_ready_for_present(void) {
 
 int32_t mcdr_dlss_invalidate_inputs(void) {
 #if MCDR_DLSS_HAVE_STREAMLINE
-    if (!dlssImplStreamline() || gSlDlssLoaded.load() != 1) return 1;
+    if (gSlDlssLoaded.load() != 1) return 1;
     auto& api = streamlineEvalApi();
     const sl::ViewportHandle viewport(1);
     bool ok = true;
@@ -3184,15 +3185,10 @@ int32_t mcdr_dlss_shutdown_checked(void) {
     for (auto& constants : gSrAllocationConstants) constants.reset();
     streamlineEvalApi(true);
     slDlssSetOptionsFn(true);
-    const int32_t reflexMode = gReflex.mode;
-    const uint32_t reflexFrameLimit = gReflex.frameLimitUs;
-    gReflex = ReflexApi{};
-    gReflex.mode = reflexMode;
-    gReflex.frameLimitUs = reflexFrameLimit;
+    clearReflexDevice();
     gStreamlineFgState = {};
     gSlDlssLoaded.store(-1);
     gStreamlineInputInvalidationFailed.store(false);
-    gLastFrameToken = nullptr;
     gCameraConstantsValid = false;
     gWorldConstantsFrame = UINT64_MAX;
     gDisplayConstantsFrame = UINT64_MAX;

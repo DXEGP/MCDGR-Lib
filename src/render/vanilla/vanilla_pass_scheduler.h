@@ -1,7 +1,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <memory_resource>
 #include <unordered_map>
 #include <vector>
 
@@ -62,6 +64,7 @@ struct Barrier {
     uint32_t before = 0;
     uint32_t after = 0;
     bool uav = false;
+    uint32_t totalSubresources = 0;
 };
 
 struct ScheduleResult {
@@ -77,6 +80,9 @@ struct ScheduleResult {
 
 class PassResourceScheduler {
 public:
+    explicit PassResourceScheduler(std::pmr::memory_resource* resource = std::pmr::get_default_resource())
+        : trackedResources(resource) {}
+
     ScheduleResult prepare(uint32_t pass, const ResourceUse* uses, uint32_t count,
                            uint32_t effects = 0) const {
         ScheduleResult result;
@@ -110,6 +116,7 @@ public:
             return;
         }
         result.uses.reserve(count);
+        uint64_t seenResources = 0;
         for (uint32_t i = 0; i < count; ++i) {
             const ResourceUse& use = uses[i];
             if (use.resource == nullptr || use.version == 0 || use.subresourceCount == 0 ||
@@ -129,48 +136,57 @@ public:
                 reject("invalid access/state or unknown external resource state");
                 return;
             }
-            for (const ResourceUse& prior : result.uses) {
-                if (prior.resource == use.resource &&
-                    (prior.version != use.version || prior.totalSubresources != use.totalSubresources)) {
-                    reject("conflicting same-pass resource identity");
-                    return;
-                }
-                if (overlaps(prior, use) && (writes(prior.access) || writes(use.access) ||
-                                             prior.requiredState != use.requiredState || prior.initialState !=
-                                             use.initialState ||
-                                             prior.externalState != use.externalState ||
-                                             prior.postExternalState != use.postExternalState)) {
-                    reject("conflicting same-pass resource uses");
-                    return;
+            // A clear bit rules out an alias. Collisions still require a full identity and range check.
+            const auto key = reinterpret_cast<uintptr_t>(use.resource);
+            const auto bit = uint64_t{1} << (((key >> 4) ^ (key >> 12)) & 63u);
+            if (seenResources & bit) {
+                for (const ResourceUse& prior : result.uses) {
+                    if (prior.resource != use.resource) continue;
+                    if (prior.version != use.version || prior.totalSubresources != use.totalSubresources) {
+                        reject("conflicting same-pass resource identity");
+                        return;
+                    }
+                    if (overlaps(prior, use) && (writes(prior.access) || writes(use.access) ||
+                                                 prior.requiredState != use.requiredState || prior.initialState !=
+                                                 use.initialState ||
+                                                 prior.externalState != use.externalState ||
+                                                 prior.postExternalState != use.postExternalState)) {
+                        reject("conflicting same-pass resource uses");
+                        return;
+                    }
                 }
             }
+            seenResources |= bit;
             result.uses.push_back(use);
         }
 
         for (const ResourceUse& use : result.uses) {
-            auto known = versions.find(use.resource);
-            if (known != versions.end() && use.version != known->second) {
-                reject("resource incarnation changed within the frame");
-                return;
-            }
-            const auto tracked = frontiers.find(use.resource);
-            if (tracked != frontiers.end() && tracked->second.size() != use.totalSubresources) {
-                reject("resource subresource layout changed within the frame");
-                return;
-            }
             bool needsUav = false;
             const uint32_t first = use.subresource == UINT32_MAX ? 0 : use.subresource;
-            if (tracked != frontiers.end()) {
+            if (const auto tracked = trackedResources.find(use.resource); tracked != trackedResources.end()) {
+                if (use.version != tracked->second.version) {
+                    reject("resource incarnation changed within the frame");
+                    return;
+                }
+                if (tracked->second.subresourceCount != use.totalSubresources) {
+                    reject("resource subresource layout changed within the frame");
+                    return;
+                }
+                const bool useWrites = writes(use.access);
+                const bool useReads = reads(use.access);
+                const bool usesUavState = use.initialState == kUavState && use.requiredState == kUavState;
+                uint32_t previousWriter = 0;
                 for (uint32_t subresource = first; subresource < first + use.subresourceCount; ++
                      subresource) {
-                    const auto& prior = tracked->second[subresource];
-                    addDependency(result, prior.writer, use.resource, reads(use.access), false,
-                                  writes(use.access));
-                    if (writes(use.access)) addDependency(result, prior.reader, use.resource, false, true,
+                    const auto& prior = frontiers[tracked->second.firstFrontier + subresource];
+                    if (prior.writer != previousWriter) {
+                        addDependency(result, prior.writer, use.resource, useReads, false, useWrites);
+                        previousWriter = prior.writer;
+                    }
+                    if (useWrites) addDependency(result, prior.reader, use.resource, false, true,
                                                           false);
-                    needsUav = needsUav || (use.initialState == kUavState &&
-                                            use.requiredState == kUavState && prior.exitState == kUavState &&
-                                            (prior.lastWrites || writes(use.access)));
+                    needsUav = needsUav || (usesUavState && prior.exitState == kUavState &&
+                                            (prior.lastWrites || useWrites));
                 }
             }
             if (needsUav && std::none_of(result.barriers.begin(), result.barriers.end(),
@@ -190,7 +206,7 @@ public:
                                                         });
                     if (duplicate == result.barriers.end()) {
                         result.barriers.push_back({use.resource, subresource, use.initialState,
-                                                   use.requiredState, false});
+                                                   use.requiredState, false, use.totalSubresources});
                     }
                 }
             }
@@ -204,22 +220,24 @@ public:
             if (!validBits(use.postExternalState)) return false;
         }
         for (const ResourceUse& use : result.uses) {
-            versions[use.resource] = use.version;
-            auto& tracked = frontiers[use.resource];
-            if (tracked.empty()) tracked.resize(use.totalSubresources);
+            const auto [tracked, inserted] = trackedResources.try_emplace(
+                use.resource, TrackedResource{use.version, frontiers.size(), use.totalSubresources});
+            if (inserted) frontiers.resize(frontiers.size() + use.totalSubresources);
             const uint32_t first = use.subresource == UINT32_MAX ? 0 : use.subresource;
+            const uint32_t exitState = use.externalState == ExternalState::Known
+                                           ? use.postExternalState
+                                           : use.requiredState;
+            const bool useWrites = writes(use.access);
             for (uint32_t index = first; index < first + use.subresourceCount; ++index) {
-                auto& prior = tracked[index];
-                if (writes(use.access)) {
+                auto& prior = frontiers[tracked->second.firstFrontier + index];
+                if (useWrites) {
                     prior.writer = result.pass;
                     prior.reader = 0;
                 } else {
                     prior.reader = result.pass;
                 }
-                prior.exitState = use.externalState == ExternalState::Known
-                                      ? use.postExternalState
-                                      : use.requiredState;
-                prior.lastWrites = writes(use.access);
+                prior.exitState = exitState;
+                prior.lastWrites = useWrites;
             }
         }
         lastPass = result.pass;
@@ -231,7 +249,7 @@ public:
     bool failed() const { return poisoned; }
 
     void reset() {
-        versions.clear();
+        trackedResources.clear();
         frontiers.clear();
         poisoned = false;
         lastPass = 0;
@@ -239,6 +257,12 @@ public:
     }
 
 private:
+    struct TrackedResource {
+        uint64_t version;
+        std::size_t firstFrontier;
+        uint32_t subresourceCount;
+    };
+
     struct Frontier {
         uint32_t writer = 0;
         uint32_t reader = 0;
@@ -285,8 +309,8 @@ private:
         return false;
     }
 
-    std::unordered_map<void*, uint64_t> versions;
-    std::unordered_map<void*, std::vector<Frontier>> frontiers;
+    std::pmr::unordered_map<void*, TrackedResource> trackedResources;
+    std::vector<Frontier> frontiers;
     uint32_t lastPass = 0;
     uint64_t serial = 1;
     bool poisoned = false;

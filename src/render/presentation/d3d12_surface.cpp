@@ -16,6 +16,120 @@ import mcdr.error;
 
 namespace d3d12_mc {
 
+struct HybridPresentation {
+    struct Image {
+        ComPtr<ID3D12Resource> destination;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> copy;
+        UINT64 retired = 0;
+    };
+
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE frameReady = nullptr;
+    std::array<Image, kSurfaceBufferCount> images;
+    UINT64 lastPresent = 0;
+
+    HybridPresentation() = default;
+    HybridPresentation(const HybridPresentation&) = delete;
+    HybridPresentation& operator=(const HybridPresentation&) = delete;
+    HybridPresentation(HybridPresentation&&) = delete;
+    HybridPresentation& operator=(HybridPresentation&&) = delete;
+    ~HybridPresentation() {
+        if (frameReady) CloseHandle(frameReady);
+    }
+
+    mcdr::Result<void> createQueue(ID3D12Device* device) {
+        D3D12_COMMAND_QUEUE_DESC desc{};
+        desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (auto made = mcdr::checkHr(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)),
+                                      "Create presentation queue"); !made) return made;
+        return mcdr::checkHr(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)),
+                             "Create presentation fence");
+    }
+
+    mcdr::Result<void> bindLatency(IDXGISwapChain1* chain) {
+        ComPtr<IDXGISwapChain2> paced;
+        if (auto status = mcdr::checkHr(chain->QueryInterface(IID_PPV_ARGS(&paced)),
+                                        "Query waitable swap chain"); !status) return status;
+        if (auto status = mcdr::checkHr(paced->SetMaximumFrameLatency(kSurfaceBufferCount),
+                                        "Set presentation latency"); !status) return status;
+        frameReady = paced->GetFrameLatencyWaitableObject();
+        if (!frameReady) return mcdr::err("bindLatency", "Missing DXGI latency event");
+        return {};
+    }
+
+    static mcdr::Result<void> recordCopy(ID3D12Device* device, Image& image, ComPtr<ID3D12Resource>& target) {
+        image.destination = std::move(target);
+        auto desc = image.destination->GetDesc();
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.CreationNodeMask = 1;
+        heap.VisibleNodeMask = 1;
+        if (auto status = mcdr::checkHr(frame_calls::createCommittedResource(device, &heap,
+                D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&target)),
+                "Create presentation target"); !status) return status;
+        if (auto status = mcdr::checkHr(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(&image.allocator)), "Create presentation allocator"); !status) return status;
+        if (auto status = mcdr::checkHr(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                image.allocator.Get(), nullptr, IID_PPV_ARGS(&image.copy)),
+                "Create presentation list"); !status) return status;
+
+        D3D12_RESOURCE_BARRIER barriers[2]{};
+        barriers[0].Transition = {target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        barriers[1].Transition = {image.destination.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
+        frame_calls::resourceBarrier(image.copy, 2, barriers);
+        image.copy->CopyResource(image.destination.Get(), target.Get());
+        for (auto& barrier : barriers)
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        frame_calls::resourceBarrier(image.copy, 2, barriers);
+        return mcdr::checkHr(image.copy->Close(), "Close presentation list");
+    }
+
+    mcdr::Result<void> submitCopy(UINT index, UINT64 submitted) {
+        if (!submitted || (std::max)(lastPresent, submitted) >= UINT64_MAX - 1)
+            return mcdr::err("submitCopy", "Invalid presentation fence");
+        // Only an actual Present returns a latency permit. Cancelled frames must not consume one.
+        if (WaitForSingleObject(frameReady, 2000) != WAIT_OBJECT_0)
+            return mcdr::err("submitCopy", "DXGI frame latency wait failed");
+        if (auto waited = mcdr::checkHr(queue->Wait(deviceContext().queueFence.Get(), submitted),
+                                         "Wait for rendered image"); !waited) return waited;
+        ID3D12CommandList* lists[]{images[index].copy.Get()};
+        frame_calls::executeCommandLists(queue, 1, lists);
+        return {};
+    }
+
+    void signalPresent(UINT index, UINT64 submitted, SurfacePresentResult& result) {
+        const UINT64 next = (std::max)(lastPresent, submitted) + 1;
+        if (auto signalled = mcdr::checkHr(queue->Signal(fence.Get(), next), "Signal presentation fence");
+            !signalled) {
+            lastPresent = UINT64_MAX;
+            result.retirementState = MCDR_PRESENT_RETIREMENT_UNKNOWN;
+            dbgLogError("%s", signalled.error().message.c_str());
+            return;
+        }
+        lastPresent = next;
+        images[index].retired = next;
+        result.presentQueueFenceValue = next;
+        result.retirementState = MCDR_PRESENT_RETIREMENT_SIGNALLED;
+    }
+};
+
+Dx12Surface::~Dx12Surface() = default;
+
+mcdr::Result<void> waitForPresentationIdle(Dx12Surface* s) {
+    if (!s || !s->hybrid) return {};
+    if (!waitForPendingPresents(2000))
+        return mcdr::err("waitForPresentationIdle", "Pending presents did not drain");
+    std::lock_guard lock(s->presentMutex);
+    if (s->hybrid->lastPresent == UINT64_MAX)
+        return mcdr::err("waitForPresentationIdle", "Presentation retirement unknown");
+    return waitForQueueFenceValue(s->hybrid->fence.Get(), s->hybrid->lastPresent, 5'000'000'000ULL);
+}
+
 namespace {
 
 std::string hrText(HRESULT hr) {
@@ -38,6 +152,7 @@ void pumpWindowMessages(int ms) {
 }
 
 struct SwapChainBundle {
+    std::unique_ptr<HybridPresentation> hybrid;
     ComPtr<IDXGISwapChain1> swapChain;
     bool composition = false;
     bool allowTearing = false;
@@ -61,15 +176,12 @@ template <typename T>
 HRESULT createDxgiFactory(ComPtr<T>& factory) {
     const HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
     if (FAILED(hr)) return hr;
-    if (fgWantsAppNativeChain()) {
-        fgNoteChainOwner(MCDR_FG_CHAIN_APP_NATIVE);
-        return hr;
-    }
+    fgNoteChainOwner(MCDR_FG_CHAIN_APP_NATIVE);
+    if (fgPickedBackend() != MCDR_FG_BACKEND_DLSSG) return hr;
     void* raw = factory.Get();
-    if (mcdr_sl_upgrade_interface(&raw) != 0 && raw != nullptr) {
-        factory.Attach(static_cast<T*>(raw));
-        fgNoteChainOwner(MCDR_FG_CHAIN_SL_PROXY);
-    }
+    if (mcdr_sl_upgrade_interface(&raw) == 0 || !raw) return E_NOINTERFACE;
+    factory.Attach(static_cast<T*>(raw));
+    fgNoteChainOwner(MCDR_FG_CHAIN_SL_PROXY);
     return hr;
 }
 
@@ -276,22 +388,31 @@ static void logSwapChainPresentHook(IDXGISwapChain* sc) {
     logOverlayModules("P252");
 }
 
-float querySdrWhiteNits(HMONITOR monitor) {
-    if (monitor == nullptr) return 0.0f;
+struct HdrProbe {
+    bool hdrOn = false;
+    float sdrWhiteNits = 200.0f;
+    float maxLuminanceNits = 0.0f;
+    DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    bool found = false;
+    bool crossAdapter = false;
+};
+
+void queryDisplayPath(HMONITOR monitor, HdrProbe& probe) {
+    if (monitor == nullptr) return;
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
-    if (!GetMonitorInfoW(monitor, &mi)) return 0.0f;
+    if (!GetMonitorInfoW(monitor, &mi)) return;
 
     UINT32 pathCount = 0;
     UINT32 modeCount = 0;
     if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
-        return 0.0f;
+        return;
     }
     std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
     std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
     if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(),
                            nullptr) != ERROR_SUCCESS) {
-        return 0.0f;
+        return;
     }
     for (UINT32 i = 0; i < pathCount; ++i) {
         DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
@@ -302,24 +423,21 @@ float querySdrWhiteNits(HMONITOR monitor) {
         if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS) continue;
         if (wcscmp(src.viewGdiDeviceName, mi.szDevice) != 0) continue;
 
+        // Hybrid drivers can advertise the panel on the rendering adapter in EnumOutputs.
+        const LUID source = paths[i].sourceInfo.adapterId;
+        const LUID renderer = deviceContext().device->GetAdapterLuid();
+        probe.crossAdapter = source.HighPart != renderer.HighPart || source.LowPart != renderer.LowPart;
         DISPLAYCONFIG_SDR_WHITE_LEVEL white{};
         white.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
         white.header.size = sizeof(white);
         white.header.adapterId = paths[i].targetInfo.adapterId;
         white.header.id = paths[i].targetInfo.id;
-        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS) return 0.0f;
-        return static_cast<float>(white.SDRWhiteLevel) / 1000.0f;
+        if (DisplayConfigGetDeviceInfo(&white.header) != ERROR_SUCCESS) return;
+        const float nits = static_cast<float>(white.SDRWhiteLevel) / 1000.0f;
+        if (nits > 1.0f) probe.sdrWhiteNits = nits;
+        return;
     }
-    return 0.0f;
 }
-
-struct HdrProbe {
-    bool hdrOn = false;
-    float sdrWhiteNits = 200.0f;
-    float maxLuminanceNits = 0.0f;
-    DXGI_COLOR_SPACE_TYPE colorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    bool found = false;
-};
 
 HdrProbe probeHdrForWindow(IDXGIFactory4* factory, HWND win) {
     HdrProbe probe{};
@@ -361,8 +479,7 @@ HdrProbe probeHdrForWindow(IDXGIFactory4* factory, HWND win) {
     probe.found = true;
     probe.colorSpace = desc1.ColorSpace;
     probe.maxLuminanceNits = desc1.MaxLuminance;
-    const float sdrWhite = querySdrWhiteNits(desc1.Monitor);
-    probe.sdrWhiteNits = sdrWhite > 1.0f ? sdrWhite : 200.0f;
+    queryDisplayPath(desc1.Monitor, probe);
     probe.hdrOn = desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
                   desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020;
     return probe;
@@ -412,15 +529,34 @@ mcdr::Result<void> createSwapChainForWindow(IDXGIFactory4* factory, ID3D12Comman
                 }
                 sd.SwapEffect = tier.effect;
                 sd.Flags = tier.flags;
-                HRESULT hr =
-                    factory->CreateSwapChainForHwnd(queue, chainWin, &sd, nullptr, nullptr, &out.swapChain);
+                HRESULT hr = E_FAIL;
+                if (out.hybrid) {
+                    sd.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+                    hr = factory->CreateSwapChainForHwnd(out.hybrid->queue.Get(), chainWin, &sd,
+                                                         nullptr, nullptr, &out.swapChain);
+                    if (SUCCEEDED(hr)) {
+                        if (auto bound = out.hybrid->bindLatency(out.swapChain.Get()); !bound) {
+                            dbgLogWarn("%s", bound.error().message.c_str());
+                            out.swapChain.Reset();
+                            hr = E_FAIL;
+                        }
+                    }
+                    if (FAILED(hr)) {
+                        dbgLogWarn("Waitable swap chain failed (0x%08X)", static_cast<unsigned>(hr));
+                        out.hybrid.reset();
+                        sd.Flags = tier.flags;
+                    }
+                }
+                if (!out.hybrid)
+                    hr = factory->CreateSwapChainForHwnd(queue, chainWin, &sd, nullptr, nullptr, &out.swapChain);
                 if (SUCCEEDED(hr)) {
                     out.allowTearing = (tier.flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
                     dbgLogInfo("swapchain OK (tier=%s pass=%d hwnd=%s) — OSD/overlay-capable",
                                tier.label, pass,
                                presentWin != nullptr ? "present-child" : "game-window");
-                    const HRESULT assocHr = factory->MakeWindowAssociation(chainWin, DXGI_MWA_NO_ALT_ENTER);
-                    dbgLog("MakeWindowAssociation(hwnd, NO_ALT_ENTER) hr=%08X",
+                    const HRESULT assocHr = factory->MakeWindowAssociation(
+                        chainWin, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+                    dbgLog("MakeWindowAssociation hr=%08X",
                            static_cast<unsigned>(assocHr));
                     logSwapChainPresentHook(out.swapChain.Get());
                     break;
@@ -545,6 +681,14 @@ mcdr::Result<void*> createSurface(uintptr_t hwnd) {
 
     const bool glWasSuspended = mcdr_host_suspend_gl() != 0;
     SwapChainBundle bundle;
+    if (presentChild && probe.found && probe.crossAdapter && !wantHdr &&
+        fgChainOwnerFast() == MCDR_FG_CHAIN_APP_NATIVE && fgPickedBackend() == MCDR_FG_BACKEND_NONE) {
+        auto hybrid = std::make_unique<HybridPresentation>();
+        if (auto created = hybrid->createQueue(ctx.device.Get()); created)
+            bundle.hybrid = std::move(hybrid);
+        else
+            dbgLogWarn("%s", created.error().message.c_str());
+    }
     auto swapChainRes = createSwapChainForWindow(factory.Get(), ctx.queue.Get(), win, presentChild,
                                                 initW, initH, nullptr, bundle, chainFormat);
     if (!swapChainRes && presentChild != nullptr) {
@@ -557,6 +701,7 @@ mcdr::Result<void*> createSurface(uintptr_t hwnd) {
                                                 initH, nullptr, bundle, chainFormat);
     }
     if (glWasSuspended) mcdr_host_restore_gl();
+    if (!swapChainRes) return std::unexpected(std::move(swapChainRes.error()));
     if (bundle.composition && presentChild != nullptr) {
         dbgLogInfo("createSurface: composition fallback -> releasing seamless host");
         mcdr_host_release(host);
@@ -594,6 +739,9 @@ mcdr::Result<void*> createSurface(uintptr_t hwnd) {
     s->presentWindow = presentChild;
     s->host = host;
     s->swapChain = swapChain3;
+    s->hybrid = std::move(bundle.hybrid);
+    dbgLogInfo("Display: cross-adapter=%d, independent queue=%d", probe.crossAdapter ? 1 : 0,
+               s->hybrid ? 1 : 0);
     s->compositionMode = bundle.composition;
     s->dcompDevice = bundle.dcompDevice;
     s->dcompTarget = bundle.dcompTarget;
@@ -628,6 +776,7 @@ mcdr::Result<void> setExclusiveFullscreen(Dx12Surface* s, bool on) {
         return mcdr::err("setExclusiveFullscreen",
                          "exclusive fullscreen needs a top-level swap chain (seamless host active)");
     }
+    if (!waitForRenderThreadSubmit()) return mcdr::err("setExclusiveFullscreen", "Pending presents did not drain");
     const BOOL want = on ? TRUE : FALSE;
     const HRESULT hr = s->swapChain->SetFullscreenState(want, nullptr);
     BOOL actual = FALSE;
@@ -647,7 +796,7 @@ mcdr::Result<void> setExclusiveFullscreen(Dx12Surface* s, bool on) {
     }
     if (s->width > 0 && s->height > 0) {
         auto resized = configureSurface(s, static_cast<int>(s->width), static_cast<int>(s->height),
-                                        s->presentMode,true);
+                                        s->presentMode.load(std::memory_order_relaxed), true);
         if (!resized) {
             dbgLogWarn("setExclusiveFullscreen(%d): forced ResizeBuffers failed: %s", on ? 1 : 0,
                        resized.error().message.c_str());
@@ -706,6 +855,37 @@ int32_t wrapChainForFrameGen(Dx12Surface* s, DeviceContext& ctx) {
     }
     return 1;
 }
+
+namespace {
+mcdr::Result<void> bindSurfaceImages(Dx12Surface& surface) {
+    auto* device = deviceContext().device.Get();
+    std::vector<ComPtr<ID3D12Resource>> targets(kSurfaceBufferCount);
+    std::array<HybridPresentation::Image, kSurfaceBufferCount> images;
+    for (UINT i = 0; i < kSurfaceBufferCount; ++i) {
+        if (i == surface.rtvHandles.size()) {
+            auto rtv = allocRtvHandle();
+            if (!rtv) return std::unexpected(std::move(rtv.error()));
+            surface.rtvHandles.push_back(*rtv);
+        }
+        auto& target = targets[i];
+        if (auto status = mcdr::checkHr(surface.swapChain->GetBuffer(i, IID_PPV_ARGS(&target)),
+                                        "Get swap chain buffer"); !status) return status;
+        if (surface.hybrid) {
+            if (auto recorded = HybridPresentation::recordCopy(device, images[i], target); !recorded) return recorded;
+        }
+        device->CreateRenderTargetView(target.Get(), nullptr, surface.rtvHandles[i]);
+    }
+    if (surface.hybrid) surface.hybrid->images = std::move(images);
+    surface.backBuffers = std::move(targets);
+    surface.backBufferDesc = surface.backBuffers.front()->GetDesc();
+    surface.surfaceFences.fill(0);
+    surface.currentImageIndex = -1;
+    surface.lastBlitIndex = -1;
+    surface.blittedThisFrame.store(false, std::memory_order_release);
+    return {};
+}
+}
+
 mcdr::Result<void> configureSurface(Dx12Surface* s, int width, int height, int presentMode, bool force) {
     DeviceContext& ctx = deviceContext();
     const double p98t0 = nowMs();
@@ -733,7 +913,11 @@ mcdr::Result<void> configureSurface(Dx12Surface* s, int width, int height, int p
         resizePresentationWindow(s->presentWindow, static_cast<UINT>(width), static_cast<UINT>(height));
     }
 
-    if (!force && static_cast<UINT>(width) == s->width && static_cast<UINT>(height) == s->height) {
+    if (s->hybrid && fgChainRebuildPending(*s)) {
+        if (auto prepared = prepareDisplayPresentChain(s, nullptr); !prepared) return prepared;
+    }
+    if (!force && !s->backBuffers.empty() && static_cast<UINT>(width) == s->width &&
+        static_cast<UINT>(height) == s->height) {
         dbgLogInfo("configureSurface: size unchanged %dx%d, skip ResizeBuffers (total=%.1f ms)", width, height,
                nowMs() - p98t0);
         return {};
@@ -748,7 +932,7 @@ mcdr::Result<void> configureSurface(Dx12Surface* s, int width, int height, int p
     p98waitPresentsMs = nowMs() - p98tWaitRender0 - p98waitRenderMs;
     const double p98tIdle0 = nowMs();
     {
-        auto idleRes = deviceWaitIdle();
+        auto idleRes = deviceWaitIdle(s);
         if (!idleRes) {
             return mcdr::err("configureSurface", "deviceWaitIdle before ResizeBuffers failed: " +
                                                      idleRes.error().message);
@@ -760,7 +944,7 @@ mcdr::Result<void> configureSurface(Dx12Surface* s, int width, int height, int p
     if (s->bufferHeld.exchange(false)) {
         dbgLogDebug("configureSurface: releasing acquired backbuffer idx=%d before ResizeBuffers",
                s->currentImageIndex);
-        s->swapChain->Present(0, 0);
+        if (!s->hybrid) s->swapChain->Present(0, 0);
         s->currentImageIndex = -1;
     }
     if (s->compositionMode) {
@@ -770,13 +954,11 @@ mcdr::Result<void> configureSurface(Dx12Surface* s, int width, int height, int p
                         unbind.error().message.c_str());
         }
     }
-    for (auto& bb : s->backBuffers) {
-        if (bb) bb.Reset();
-    }
+    if (s->hybrid) s->hybrid->images = {};
     s->backBuffers.clear();
     const DXGI_FORMAT scFmt = s->swapChainFormat;
-    const UINT scFlags = s->compositionMode ? 0u
-        : (s->allowTearing ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u);
+    UINT scFlags = s->allowTearing ? static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u;
+    if (s->hybrid) scFlags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     HRESULT hr = S_OK;
     dbgLogInfo("configureSurface: target=%ux%u presentWindow=%p", static_cast<unsigned>(width),
                static_cast<unsigned>(height), reinterpret_cast<void*>(s->presentWindow));
@@ -809,12 +991,8 @@ mcdr::Result<void> configureSurface(Dx12Surface* s, int width, int height, int p
     }
     if (FAILED(hr)) {
         dbgLogError("configureSurface: ResizeBuffers FAILED after 10 retries, falling back to recreate");
-        if (s->bufferHeld.exchange(false)) {
-            s->swapChain->Present(0, 0);
-            s->currentImageIndex = -1;
-        }
-        if (auto idle = deviceWaitIdle(); !idle) return std::unexpected<mcdr::Error>(idle.error());
-        s->backBuffers.clear();
+        if (auto idle = deviceWaitIdle(s); !idle) return std::unexpected<mcdr::Error>(idle.error());
+        s->hybrid.reset();
         s->swapChain.Reset();
         if (!fgUnwrapPresentChain()) return mcdr::err("configureSurface", "Frame generation teardown is still active");
         s->currentImageIndex = -1;
@@ -885,25 +1063,9 @@ mcdr::Result<void> configureSurface(Dx12Surface* s, int width, int height, int p
         }
         return {};
     }
-    s->backBuffers.resize(kSurfaceBufferCount);
-    s->surfaceFences.assign(kSurfaceBufferCount, 0);
-    if (s->rtvHandles.size() != kSurfaceBufferCount) {
-        s->rtvHandles.clear();
-        for (UINT i = 0; i < kSurfaceBufferCount; ++i) {
-            auto rtv = allocRtvHandle();
-            if (!rtv) return std::unexpected<mcdr::Error>(std::move(rtv.error()));
-            s->rtvHandles.push_back(rtv.value());
-        }
-    }
-    for (UINT i = 0; i < kSurfaceBufferCount; ++i) {
-        hr = s->swapChain->GetBuffer(i, IID_PPV_ARGS(&s->backBuffers[i]));
-        if (FAILED(hr)) {
-            return mcdr::err("configureSurface", "GetBuffer failed " + hrText(hr));
-        }
-        ctx.device->CreateRenderTargetView(s->backBuffers[i].Get(), nullptr, s->rtvHandles[i]);
-    }
+    if (auto bound = bindSurfaceImages(*s); !bound) return bound;
     if (!s->backBuffers.empty() && s->backBuffers[0]) {
-        const D3D12_RESOURCE_DESC bd0 = s->backBuffers[0]->GetDesc();
+        const auto& bd0 = s->backBufferDesc;
         dbgLogDebug("configureSurface: swapchain buffer0 = %llux%u (requested %dx%d)",
                static_cast<unsigned long long>(bd0.Width), static_cast<unsigned>(bd0.Height),
                static_cast<int>(width), static_cast<int>(height));
@@ -940,12 +1102,13 @@ mcdr::Result<void> rebuildSwapChainForFg(Dx12Surface* s, const char* why, void* 
         return mcdr::err("rebuildSwapChainForFg", "Render submission did not drain");
     if (!waitForPendingPresents(2000)) return mcdr::err("rebuildSwapChainForFg", "Pending presents did not drain");
     const bool held = s->bufferHeld.exchange(false);
-    if (held && s->swapChain != nullptr) {
+    if (held && !s->hybrid && s->swapChain != nullptr) {
         s->swapChain->Present(0, 0);
     }
     s->currentImageIndex = -1;
-    if (auto idle = deviceWaitIdle(); !idle) return std::unexpected<mcdr::Error>(idle.error());
+    if (auto idle = deviceWaitIdle(s); !idle) return std::unexpected<mcdr::Error>(idle.error());
     if (mcdr_dlss_invalidate_inputs() != 1) return mcdr::err("rebuildSwapChainForFg", "Streamline input invalidation failed");
+    s->hybrid.reset();
     s->backBuffers.clear();
     s->swapChain.Reset();
     if (!fgUnwrapPresentChain()) return mcdr::err("rebuildSwapChainForFg", "Frame generation teardown is still active");
@@ -1010,26 +1173,10 @@ mcdr::Result<void> rebuildSwapChainForFg(Dx12Surface* s, const char* why, void* 
         }
         s->backBuffers.clear();
         s->swapChain.Reset();
-        if (auto idle = deviceWaitIdle(); !idle) return std::unexpected<mcdr::Error>(idle.error());
+        if (auto idle = deviceWaitIdle(s); !idle) return std::unexpected<mcdr::Error>(idle.error());
         Sleep(static_cast<DWORD>(60 * (attempt + 1)));
     }
-    s->backBuffers.resize(kSurfaceBufferCount);
-    s->surfaceFences.assign(kSurfaceBufferCount, 0);
-    if (s->rtvHandles.size() != kSurfaceBufferCount) {
-        s->rtvHandles.clear();
-        for (UINT i = 0; i < kSurfaceBufferCount; ++i) {
-            auto rtv = allocRtvHandle();
-            if (!rtv) return std::unexpected<mcdr::Error>(std::move(rtv.error()));
-            s->rtvHandles.push_back(rtv.value());
-        }
-    }
-    for (UINT i = 0; i < kSurfaceBufferCount; ++i) {
-        const HRESULT gb = s->swapChain->GetBuffer(i, IID_PPV_ARGS(&s->backBuffers[i]));
-        if (FAILED(gb)) {
-            return mcdr::err("rebuildSwapChainForFg", "GetBuffer failed " + hrText(gb));
-        }
-        ctx.device->CreateRenderTargetView(s->backBuffers[i].Get(), nullptr, s->rtvHandles[i]);
-    }
+    if (auto bound = bindSurfaceImages(*s); !bound) return bound;
     setActiveSurface(s);
     fgOnResize(static_cast<int32_t>(w), static_cast<int32_t>(h));
     dbgLogInfo("rebuildSwapChainForFg: %ux%u done (why=%s composition=%d tearing=%d chainOwner=%d)",
@@ -1041,7 +1188,7 @@ mcdr::Result<void> rebuildSwapChainForFg(Dx12Surface* s, const char* why, void* 
 
 mcdr::Result<void> prepareDisplayPresentChain(Dx12Surface* s, void* recording) {
     if (!s || !s->swapChain) return mcdr::err("prepareDisplayPresentChain", "surface not created");
-    if (!fgChainRebuildPending()) return {};
+    if (!fgChainRebuildPending(*s)) return {};
     if (auto rebuilt = rebuildSwapChainForFg(s, "fg-toggle", recording); !rebuilt) {
         s->suboptimal = true;
         const auto& reason = rebuilt.error().message;
@@ -1068,7 +1215,6 @@ mcdr::Result<void> acquireSurface(Dx12Surface* s) {
         return mcdr::err("acquireSurface", "surface not created");
     }
     if (!waitForPendingPresents(2000)) {
-        s->currentImageIndex = -1;
         return mcdr::err("acquireSurface",
                          "acquireSurface: present sync timeout (render thread stalled) — frame skipped to "
                          "avoid writing a non-current back buffer");
@@ -1093,9 +1239,17 @@ mcdr::Result<void> acquireSurface(Dx12Surface* s) {
                              " bbCount=" + std::to_string(bbCount) + " scGetDesc_hr=" + hrText(hr) +
                              " BufferCount=" + std::to_string(sd.BufferCount));
     }
-    {
-        UINT64 needed =
-            s->surfaceFences.empty() ? 0 : s->surfaceFences[static_cast<size_t>(s->currentImageIndex)];
+    if (s->hybrid) {
+        // The target and its pre-recorded direct list retire together.
+        const auto& present = *s->hybrid;
+        if (auto waited = waitForQueueFenceValue(present.fence.Get(), present.images[rawIdx].retired,
+                                                 5'000'000'000ULL); !waited) {
+            s->currentImageIndex = -1;
+            return waited;
+        }
+        s->surfaceFences[rawIdx] = 0;
+    } else {
+        const UINT64 needed = s->surfaceFences[rawIdx];
         DeviceContext& ctx = deviceContext();
         if (needed > 0 && ctx.queueFence) {
             UINT64 cv = ctx.queueFence->GetCompletedValue();
@@ -1124,7 +1278,9 @@ uintptr_t getBackBufferHandle(Dx12Surface* s) {
     if (!s || s->currentImageIndex < 0 || s->currentImageIndex >= static_cast<int>(s->backBuffers.size())) {
         return 0ULL;
     }
-    return reinterpret_cast<uintptr_t>(s->backBuffers[static_cast<size_t>(s->currentImageIndex)].Get());
+    const auto index = static_cast<size_t>(s->currentImageIndex);
+    return reinterpret_cast<uintptr_t>(s->hybrid ? s->hybrid->images[index].destination.Get()
+                                                 : s->backBuffers[index].Get());
 }
 
 uintptr_t getActiveColorTextureHandle(CommandContext* ctx) {
@@ -1155,12 +1311,6 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
     dbgLogDebug("blitSurface: cmd=%p dst=%p idx=%d w=%u h=%u srcTex=%p", reinterpret_cast<void*>(cmd),
                 reinterpret_cast<void*>(dst), s->currentImageIndex, w, h, reinterpret_cast<void*>(srcTex));
 
-    for (UINT i = 0; i < s->backBuffers.size(); ++i) {
-        ID3D12Resource* bb = s->backBuffers[i].Get();
-        if (bb && ctx->resourceState.find(bb) == ctx->resourceState.end()) {
-            ctx->resourceState[bb] = D3D12_RESOURCE_STATE_PRESENT;
-        }
-    }
     if (ctx->inRenderPass) {
         static int p109InPassBlits = 0;
         if (p109InPassBlits < 3) {
@@ -1171,12 +1321,6 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
         }
     }
 
-    if (srcTex) transitionTextureTo(ctx, srcTex, D3D12_RESOURCE_STATE_COPY_SOURCE);
-
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = dst;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     if (!srcTex) {
         transitionTo(ctx, dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET);
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = s->rtvHandles[static_cast<size_t>(s->currentImageIndex)];
@@ -1187,12 +1331,23 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
         return {};
     }
 
-    {
+    const auto srcDesc = srcTex->resource->GetDesc();
+    const auto& bbDesc = s->backBufferDesc;
+    retainObjectForRecording(ctx, srcTex);
+    const bool directCopy = !s->hdrActive && !ctx->inRenderPass && srcDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM &&
+        srcDesc.Format == bbDesc.Format && srcDesc.Dimension == bbDesc.Dimension &&
+        srcDesc.Width == bbDesc.Width && srcDesc.Height == bbDesc.Height &&
+        srcDesc.DepthOrArraySize == bbDesc.DepthOrArraySize && srcDesc.MipLevels == bbDesc.MipLevels &&
+        srcDesc.SampleDesc.Count == bbDesc.SampleDesc.Count && srcDesc.SampleDesc.Quality == bbDesc.SampleDesc.Quality;
+    if (directCopy) {
+        transitionTextureTo(ctx, srcTex, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transitionTo(ctx, dst, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyResource(dst, srcTex->resource.Get());
+        transitionTo(ctx, dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+    } else {
         transitionTo(ctx, dst, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
-
         D3D12_CPU_DESCRIPTOR_HANDLE rtv = s->rtvHandles[static_cast<size_t>(s->currentImageIndex)];
         cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-        const D3D12_RESOURCE_DESC bbDesc = dst->GetDesc();
         D3D12_VIEWPORT blitVp{0.0f, 0.0f, static_cast<FLOAT>(bbDesc.Width),
                               static_cast<FLOAT>(bbDesc.Height), 0.0f, 1.0f};
         invalidateGraphicsInputBindings(ctx, false);
@@ -1239,21 +1394,8 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
         transitionTo(ctx, dst, D3D12_RESOURCE_STATE_RENDER_TARGET,
                      D3D12_RESOURCE_STATE_PRESENT);
         cmd->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
-
-        if (srcTex) transitionTextureTo(ctx, srcTex, D3D12_RESOURCE_STATE_COMMON);
     }
-    if (srcTex && srcTex->resource) {
-        D3D12_RESOURCE_DESC srcDesc = srcTex->resource->GetDesc();
-        bool srcWasWritten = ctx->colorTargetsWritten;
-        dbgLogDebug("blitSurface: ctx=%p ctxW=%d src=%p -> backbuf=%ux%u", reinterpret_cast<void*>(ctx),
-                    static_cast<int>(ctx->colorTargetsWritten), reinterpret_cast<void*>(srcTex), w, h);
-        dbgLogDebug("blitSurface: src=%p srcW=%llu srcH=%llu fmt=%d wasWritten=%d -> backbuf=%ux%u",
-                    reinterpret_cast<void*>(srcTex), static_cast<unsigned long long>(srcDesc.Width),
-                    static_cast<unsigned long long>(srcDesc.Height), static_cast<int>(srcTex->dxgiFormat),
-                    static_cast<int>(srcWasWritten), w, h);
-    } else {
-        dbgLogDebug("blitSurface: srcTex=null (pure red clear), no src diagnostic");
-    }
+    transitionTextureTo(ctx, srcTex, D3D12_RESOURCE_STATE_COMMON);
     s->lastBlitIndex = s->currentImageIndex;
     s->blittedThisFrame.store(true, std::memory_order_release);
     return {};
@@ -1395,12 +1537,17 @@ SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket) {
         return result;
     }
     struct CompleteFrame {
+        Dx12Surface& surface;
         FgPresentTicket ticket;
         ~CompleteFrame() {
+            surface.currentImageIndex = -1;
+            surface.frameGenerationTicket = {};
+            surface.blittedThisFrame.store(false, std::memory_order_release);
+            surface.bufferHeld.store(false, std::memory_order_release);
             fgAbortDisplayFrame(ticket);
         }
-    } completion{ticket};
-    if (!s || !s->swapChain) {
+    } completion{*s, ticket};
+    if (!s->swapChain) {
         return result;
     }
     const auto checkPresentInputs = [] {
@@ -1412,10 +1559,9 @@ SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket) {
     if (!s->blittedThisFrame || s->currentImageIndex < 0) {
         return result;
     }
-    const UINT syncInterval = (s->presentMode == 0 && !s->exclusive) ? 0 : 1;
-    const UINT flags = (s->presentMode == 0 && s->allowTearing && !s->exclusive)
-                           ? DXGI_PRESENT_ALLOW_TEARING
-                           : 0;
+    const bool immediate = s->presentMode.load(std::memory_order_relaxed) == 0 && !s->exclusive;
+    const UINT syncInterval = immediate ? 0 : 1;
+    const UINT flags = immediate && s->allowTearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
     const bool fgDeviceAlive = !deviceRemoved();
     if (fgDeviceAlive) {
         fgBeforePresent(ticket);
@@ -1426,8 +1572,19 @@ SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket) {
         }
     }
     if (!checkPresentInputs()) return result;
+    const UINT index = static_cast<UINT>(s->currentImageIndex);
+    const UINT64 submitted = s->surfaceFences[index];
+    if (s->hybrid) {
+        if (auto copied = s->hybrid->submitCopy(index, submitted); !copied) {
+            dbgLogError("%s", copied.error().message.c_str());
+            s->suboptimal = true;
+            result.outcome = MCDR_PRESENT_FAILED;
+            return result;
+        }
+    }
     mcdr_reflex_before_present();
     HRESULT hr = s->swapChain->Present(syncInterval, flags);
+    if (s->hybrid) s->hybrid->signalPresent(index, submitted, result);
     result.dxgiStatus = static_cast<int32_t>(hr);
     result.flags = MCDR_PRESENT_DXGI_STATUS_VALID;
     result.outcome = hr == S_OK ? MCDR_PRESENT_SUCCEEDED :
@@ -1446,10 +1603,6 @@ SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket) {
     } else {
         invalidateFrameGenerationHistory(1);
     }
-    s->currentImageIndex = -1;
-    s->frameGenerationTicket = {};
-    s->blittedThisFrame.store(false, std::memory_order_release);
-    s->bufferHeld.store(false, std::memory_order_release);
     if (hr == DXGI_STATUS_OCCLUDED) {
         dbgLogInfo("presentSurface: OCCLUDED (window fully occluded) -> suboptimal");
         s->suboptimal = true;
@@ -1485,39 +1638,21 @@ mcdr::Result<void> destroySurface(Dx12Surface* s) {
     MCDR_WindowHost* const surfaceHost = static_cast<MCDR_WindowHost*>(s->host);
     const bool preparedWindow = prepareSurfaceWindowForDestroy(s->hwnd, presentChild, surfaceHost);
     if (preparedWindow) dbgLogProgress("destroySurface stage: presentation hidden and parent painted");
+    if (!waitForRenderThreadSubmit()) return mcdr::err("destroySurface", "Render submission did not drain");
     if (s->swapChain && s->exclusive) {
         const HRESULT fsHr = s->swapChain->SetFullscreenState(FALSE, nullptr);
         s->exclusive = false;
         dbgLogInfo("destroySurface: left exclusive fullscreen hr=0x%08X", static_cast<unsigned>(fsHr));
     }
-    if (!waitForRenderThreadSubmit()) return mcdr::err("destroySurface", "Render submission did not drain");
     dbgLogProgress("destroySurface stage: waited render thread");
-    if (auto idle = deviceWaitIdle(); !idle) return std::unexpected<mcdr::Error>(idle.error());
+    if (auto idle = deviceWaitIdle(s); !idle) return std::unexpected<mcdr::Error>(idle.error());
     dbgLogProgress("destroySurface stage: device idle");
     if (mcdr_dlss_invalidate_inputs() != 1) return mcdr::err("destroySurface", "Streamline input invalidation failed");
+    s->hybrid.reset();
     s->backBuffers.clear();
     s->swapChain.Reset();
     if (!fgReleaseProviderWithWait(nullptr)) return mcdr::err("destroySurface", "Frame generation teardown is still active");
     s->host = nullptr;
-    if (!s->surfacePresentFences.empty()) {
-        UINT64 pv = 0;
-        for (UINT64 v : s->surfacePresentFences)
-            if (v > pv) pv = v;
-        if (pv > 0) {
-            DeviceContext& dc = deviceContext();
-            if (dc.queueFence && dc.queueFence->GetCompletedValue() < pv) {
-                HANDLE hEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (hEvt) {
-                    HRESULT hr = dc.queueFence->SetEventOnCompletion(pv, hEvt);
-                    if (SUCCEEDED(hr)) {
-                        WaitForSingleObject(hEvt, 250);
-                    }
-                    CloseHandle(hEvt);
-                }
-            }
-        }
-    }
-    dbgLogProgress("destroySurface stage: fence wait done");
     flushPendingDeletes();
     dbgLogProgress("destroySurface stage: pending deletes flushed");
     if (getActiveSurface() == s) setActiveSurface(nullptr);
@@ -1537,25 +1672,6 @@ mcdr::Result<void> destroySurface(Dx12Surface* s) {
     return {};
 }
 
-void destroySurfaceNoWaitIdle(Dx12Surface* s) {
-    if (!s) return;
-    if (getActiveSurface() == s) setActiveSurface(nullptr);
-    HWND presentChild = s->presentWindow;
-    MCDR_WindowHost* const surfaceHost = static_cast<MCDR_WindowHost*>(s->host);
-    const bool preparedWindow = prepareSurfaceWindowForDestroy(s->hwnd, presentChild, surfaceHost);
-    if (preparedWindow) dbgLogProgress("destroySurface stage: presentation hidden and parent painted");
-    s->presentWindow = nullptr;
-    s->host = nullptr;
-    dbgLogProgress("destroySurface stage: deleting surface");
-    delete s;
-    dbgLogProgress("destroySurface stage: surface deleted");
-    if (surfaceHost != nullptr) {
-        mcdr_host_release(surfaceHost);
-    } else if (presentChild != nullptr) {
-        DestroyWindow(presentChild);
-    }
-}
-
 mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s) {
     DeviceContext& ctx = deviceContext();
     if (!ctx.device || !ctx.queue) {
@@ -1564,8 +1680,10 @@ mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s) {
     if (!s || s->backBuffers.empty()) {
         return mcdr::err("readbackSurfacePixels", "surface has no back buffers");
     }
+    if (!waitForRenderThreadSubmit())
+        return mcdr::err("readbackSurfacePixels", "Pending presents did not drain");
     {
-        auto idleRes = deviceWaitIdle();
+        auto idleRes = deviceWaitIdle(s);
         if (!idleRes) {
             return mcdr::err("readbackSurfacePixels",
                              "deviceWaitIdle failed: " + idleRes.error().message);
@@ -1585,7 +1703,7 @@ mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s) {
                          "no valid back buffer for readback (idx=" + std::to_string(idx) + ")");
     }
     ID3D12Resource* bb = s->backBuffers[static_cast<size_t>(idx)].Get();
-    D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    const auto& bd = s->backBufferDesc;
     UINT w = static_cast<UINT>(bd.Width), h = bd.Height;
     UINT64 rowBytes = static_cast<UINT64>(w) * 4;
     UINT64 pitch = (rowBytes + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1)

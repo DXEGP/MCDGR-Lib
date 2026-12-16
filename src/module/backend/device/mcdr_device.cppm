@@ -132,6 +132,7 @@ struct DeviceContext {
         bool additionalShadingRates = false;
         D3D12_RESOURCE_BINDING_TIER resourceBindingTier = D3D12_RESOURCE_BINDING_TIER_1;
         bool enhancedBarriers = false;
+        bool gpuUploadHeap = false;
         bool barycentricsSupported = false;
         bool queried = false;
 
@@ -139,6 +140,10 @@ struct DeviceContext {
         std::string dxcPath;
         std::string dxcProfile;
         std::string dxcNote;
+
+        constexpr D3D12_HEAP_TYPE terrainUploadHeap() const noexcept {
+            return gpuUploadHeap ? D3D12_HEAP_TYPE_GPU_UPLOAD : D3D12_HEAP_TYPE_UPLOAD;
+        }
 
         constexpr bool meshShadersSupported() const {
             return meshShaderTier >= D3D12_MESH_SHADER_TIER_1;
@@ -223,6 +228,21 @@ struct DeviceContext {
     UINT64 taaAppliedFrames = 0;
 };
 
+struct TextureLayout {
+    D3D12_RESOURCE_FLAGS flags{};
+    uint32_t subresources = 0;
+    uint16_t mips = 0;
+    uint16_t layers = 0;
+    uint8_t planes = 0;
+    bool singleSample2D = false;
+};
+
+mcdr::Result<TextureLayout> describeTexture(const D3D12_RESOURCE_DESC& desc);
+
+constexpr bool isUploadHeap(D3D12_HEAP_TYPE heap) noexcept {
+    return heap == D3D12_HEAP_TYPE_UPLOAD || heap == D3D12_HEAP_TYPE_GPU_UPLOAD;
+}
+
 struct Dx12Object {
     Dx12Object();
     Dx12Object(const Dx12Object&) = delete;
@@ -236,6 +256,8 @@ struct Dx12Object {
     TerrainDescriptor terrainRawSrv;
     Dx12Object* releaseNext = nullptr;
     uint64_t bufferCapacity = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS bufferAddress = 0;
+    D3D12_RESOURCE_FLAGS bufferFlags{};
     Kind kind = Kind::Buffer;
     std::atomic<uint32_t> recordingReferences{0};
     std::atomic<bool> closeRequested{false};
@@ -259,7 +281,7 @@ struct Dx12Object {
     std::shared_ptr<void> sourceTextureLease;
     D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
     bool hasSrvDesc = false;
-    uint32_t texturePlanes = 0;
+    TextureLayout textureLayout;
     ComPtr<ID3D12RootSignature> computeRootSignature;
     ComPtr<ID3D12PipelineState> computePipelineState;
 };
@@ -438,6 +460,8 @@ struct DisplayHistoryPublication {
 };
 
 struct SurfacePresentResult {
+    UINT64 presentQueueFenceValue = 0;
+    uint32_t retirementState = MCDR_PRESENT_RETIREMENT_NOT_REQUIRED;
     uint32_t outcome = MCDR_PRESENT_NOT_CALLED;
     int32_t dxgiStatus = 0;
     uint32_t flags = 0;
@@ -456,6 +480,8 @@ struct RecordingReferences {
     std::vector<Resource*> slots;
     size_t count = 0;
 };
+
+enum class AttachmentExit { Common, Preserve };
 
 struct CommandContext {
     CommandContext() = default;
@@ -517,6 +543,7 @@ struct CommandContext {
     uint64_t occlusionEpoch = 0;
     std::vector<GraphicsResourceRange> graphicsInputRanges;
     std::vector<GraphicsResourceRange> activeAttachmentRanges;
+    AttachmentExit attachmentExit = AttachmentExit::Common;
     std::vector<GraphicsResourceRange> graphicsBindingReadScratch;
     std::vector<GraphicsResourceRange> graphicsBindingReadCache;
     bool graphicsBindingReadCacheValid = false;
@@ -657,6 +684,41 @@ mcdr::Result<void> copyBufferBatch(void* context, const void* regions, int32_t c
 void transitionTextureTo(CommandContext* ctx, Dx12Object* tex, D3D12_RESOURCE_STATES to);
 
 void transitionBufferTo(CommandContext* ctx, Dx12Object* buf, D3D12_RESOURCE_STATES to);
+
+struct ResourceTransition {
+    ID3D12Resource* resource;
+    uint32_t first;
+    uint32_t count;
+    uint32_t totalSubresources;
+    uint32_t initialState;
+    uint32_t targetState;
+};
+
+// Keep the batch inside a single command boundary. State tracking advances when a barrier is appended.
+class TransitionBatch {
+public:
+    explicit TransitionBatch(CommandContext& context) : context(context) {}
+    TransitionBatch(const TransitionBatch&) = delete;
+    TransitionBatch& operator=(const TransitionBatch&) = delete;
+    ~TransitionBatch() { flush(); }
+
+    mcdr::Result<void> transition(const ResourceTransition& range);
+    void orderUav(ID3D12Resource* resource);
+    void flush();
+
+private:
+    friend void transitionTo(CommandContext*, ID3D12Resource*, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES);
+    friend mcdr::Result<void> endCommandList(CommandContext*);
+    friend mcdr::Result<void> adoptResourceRangeState(void*, void*, uint32_t, uint32_t, uint32_t, uint32_t);
+    static mcdr::Result<void> apply(CommandContext* context, ResourceTransition range, TransitionBatch* recording);
+    void append(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES before,
+                D3D12_RESOURCE_STATES after);
+    void transitionWhole(ID3D12Resource* resource, uint32_t total, D3D12_RESOURCE_STATES initial,
+                         D3D12_RESOURCE_STATES target);
+    CommandContext& context;
+    std::array<D3D12_RESOURCE_BARRIER, 64> barriers;
+    UINT count = 0;
+};
 
 void transitionTo(CommandContext* ctx, ID3D12Resource* res, D3D12_RESOURCE_STATES fromInitial,
                   D3D12_RESOURCE_STATES to);
@@ -968,8 +1030,7 @@ void attachDisplayPresentIdentity(void* context, const mcdr_frame_identity& iden
 void queueDisplayPresentReceipt(const FgPresentTicket& ticket, uint32_t submissionState);
 void failDisplayPresentSubmission(void* context);
 void cancelDisplayPresentReceipt(void* context);
-void completeDisplayPresentReceipt(const FgPresentTicket& ticket, SurfacePresentResult result,
-                                   uint64_t presentQueueFenceValue, uint32_t retirementState);
+void completeDisplayPresentReceipt(const FgPresentTicket& ticket, const SurfacePresentResult& result);
 int fgAttachWorldFrame(void* context, const mcdr_vanilla_frame_input& frame);
 int fgMarkGuiReady(void* context, const mcdr_frame_identity& identity);
 bool fgDisplayFrameQueued(void* context);
@@ -1012,7 +1073,7 @@ void fgSetUiTexture(void* object);
 void fgSetUiComposition(int32_t enabled);
 int32_t fgUiCompositionReady(void);
 
-bool fgChainRebuildPending(void);
+bool fgChainRebuildPending(const Dx12Surface& surface);
 void fgNoteChainRebuildDone(int32_t ownerAfterRebuild, int32_t ok, const char* reason);
 
 bool fgAbortWrapAfterFailure(const char* reason);
@@ -1030,7 +1091,6 @@ bool xessFgRuntimeAvailable();
 bool fsrFgRuntimeAvailable();
 
 int32_t fgPickedBackend(void);
-bool fgWantsAppNativeChain(void);
 
 mcdr::Result<void> setPipeline(CommandContext* ctx, Dx12Pipeline* pipeline, bool hasDepth);
 mcdr::Result<void> setScissor(CommandContext* ctx, int x, int y, int w, int h);
@@ -1074,8 +1134,11 @@ mcdr::Result<void> drawMeshlets(CommandContext* ctx, Dx12Object* vertexBuffer, l
 
 constexpr UINT kSurfaceBufferCount = 3;
 
+struct HybridPresentation;
+
 struct Dx12Surface {
     Dx12Surface() = default;
+    ~Dx12Surface();
     Dx12Surface(const Dx12Surface&) = delete;
     Dx12Surface& operator=(const Dx12Surface&) = delete;
     Dx12Surface(Dx12Surface&&) = delete;
@@ -1090,12 +1153,13 @@ struct Dx12Surface {
     UINT height = 1;
     DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
     DXGI_FORMAT swapChainFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-    int presentMode = 2;
+    D3D12_RESOURCE_DESC backBufferDesc{};
+    std::atomic<int> presentMode{2};
     int currentImageIndex = -1;
     int lastBlitIndex = -1;
     std::atomic<bool> blittedThisFrame{false};
     std::atomic<bool> bufferHeld{false};
-    bool suboptimal = false;
+    std::atomic<bool> suboptimal{false};
     bool exclusive = false;
     bool hdrActive = false;
     float hdrSdrWhiteScale = 1.0f;
@@ -1107,8 +1171,8 @@ struct Dx12Surface {
     ComPtr<IDCompositionVisual> dcompVisual;
     std::vector<ComPtr<ID3D12Resource>> backBuffers;
     std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> rtvHandles;
-    std::vector<UINT64> surfaceFences;
-    std::vector<UINT64> surfacePresentFences;
+    std::array<UINT64, kSurfaceBufferCount> surfaceFences{};
+    std::unique_ptr<HybridPresentation> hybrid;
     FgPresentTicket frameGenerationTicket;
 };
 
@@ -1139,7 +1203,7 @@ mcdr::Result<void> sharpenTextureToTexture(CommandContext* ctx, Dx12Object* src,
 mcdr::Result<D3D12_CPU_DESCRIPTOR_HANDLE> acquireTextureRtv(CommandContext* ctx, Dx12Object* tex);
 SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket = {});
 mcdr::Result<void> destroySurface(Dx12Surface* s);
-void destroySurfaceNoWaitIdle(Dx12Surface* s);
+mcdr::Result<void> waitForPresentationIdle(Dx12Surface* s);
 mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s);
 uintptr_t getBackBufferHandle(Dx12Surface* s);
 uintptr_t getActiveColorTextureHandle(CommandContext* ctx);
@@ -1147,7 +1211,7 @@ void dbgReadbackTexturePixels(Dx12Object* tex, const char* tag);
 void dbgDumpPixelsToFile(const uint8_t* rgba, UINT w, UINT h, UINT64 pitch, const char* tag);
 void dbgReadbackBufferBytes(Dx12Object* buf, long long offset, int len, const char* tag);
 
-mcdr::Result<void> deviceWaitIdle();
+mcdr::Result<void> deviceWaitIdle(Dx12Surface* surface = nullptr);
 
 std::string enumerateAdaptersJson();
 
@@ -1155,6 +1219,7 @@ std::string adapterInfoJson();
 }
 
 namespace d3d12_mc {
+mcdr::Result<void> waitForQueueFenceValue(ID3D12Fence* fence, UINT64 value, UINT64 timeoutNs);
 void installCrashHandlerOnce();
 void dumpPendingDeleteCrashContext();
 void dumpDeviceMessages();

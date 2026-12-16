@@ -33,7 +33,7 @@ int32_t bindErr(const mcdr::Result<void>& r, std::string& err) {
 
 int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FORMAT fbFmt,
                           D3D12_RESOURCE_STATES fromState, D3D12_RESOURCE_STATES finalState,
-                          int32_t* out, std::string& err) {
+                          int32_t* out, std::string& err, Dx12Surface* surface = nullptr) {
     DeviceContext& ctx = deviceContext();
     if (!ctx.device || !ctx.queue || !res) {
         err = "device not initialized";
@@ -43,7 +43,7 @@ int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FO
         err = "bad dimensions";
         return 0;
     }
-    if (const auto r = deviceWaitIdle(); !bindErr(r, err)) {
+    if (const auto r = deviceWaitIdle(surface); !bindErr(r, err)) {
         return 0;
     }
 
@@ -232,7 +232,7 @@ void MCDR_CALL mcdr_dx12PresentSurface(mcdr_surface* surface) {
     auto ticket = surface ? surface->frameGenerationTicket : FgPresentTicket{};
     if (ticket.serial == 0) ticket = fgCurrentDisplayFrameTicket();
     const auto result = presentSurface(surface, ticket);
-    completeDisplayPresentReceipt(ticket, result, 0, MCDR_PRESENT_RETIREMENT_NOT_REQUIRED);
+    completeDisplayPresentReceipt(ticket, result);
     retirePresentedFrame();
 }
 
@@ -363,6 +363,8 @@ int32_t MCDR_CALL mcdr_dx12ReadbackSurfacePixels(mcdr_surface* surface, int32_t*
                                                                          ? "device not initialized"
                                                                          : "surface has no back buffers");
     }
+    if (!waitForRenderThreadSubmit())
+        return mcdr::abi::failWith("mcdr_dx12ReadbackSurfacePixels", "Pending presents did not drain");
     int idx = s->currentImageIndex;
     if (idx < 0 || idx >= static_cast<int>(s->backBuffers.size())) {
         if (s->lastBlitIndex >= 0 && s->lastBlitIndex < static_cast<int>(s->backBuffers.size())) {
@@ -376,13 +378,13 @@ int32_t MCDR_CALL mcdr_dx12ReadbackSurfacePixels(mcdr_surface* surface, int32_t*
                                    "no valid back buffer (idx=" + std::to_string(idx) + ")");
     }
     ID3D12Resource* bb = s->backBuffers[static_cast<size_t>(idx)].Get();
-    const D3D12_RESOURCE_DESC bd = bb->GetDesc();
+    const auto& bd = s->backBufferDesc;
     const UINT w = static_cast<UINT>(bd.Width);
     const UINT h = bd.Height;
     dbgLogDebug("readback surf=0x%p idx=%d w=%u h=%u", static_cast<void*>(s), idx, w, h);
     std::string err;
     if (!readbackSamples36(bb, w, h, 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_PRESENT,
-                           D3D12_RESOURCE_STATE_PRESENT, out, err)) {
+                           D3D12_RESOURCE_STATE_PRESENT, out, err, s)) {
         return mcdr::abi::failWith("mcdr_dx12ReadbackSurfacePixels", err);
     }
     dbgLogInfo("readback %ux%u center=(%d,%d)=(%d,%d,%d,%d) corners=%d black=%d", w,

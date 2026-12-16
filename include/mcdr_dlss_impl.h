@@ -45,6 +45,7 @@ int32_t mcdr_dlss_fg_presented(void);
 
 int32_t mcdr_dlss_output_state(void);
 
+void mcdr_reflex_bind_device(void* interposer);
 void mcdr_reflex_set_mode(int32_t mode);
 int32_t mcdr_reflex_available(void);
 

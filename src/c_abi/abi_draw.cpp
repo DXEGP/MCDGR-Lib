@@ -67,10 +67,6 @@ int32_t recordRasterInputs(const char* operation, mcdr_command_ctx* context, boo
     RasterInputScope inputs(context);
     if (inputs.begin(indexed, indirectCommands) < 0)
         return mcdr::abi::failWith(operation, vanilla::lastFailureText());
-    if (const auto ready = inputs.beforeDraw(); !ready) {
-        inputs.fail();
-        return mcdr::abi::failWith(operation, ready.error().message);
-    }
     if (const auto result = record(); !result) {
         inputs.fail();
         return mcdr::abi::failWith(operation, result.error().message);
@@ -144,6 +140,12 @@ int32_t replayPassCommand(mcdr_command_ctx* ctx, uint32_t opcode,
             if (indexed < 0 || indexed > 1 || count <= 0) break;
             const auto draw = indexed == 1 ? mcdr_dx12DrawIndexedIndirect : mcdr_dx12DrawIndirect;
             return draw(ctx, readPassValue<mcdr_object*>(payload), readPassValue<int64_t>(payload, 8), count);
+        }
+        case MCDR_PASS_TERRAIN_LAYER_V1: {
+            if (bytes != sizeof(uint64_t)) break;
+            auto* layer = readPassValue<void*>(payload);
+            if (!layer) break;
+            return mcdr_dx12DrawTerrainWorkGraphLayer(ctx, layer);
         }
         case MCDR_PASS_MULTI_DRAW_V1: {
             constexpr uint32_t prefixBytes = 12;
@@ -421,10 +423,11 @@ int32_t MCDR_CALL mcdr_dx12MultiDrawBound(
                 inputs.fail();
                 return mcdr::abi::failWith(operation, result.error().message);
             }
-        }
-        if (const auto ready = inputs.beforeDraw(); !ready) {
-            inputs.fail();
-            return mcdr::abi::failWith(operation, ready.error().message);
+            // Overrides can narrow a buffer state after beginRasterInputPass froze the read union.
+            if (const auto ready = inputs.beforeDraw(); !ready) {
+                inputs.fail();
+                return mcdr::abi::failWith(operation, ready.error().message);
+            }
         }
         const int32_t* draw = drawParameters + drawIndex * 3;
         const auto result = indexed != 0
