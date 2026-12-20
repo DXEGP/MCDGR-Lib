@@ -1,12 +1,12 @@
 [submodule "external/nrd"]
 	path = external/nrd
-	url = https://github.com/NVIDIA-RTX/NRD.git
+	url = https://github.com/NTS-Official/NRD.git
 [submodule "external/xess"]
 	path = external/xess
 	url = https://github.com/intel/xess.git
 [submodule "external/dlss"]
 	path = external/dlss
-	url = https://github.com/NVIDIA/DLSS.git
+	url = https://github.com/NTS-Official/DLSS.git
 [submodule "external/fidelityfx"]
 	path = external/fidelityfx
 	url = https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git
