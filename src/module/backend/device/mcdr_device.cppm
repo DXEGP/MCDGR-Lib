@@ -115,6 +115,7 @@ struct DeviceContext {
 
     UINT srvInc = 0, rtvInc = 0, dsvInc = 0, samplerInc = 0;
     UINT drawInc = 0;
+    UINT postprocessSamplerIndex = UINT_MAX;
 
     std::string adapterName;
     ComPtr<IDXGIAdapter> adapter;
@@ -309,6 +310,8 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
                                      const std::string& profile, std::vector<uint8_t>& outDxil);
 mcdr::Result<void> compileHlslResource(const wchar_t* shader, const std::string& entry,
                                      const std::string& profile, std::vector<uint8_t>& outDxil);
+mcdr::Result<void> compileBindlessHlslResource(const wchar_t* shader, const std::string& entry,
+                                               const std::string& profile, std::vector<uint8_t>& outDxil);
 
 mcdr::Result<void*> createComputePipeline(const void* dxil, int32_t dxilSize);
 
@@ -432,6 +435,13 @@ struct DrawSrvTable {
     std::array<DrawSrvKey, maxViews> views;
 };
 
+struct GpuMaterialRecord {
+    std::array<std::array<UINT, 4>, 16> srvIndices{};
+    std::array<std::array<UINT, 4>, 16> samplerIndices{};
+    std::array<UINT, 4> metadata{};
+};
+static_assert(sizeof(GpuMaterialRecord) == 528);
+
 struct RtvDsvKey {
     ID3D12Resource* resource;
     UINT mip;
@@ -478,7 +488,22 @@ struct DisplayPresentResult {
 template <class Resource>
 struct RecordingReferences {
     std::vector<Resource*> slots;
-    size_t count = 0;
+    std::vector<size_t> occupied;
+};
+
+struct GpuTimingSlot {
+    uint64_t generation = 0;
+    uint64_t sequence = 0;
+    uint32_t recorded = 0;
+    bool display = false;
+};
+
+struct GpuListTiming {
+    ComPtr<ID3D12QueryHeap> heap;
+    ComPtr<ID3D12Resource> readback;
+    const uint64_t* mapped = nullptr;
+    std::array<GpuTimingSlot, 3> slots{};
+    bool unavailable = false;
 };
 
 enum class AttachmentExit { Common, Preserve };
@@ -501,6 +526,7 @@ struct CommandContext {
     UINT currentListSlot = 0;
     UINT resetAllocatorSlot = UINT_MAX;
     UINT64 slotFence[3] = {0, 0, 0};
+    GpuListTiming gpuTiming;
     std::atomic<bool> submissionFailed{false};
     std::atomic<bool> recordingFailed{false};
     std::vector<std::shared_ptr<void>> recordingLeases[3];
@@ -558,13 +584,22 @@ struct CommandContext {
     ID3D12RootSignature* graphicsBindingRoot = nullptr;
     D3D12_GPU_DESCRIPTOR_HANDLE graphicsBindingTable{};
     uint64_t graphicsBindingTableEpoch = 0;
-    D3D12_GPU_VIRTUAL_ADDRESS graphicsSrvIndices = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS graphicsMaterialTable = 0;
+    UINT graphicsMaterialIndex = 0;
+    bool graphicsMaterialValid = false;
     struct GraphicsIndexPage {
         ComPtr<ID3D12Resource> resource;
         std::byte* mapped = nullptr;
     };
     std::vector<GraphicsIndexPage> graphicsIndexPages[3];
     UINT nextGraphicsIndexBlock = 0;
+    struct GraphicsMaterialPage {
+        ComPtr<ID3D12Resource> resource;
+        std::byte* mapped = nullptr;
+    };
+    std::vector<GraphicsMaterialPage> graphicsMaterialPages[3];
+    UINT nextGraphicsMaterialEntry = 120;
+    bool samplerDescriptorHeapBound = false;
     std::vector<UINT> graphicsCbvPages[3];
     UINT nextGraphicsCbvOffset = 0;
     uint64_t drawHeapEpoch = 0;
@@ -631,6 +666,9 @@ int validateCommandContextControl(void* context) noexcept;
 mcdr::Result<void> beginCommandList(CommandContext* ctx);
 mcdr::Result<void> beginCommandListWithWait(CommandContext* ctx, UINT64 waitForValue);
 mcdr::Result<void> endCommandList(CommandContext* ctx);
+void setGpuTimingEnabled(bool enabled);
+void markGpuTiming(CommandContext* context, int32_t stage);
+uint64_t readGpuTimingNs(int32_t stage);
 uint64_t terrainOcclusionEpoch(CommandContext* context) noexcept;
 void invalidateTerrainOcclusion(CommandContext* context, ID3D12Resource* resource) noexcept;
 void recordDepthAttachmentDraw(CommandContext* context) noexcept;
@@ -643,6 +681,11 @@ enum class TerrainRawAccess { Read, ReadWrite };
 mcdr::Result<TerrainDescriptor> acquireTerrainRawDescriptor(void* resource, uint64_t offset,
                                                             uint64_t bytes, TerrainRawAccess access);
 mcdr::Result<void> bindTerrainDescriptorHeap(void* context);
+mcdr::Result<void> bindOrdinaryDescriptorHeaps(CommandContext* context);
+mcdr::Result<UINT> persistentPostprocessSrv(
+    Dx12Object* owner, ID3D12Resource* resource, DXGI_FORMAT format);
+void releasePersistentPostprocessSrv(ID3D12Resource* resource);
+mcdr::Result<UINT> persistentPostprocessSampler();
 uint64_t terrainDescriptorWriteCount() noexcept;
 mcdr::Result<UINT64> submitCommandList(CommandContext* ctx);
 int submitCommandListV1(CommandContext* ctx, uint64_t* submittedFence);
@@ -1047,6 +1090,7 @@ int evaluatePreparedReconstruction(void* context, const void* frameCopy,
                                    const void* preparedCopy, const void* requestCopy);
 void invalidateFrameGenerationHistory(uint32_t reason);
 void invalidatePreparedReconstructionHistory();
+void invalidateUpscalerHistory();
 int32_t fgPresented(void);
 void fgOnResize(int32_t displayWidth, int32_t displayHeight);
 void fgNoteBackendFrame(uint64_t backendFrameId);

@@ -5,6 +5,7 @@ module;
 #include "mcdr_smaa_luts.h"
 #include <cwchar>
 #include <initializer_list>
+#include <span>
 
 module mcdr.d3d12.device;
 
@@ -12,6 +13,31 @@ import mcdr.error;
 
 namespace d3d12_mc {
 namespace {
+
+mcdr::Result<ComPtr<ID3D12RootSignature>> createBindlessPostprocessRootSignature(
+    std::span<const D3D12_ROOT_PARAMETER1> parameters) {
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC description{};
+    description.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    description.Desc_1_1 = {
+        static_cast<UINT>(parameters.size()), const_cast<D3D12_ROOT_PARAMETER1*>(parameters.data()), 0, nullptr,
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT |
+        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+        D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED};
+    ComPtr<ID3DBlob> blob, errors;
+    const HRESULT hr = D3D12SerializeVersionedRootSignature(&description, &blob, &errors);
+    if (FAILED(hr)) {
+        return mcdr::err("createBindlessPostprocessRootSignature",
+                         errors ? static_cast<const char*>(errors->GetBufferPointer())
+                                : formatBackendResult(hr));
+    }
+    ComPtr<ID3D12RootSignature> root;
+    if (const HRESULT create = deviceContext().device->CreateRootSignature(
+            0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root));
+        FAILED(create)) {
+        return mcdr::err("createBindlessPostprocessRootSignature", formatBackendResult(create));
+    }
+    return root;
+}
 
 }
 
@@ -21,71 +47,19 @@ mcdr::Result<void> initBlitPipeline() {
 
     auto bp = std::make_unique<BlitPipeline>();
 
-    ComPtr<ID3D12RootSignature> rootSig;
-    {
-        D3D12_DESCRIPTOR_RANGE srvRange{};
-        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srvRange.NumDescriptors = 1;
-        srvRange.BaseShaderRegister = 0;
-        srvRange.RegisterSpace = 0;
-        srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-
-        D3D12_DESCRIPTOR_RANGE ranges[] = {srvRange};
-
-        D3D12_ROOT_DESCRIPTOR_TABLE table{};
-        table.NumDescriptorRanges = 1;
-        table.pDescriptorRanges = ranges;
-
-        D3D12_ROOT_PARAMETER param{};
-        param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        param.DescriptorTable = table;
-        param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-        D3D12_ROOT_PARAMETER hdrParam{};
-        hdrParam.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        hdrParam.Constants.ShaderRegister = 0;
-        hdrParam.Constants.RegisterSpace = 0;
-        hdrParam.Constants.Num32BitValues = 4;
-        hdrParam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-        D3D12_ROOT_PARAMETER params[2] = {param, hdrParam};
-
-        D3D12_STATIC_SAMPLER_DESC staticSam{};
-        staticSam.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        staticSam.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        staticSam.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        staticSam.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        staticSam.MipLODBias = 0.0f;
-        staticSam.MaxAnisotropy = 1;
-        staticSam.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-        staticSam.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
-        staticSam.MinLOD = 0.0f;
-        staticSam.MaxLOD = D3D12_FLOAT32_MAX;
-        staticSam.ShaderRegister = 0;
-        staticSam.RegisterSpace = 0;
-        staticSam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-        rsDesc.NumParameters = 2;
-        rsDesc.pParameters = params;
-        rsDesc.NumStaticSamplers = 1;
-        rsDesc.pStaticSamplers = &staticSam;
-        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-
-        ComPtr<ID3DBlob> rsBlob, rsErr;
-        HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rsBlob, &rsErr);
-        if (FAILED(hr)) {
-            return mcdr::err("initBlitPipeline",
-                             "initBlitPipeline: SerializeRootSignature hr=0x" + formatBackendResult(hr));
-        }
-        hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(),
-                                                         rsBlob->GetBufferSize(),
-                                                         IID_PPV_ARGS(&rootSig));
-        if (FAILED(hr)) {
-            return mcdr::err("initBlitPipeline",
-                             "initBlitPipeline: CreateRootSignature hr=0x" + formatBackendResult(hr));
-        }
-    }
+    D3D12_ROOT_PARAMETER1 rootParameters[3]{};
+    rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParameters[0].Descriptor = {0, 2, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+    rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParameters[1].Constants = {1, 2, 1};
+    rootParameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParameters[2].Constants = {0, 0, 4};
+    rootParameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    auto rootResult = createBindlessPostprocessRootSignature(rootParameters);
+    if (!rootResult) return mcdr::err("initBlitPipeline", rootResult.error().message);
+    ComPtr<ID3D12RootSignature> rootSig = *rootResult;
 
     const std::string smProfile = graphicsShaderModelProfile();
     if (smProfile.empty()) {
@@ -97,7 +71,7 @@ mcdr::Result<void> initBlitPipeline() {
     if (!vsDxc) {
         return mcdr::err("initBlitPipeline", "blit_vs (DXC): " + firstLine(vsDxc.error().message));
     }
-    auto psDxc = compileHlslResource(L"BLIT_PS", "main", "ps_" + smProfile, psDxil);
+    auto psDxc = compileBindlessHlslResource(L"BLIT_PS", "main", "ps_" + smProfile, psDxil);
     if (!psDxc) {
         return mcdr::err("initBlitPipeline", "blit_ps (DXC): " + firstLine(psDxc.error().message));
     }
@@ -111,7 +85,7 @@ mcdr::Result<void> initBlitPipeline() {
 
     std::vector<uint8_t> hdrPsDxil;
 
-    auto hdrDxc = compileHlslResource(L"BLIT_HDR_PS", "main", "ps_" + smProfile, hdrPsDxil);
+    auto hdrDxc = compileBindlessHlslResource(L"BLIT_HDR_PS", "main", "ps_" + smProfile, hdrPsDxil);
     if (!hdrDxc) {
         return mcdr::err("initBlitPipeline", "blit HDR PS (DXC): " + firstLine(hdrDxc.error().message));
     }
@@ -308,65 +282,19 @@ mcdr::Result<void> initSharpenPipeline() {
     }
 
     auto sp = std::make_unique<SharpenPipeline>();
-    ComPtr<ID3D12RootSignature> rootSig;
-    {
-        D3D12_DESCRIPTOR_RANGE srvRange{};
-        srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srvRange.NumDescriptors = 1;
-        srvRange.BaseShaderRegister = 0;
-        srvRange.RegisterSpace = 0;
-        srvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-
-        D3D12_ROOT_DESCRIPTOR_TABLE table{};
-        table.NumDescriptorRanges = 1;
-        table.pDescriptorRanges = &srvRange;
-
-        D3D12_ROOT_PARAMETER params[2] = {};
-        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[0].DescriptorTable = table;
-        params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[1].Constants.ShaderRegister = 1;
-        params[1].Constants.RegisterSpace = 0;
-        params[1].Constants.Num32BitValues = 4;
-        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-        D3D12_STATIC_SAMPLER_DESC staticSam{};
-        staticSam.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        staticSam.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        staticSam.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        staticSam.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        staticSam.MipLODBias = 0.0f;
-        staticSam.MaxAnisotropy = 1;
-        staticSam.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-        staticSam.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
-        staticSam.MinLOD = 0.0f;
-        staticSam.MaxLOD = D3D12_FLOAT32_MAX;
-        staticSam.ShaderRegister = 0;
-        staticSam.RegisterSpace = 0;
-        staticSam.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-        rsDesc.NumParameters = 2;
-        rsDesc.pParameters = params;
-        rsDesc.NumStaticSamplers = 1;
-        rsDesc.pStaticSamplers = &staticSam;
-        rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-
-        ComPtr<ID3DBlob> rsBlob, rsErr;
-        HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rsBlob, &rsErr);
-        if (FAILED(hr)) {
-            return mcdr::err("initSharpenPipeline",
-                             "initSharpenPipeline: SerializeRootSignature hr=0x" + formatBackendResult(hr));
-        }
-        hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(),
-                                                         rsBlob->GetBufferSize(),
-                                                         IID_PPV_ARGS(&rootSig));
-        if (FAILED(hr)) {
-            return mcdr::err("initSharpenPipeline",
-                             "initSharpenPipeline: CreateRootSignature hr=0x" + formatBackendResult(hr));
-        }
-    }
+    D3D12_ROOT_PARAMETER1 rootParameters[3]{};
+    rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParameters[0].Descriptor = {0, 2, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+    rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParameters[1].Constants = {1, 2, 1};
+    rootParameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParameters[2].Constants = {1, 0, 4};
+    rootParameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    auto rootResult = createBindlessPostprocessRootSignature(rootParameters);
+    if (!rootResult) return mcdr::err("initSharpenPipeline", rootResult.error().message);
+    ComPtr<ID3D12RootSignature> rootSig = *rootResult;
 
     const std::string smProfile = graphicsShaderModelProfile();
     if (smProfile.empty()) {
@@ -378,7 +306,7 @@ mcdr::Result<void> initSharpenPipeline() {
     if (!vsDxc) {
         return mcdr::err("initSharpenPipeline", "sharpen_vs (DXC): " + firstLine(vsDxc.error().message));
     }
-    auto psDxc = compileHlslResource(L"SHARPEN_PS", "main", "ps_" + smProfile, psDxil);
+    auto psDxc = compileBindlessHlslResource(L"SHARPEN_PS", "main", "ps_" + smProfile, psDxil);
     if (!psDxc) {
         return mcdr::err("initSharpenPipeline", "sharpen_ps (DXC): " + firstLine(psDxc.error().message));
     }
@@ -468,32 +396,77 @@ namespace {
 struct PostprocessTextureInput {
     ID3D12Resource* resource;
     DXGI_FORMAT format;
-    UINT rootParameter;
+    Dx12Object* owner = nullptr;
 };
 
+constexpr UINT kPostprocessMaterialTextureLimit = 64;
+constexpr UINT kPostprocessMaterialRecordsPerPage = 120;
+constexpr UINT kPostprocessMaterialPageBytes = kPostprocessMaterialRecordsPerPage * sizeof(GpuMaterialRecord);
+
+mcdr::Result<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, UINT>> uploadPostprocessMaterial(
+    CommandContext* context, const GpuMaterialRecord& material) {
+    auto& pages = context->graphicsMaterialPages[context->currentListSlot];
+    if (context->nextGraphicsMaterialEntry >= kPostprocessMaterialRecordsPerPage || pages.empty()) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC description{};
+        description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        description.Width = kPostprocessMaterialPageBytes;
+        description.Height = 1;
+        description.DepthOrArraySize = 1;
+        description.MipLevels = 1;
+        description.SampleDesc.Count = 1;
+        description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        CommandContext::GraphicsMaterialPage page;
+        const HRESULT status = frame_calls::createCommittedResource(
+            deviceContext().device, &heap, D3D12_HEAP_FLAG_NONE, &description,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&page.resource));
+        if (FAILED(status)) return mcdr::err("uploadPostprocessMaterial", formatBackendResult(status));
+        constexpr D3D12_RANGE readRange{};
+        void* mapped = nullptr;
+        const HRESULT mapStatus = page.resource->Map(0, &readRange, &mapped);
+        if (FAILED(mapStatus)) return mcdr::err("uploadPostprocessMaterial", formatBackendResult(mapStatus));
+        page.mapped = static_cast<std::byte*>(mapped);
+        pages.push_back(std::move(page));
+        context->nextGraphicsMaterialEntry = 0;
+    }
+    auto& page = pages.back();
+    const UINT index = context->nextGraphicsMaterialEntry++;
+    std::memcpy(page.mapped + static_cast<size_t>(index) * sizeof(GpuMaterialRecord), &material,
+                sizeof(GpuMaterialRecord));
+    return std::pair{page.resource->GetGPUVirtualAddress(), index};
+}
+
 mcdr::Result<void> bindPostprocessTextures(CommandContext* context, ID3D12GraphicsCommandList* commandList,
-                                           std::initializer_list<PostprocessTextureInput> inputs) {
+                                           std::initializer_list<PostprocessTextureInput> inputs,
+                                           UINT materialRootParameter, UINT materialIndexRootParameter) {
     for (const auto& input : inputs) {
         if (!input.resource)
             return
                 mcdr::err("bindPostprocessTextures", "Postprocess texture is unavailable");
     }
-    auto allocated = allocateDrawDescriptors(context, static_cast<UINT>(inputs.size()));
-    if (!allocated) return std::unexpected(allocated.error());
-    restoreDrawHeap(context);
-    auto cpu = allocated->cpu;
-    auto gpu = allocated->gpu;
-    for (const auto& input : inputs) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC description{};
-        description.Format = input.format;
-        description.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        description.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        description.Texture2D.MipLevels = 1;
-        deviceContext().device->CreateShaderResourceView(input.resource, &description, cpu);
-        commandList->SetGraphicsRootDescriptorTable(input.rootParameter, gpu);
-        cpu.ptr += deviceContext().drawInc;
-        gpu.ptr += deviceContext().drawInc;
+    if (auto bound = bindOrdinaryDescriptorHeaps(context); !bound) {
+        return std::unexpected(bound.error());
     }
+    auto sampler = persistentPostprocessSampler();
+    if (!sampler) return std::unexpected(sampler.error());
+    GpuMaterialRecord material{};
+    UINT index = 0;
+    for (const auto& input : inputs) {
+        auto descriptor = persistentPostprocessSrv(input.owner, input.resource, input.format);
+        if (!descriptor) return std::unexpected(descriptor.error());
+        if (index >= kPostprocessMaterialTextureLimit) {
+            return mcdr::err("bindPostprocessTextures", "Too many postprocess textures");
+        }
+        material.srvIndices[index / 4][index % 4] = *descriptor;
+        material.samplerIndices[index / 4][index % 4] = *sampler;
+        if (input.owner) retainObjectForRecording(context, input.owner);
+        ++index;
+    }
+    auto uploaded = uploadPostprocessMaterial(context, material);
+    if (!uploaded) return std::unexpected(uploaded.error());
+    commandList->SetGraphicsRootConstantBufferView(materialRootParameter, uploaded->first);
+    commandList->SetGraphicsRoot32BitConstants(materialIndexRootParameter, 1, &uploaded->second, 0);
     return {};
 }
 
@@ -516,7 +489,7 @@ mcdr::Result<void> blitBindSourceTexture(CommandContext* ctx, Dx12Object* srcTex
             break;
         default: break;
     }
-    return bindPostprocessTextures(ctx, cmd, {{srcTex->resource.Get(), viewFmt, 0}});
+    return bindPostprocessTextures(ctx, cmd, {{srcTex->resource.Get(), viewFmt, srcTex}}, 0, 1);
 }
 
 namespace {
@@ -559,6 +532,8 @@ mcdr::Result<void> smaaEnsureTargets(UINT64 w, UINT64 h) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
+    releasePersistentPostprocessSrv(deviceContext().smaaEdges.Get());
+    releasePersistentPostprocessSrv(deviceContext().smaaWeights.Get());
     deviceContext().smaaEdges.Reset();
     deviceContext().smaaWeights.Reset();
     HRESULT hr = frame_calls::createCommittedResource(deviceContext().device, &heap, D3D12_HEAP_FLAG_NONE,
@@ -744,6 +719,7 @@ mcdr::Result<void> smaaEnsureWorldResult(const D3D12_RESOURCE_DESC& srcDesc) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
+    releasePersistentPostprocessSrv(deviceContext().smaaWorldResult.Get());
     deviceContext().smaaWorldResult.Reset();
     const HRESULT hr = frame_calls::createCommittedResource(deviceContext().device,
                                                             &heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -768,7 +744,7 @@ mcdr::Result<void> smaaCompilePs(const wchar_t* shader, const char* debugName, c
     if (smProfile.empty()) {
         return mcdr::err("smaaCompilePs", std::string(debugName) + ": " + sm69RequirementText());
     }
-    auto r = compileHlslResource(shader, "main", "ps_" + smProfile, dxilOut);
+    auto r = compileBindlessHlslResource(shader, "main", "ps_" + smProfile, dxilOut);
     if (!r) {
         return mcdr::err("smaaCompilePs", std::string(debugName) + " (DXC): " + firstLine(r.error().message));
     }
@@ -860,69 +836,16 @@ mcdr::Result<void> smaaEnsurePipelines(DXGI_FORMAT rtFormat) {
         return {};
     }
 
-    D3D12_DESCRIPTOR_RANGE ranges[3] = {};
-    for (UINT i = 0; i < 3; ++i) {
-        ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        ranges[i].NumDescriptors = 1;
-        ranges[i].BaseShaderRegister = i;
-        ranges[i].RegisterSpace = 0;
-        ranges[i].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-    }
-    D3D12_ROOT_PARAMETER params[3] = {};
-    for (UINT i = 0; i < 3; ++i) {
-        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[i].DescriptorTable.NumDescriptorRanges = 1;
-        params[i].DescriptorTable.pDescriptorRanges = &ranges[i];
-        params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    }
-
-    D3D12_STATIC_SAMPLER_DESC staticSam[2] = {};
-    staticSam[0].Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    staticSam[0].AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    staticSam[0].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    staticSam[0].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    staticSam[0].MipLODBias = 0.0f;
-    staticSam[0].MaxAnisotropy = 1;
-    staticSam[0].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    staticSam[0].BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
-    staticSam[0].MinLOD = 0.0f;
-    staticSam[0].MaxLOD = D3D12_FLOAT32_MAX;
-    staticSam[0].ShaderRegister = 0;
-    staticSam[0].RegisterSpace = 0;
-    staticSam[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-    staticSam[1].Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-    staticSam[1].AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    staticSam[1].AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    staticSam[1].AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    staticSam[1].MipLODBias = 0.0f;
-    staticSam[1].MaxAnisotropy = 1;
-    staticSam[1].ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    staticSam[1].BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
-    staticSam[1].MinLOD = 0.0f;
-    staticSam[1].MaxLOD = D3D12_FLOAT32_MAX;
-    staticSam[1].ShaderRegister = 1;
-    staticSam[1].RegisterSpace = 0;
-    staticSam[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-
-    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters = 3;
-    rsDesc.pParameters = params;
-    rsDesc.NumStaticSamplers = 2;
-    rsDesc.pStaticSamplers = staticSam;
-    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-
-    ComPtr<ID3DBlob> rsBlob, rsErr;
-    HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rsBlob, &rsErr);
-    if (FAILED(hr)) {
-        return mcdr::err("smaaEnsurePipelines", "SerializeRootSignature hr=0x" + formatBackendResult(hr));
-    }
-    ComPtr<ID3D12RootSignature> rootSig;
-    hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                                                     IID_PPV_ARGS(&rootSig));
-    if (FAILED(hr)) {
-        return mcdr::err("smaaEnsurePipelines", "CreateRootSignature hr=0x" + formatBackendResult(hr));
-    }
+    D3D12_ROOT_PARAMETER1 rootParameters[2]{};
+    rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParameters[0].Descriptor = {0, 2, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+    rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParameters[1].Constants = {1, 2, 1};
+    rootParameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    auto rootResult = createBindlessPostprocessRootSignature(rootParameters);
+    if (!rootResult) return mcdr::err("smaaEnsurePipelines", rootResult.error().message);
+    ComPtr<ID3D12RootSignature> rootSig = *rootResult;
 
     const std::string smProfile = graphicsShaderModelProfile();
     if (smProfile.empty()) {
@@ -1121,6 +1044,7 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
                                1.0f};
     const D3D12_RECT srcSc{0, 0, static_cast<LONG>(srcW64), static_cast<LONG>(srcH64)};
 
+    invalidateGraphicsInputBindings(ctx, false);
     cmd->SetGraphicsRootSignature(deviceContext().smaaRootSig.Get());
     cmd->IASetVertexBuffers(0, 1, &bp->vbView);
     cmd->IASetIndexBuffer(&bp->ibView);
@@ -1135,7 +1059,7 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
     cmd->RSSetViewports(1, &srcVp);
     cmd->RSSetScissorRects(1, &srcSc);
     cmd->SetPipelineState(deviceContext().smaaEdgePso.Get());
-    if (auto r = bindPostprocessTextures(ctx, cmd, {{tex->resource.Get(), srcFormat, 0}}); !r) {
+    if (auto r = bindPostprocessTextures(ctx, cmd, {{tex->resource.Get(), srcFormat, tex}}, 0, 1); !r) {
         return fail("pass1.bind", r.error().message);
     }
     cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);
@@ -1152,13 +1076,13 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
     auto weightBindings = useLutWeights
                               ? bindPostprocessTextures(ctx, cmd, {
                                                             {deviceContext().smaaEdges.Get(),
-                                                             DXGI_FORMAT_R8G8_UNORM, 0},
+                                                             DXGI_FORMAT_R8G8_UNORM, nullptr},
                                                             {deviceContext().smaaAreaTex.Get(),
-                                                             DXGI_FORMAT_R8G8_UNORM, 1},
+                                                             DXGI_FORMAT_R8G8_UNORM, nullptr},
                                                             {deviceContext().smaaSearchTex.Get(),
-                                                             DXGI_FORMAT_R8_UNORM, 2}})
+                                                             DXGI_FORMAT_R8_UNORM, nullptr}}, 0, 1)
                               : bindPostprocessTextures(
-                                  ctx, cmd, {{deviceContext().smaaEdges.Get(), DXGI_FORMAT_R8G8_UNORM, 0}});
+                                  ctx, cmd, {{deviceContext().smaaEdges.Get(), DXGI_FORMAT_R8G8_UNORM, nullptr}}, 0, 1);
     if (!weightBindings) return fail("pass2.bind", weightBindings.error().message);
     cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);
 
@@ -1172,9 +1096,9 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
     cmd->RSSetScissorRects(1, &srcSc);
     cmd->SetPipelineState(deviceContext().smaaBlendPso.Get());
     if (auto r = bindPostprocessTextures(ctx, cmd, {
-                                             {tex->resource.Get(), srcFormat, 0},
+                                             {tex->resource.Get(), srcFormat, tex},
                                              {deviceContext().smaaWeights.Get(), DXGI_FORMAT_R8G8_UNORM,
-                                              1}}); !r) {
+                                              nullptr}}, 0, 1); !r) {
         return fail("pass3.bind", r.error().message);
     }
     cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);
@@ -1210,45 +1134,19 @@ mcdr::Result<void> taaEnsurePipelines() {
         return {};
     }
 
-    D3D12_DESCRIPTOR_RANGE ranges[3] = {};
-    for (UINT i = 0; i < 3; ++i) {
-        ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        ranges[i].NumDescriptors = 1;
-        ranges[i].BaseShaderRegister = i + 1;
-        ranges[i].RegisterSpace = 0;
-        ranges[i].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-    }
-    D3D12_ROOT_PARAMETER params[4] = {};
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.ShaderRegister = 0;
-    params[0].Constants.RegisterSpace = 0;
-    params[0].Constants.Num32BitValues = kTaaParam32BitCount;
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    for (UINT i = 0; i < 3; ++i) {
-        params[i + 1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[i + 1].DescriptorTable.NumDescriptorRanges = 1;
-        params[i + 1].DescriptorTable.pDescriptorRanges = &ranges[i];
-        params[i + 1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    }
-
-    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters = 4;
-    rsDesc.pParameters = params;
-    rsDesc.NumStaticSamplers = 0;
-    rsDesc.pStaticSamplers = nullptr;
-    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
-
-    ComPtr<ID3DBlob> rsBlob, rsErr;
-    HRESULT hr = D3D12SerializeRootSignature(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rsBlob, &rsErr);
-    if (FAILED(hr)) {
-        return mcdr::err("taaEnsurePipelines", "SerializeRootSignature hr=0x" + formatBackendResult(hr));
-    }
-    ComPtr<ID3D12RootSignature> rootSig;
-    hr = deviceContext().device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
-                                                     IID_PPV_ARGS(&rootSig));
-    if (FAILED(hr)) {
-        return mcdr::err("taaEnsurePipelines", "CreateRootSignature hr=0x" + formatBackendResult(hr));
-    }
+    D3D12_ROOT_PARAMETER1 rootParameters[3]{};
+    rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    rootParameters[0].Descriptor = {0, 2, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+    rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParameters[1].Constants = {1, 2, 1};
+    rootParameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    rootParameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rootParameters[2].Constants = {0, 0, kTaaParam32BitCount};
+    rootParameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    auto rootResult = createBindlessPostprocessRootSignature(rootParameters);
+    if (!rootResult) return mcdr::err("taaEnsurePipelines", rootResult.error().message);
+    ComPtr<ID3D12RootSignature> rootSig = *rootResult;
 
     const std::string smProfile = graphicsShaderModelProfile();
     if (smProfile.empty()) {
@@ -1285,6 +1183,8 @@ mcdr::Result<void> taaEnsureHistory(UINT64 w, UINT64 h) {
         deviceContext().taaHeight == h) {
         return {};
     }
+    releasePersistentPostprocessSrv(deviceContext().taaHistory[0].Get());
+    releasePersistentPostprocessSrv(deviceContext().taaHistory[1].Get());
     deviceContext().taaHistory[0].Reset();
     deviceContext().taaHistory[1].Reset();
     deviceContext().taaHistoryRtv[0] = {};
@@ -1447,6 +1347,7 @@ int applyTaaToTexture(CommandContext* ctx, Dx12Object* scene, Dx12Object* motion
     transitionTo(ctx, deviceContext().taaHistory[writeIndex].Get(), historyPrev,
                  D3D12_RESOURCE_STATE_RENDER_TARGET);
 
+    invalidateGraphicsInputBindings(ctx, false);
     cmd->SetGraphicsRootSignature(deviceContext().taaRootSig.Get());
     cmd->SetPipelineState(deviceContext().taaPso.Get());
     cmd->IASetVertexBuffers(0, 1, &bp->vbView);
@@ -1468,13 +1369,13 @@ int applyTaaToTexture(CommandContext* ctx, Dx12Object* scene, Dx12Object* motion
                                                prevJitterY,
                                                0.0f,
                                                0.0f};
-    cmd->SetGraphicsRoot32BitConstants(0, kTaaParam32BitCount, params, 0);
+    cmd->SetGraphicsRoot32BitConstants(2, kTaaParam32BitCount, params, 0);
 
     if (auto r = bindPostprocessTextures(ctx, cmd, {
-                                             {scene->resource.Get(), sceneFormat, 1},
+                                             {scene->resource.Get(), sceneFormat, scene},
                                              {deviceContext().taaHistory[readIndex].Get(), kTaaHistoryFormat,
-                                              2},
-                                             {motionTex->resource.Get(), motionTex->dxgiFormat, 3}}); !r) {
+                                              nullptr},
+                                             {motionTex->resource.Get(), motionTex->dxgiFormat, motionTex}}, 0, 1); !r) {
         return fail("pass1.bind", r.error().message);
     }
     cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);

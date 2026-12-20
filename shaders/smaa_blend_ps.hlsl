@@ -1,7 +1,7 @@
 struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
-Texture2D<float4> colorTex : register(t0, space0);
-Texture2D<float2> weightsTex : register(t1, space0);
-SamplerState smaaSampler : register(s0, space0);
+MCDR_DRAW_SRV(colorTex, 0, 0, Texture2D<float4>)
+MCDR_DRAW_SRV(weightsTex, 0, 1, Texture2D<float2>)
+MCDR_DRAW_SAMPLER(smaaSampler, 0, 0, SamplerState)
 float4 main(VS_OUT IN) : SV_Target {
     uint w, h; weightsTex.GetDimensions(w, h);
     float2 texel = float2(1.0f / (float)w, 1.0f / (float)h);

@@ -543,6 +543,20 @@ mcdr::Result<void> compileHlslResource(const wchar_t* shader, const std::string&
     return compileHlslToDxil(std::string(*source), entry, profile, outDxil);
 }
 
+mcdr::Result<void> compileBindlessHlslResource(const wchar_t* shader, const std::string& entry,
+                                               const std::string& profile, std::vector<uint8_t>& outDxil) {
+    const auto source = loadHlslResource(shader);
+    if (!source) return std::unexpected(source.error());
+    const auto prelude = loadHlslResource(L"ORDINARY_BINDLESS");
+    if (!prelude) return std::unexpected(prelude.error());
+    std::string merged;
+    merged.reserve(prelude->size() + source->size() + 1);
+    merged.append(*prelude);
+    merged.push_back('\n');
+    merged.append(*source);
+    return compileHlslToDxil(merged, entry, profile, outDxil);
+}
+
 std::string formatBackendResult(HRESULT hr) {
     char buf[64];
     snprintf(buf, sizeof(buf), "HRESULT 0x%08lX", static_cast<unsigned long>(hr));
@@ -645,7 +659,7 @@ mcdr::Result<std::string> bindlessGraphicsHlsl(std::string_view source, const Pi
         output.append(source.substr(copied, tokens[type].begin - copied));
         output += kind == 's' ? "MCDR_DRAW_SAMPLER(" : "MCDR_DRAW_SRV(";
         output.append(token(name));
-        if (kind == 't') {
+        if (kind == 't' || kind == 's') {
             output += ", " + std::to_string(index / 4) + ", " + std::to_string(index % 4);
         }
         output += ", ";

@@ -1431,8 +1431,10 @@ void reset(void* context) {
     if (nativeContext->vanillaFrameState) {
         auto& state = *static_cast<FrameState*>(nativeContext->vanillaFrameState.get());
         completed = state.phase == Phase::GuiReady;
-        if (state.phase != Phase::GuiReady || !state.preparedPublished || state.prepared.consumer == 0)
+        if (!completed || !state.preparedPublished)
             invalidatePreparedReconstructionHistory();
+        else if (state.prepared.consumer == 0)
+            invalidateUpscalerHistory();
         if (state.activePass != nullptr) {
             state.storage->resources.fail();
             state.activePass = nullptr;

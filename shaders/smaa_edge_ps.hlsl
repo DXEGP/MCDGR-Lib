@@ -1,6 +1,6 @@
 struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
-Texture2D<float4> srcTex : register(t0, space0);
-SamplerState smaaSampler : register(s0, space0);
+MCDR_DRAW_SRV(srcTex, 0, 0, Texture2D<float4>)
+MCDR_DRAW_SAMPLER(smaaSampler, 0, 0, SamplerState)
 static const float kThreshold = 0.10f;
 static const float3 kLumaW = float3(0.2126f, 0.7152f, 0.0722f);
 float SmaaLuma(float3 c) { return dot(c, kLumaW); }

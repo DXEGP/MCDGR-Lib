@@ -1,6 +1,6 @@
 struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
-Texture2D<float2> edgesTex : register(t0, space0);
-SamplerState smaaSampler : register(s0, space0);
+MCDR_DRAW_SRV(edgesTex, 0, 0, Texture2D<float2>)
+MCDR_DRAW_SAMPLER(smaaSampler, 0, 0, SamplerState)
 static const int kMaxSearch = 8;
 float4 main(VS_OUT IN) : SV_Target {
     uint w, h; edgesTex.GetDimensions(w, h);

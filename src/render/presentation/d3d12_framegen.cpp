@@ -95,6 +95,8 @@ struct FgRegistry {
     int32_t rebuilds = 0;
     uint64_t appFrameId = 0;
     uint64_t backendFrameId = 0;
+    uint64_t historyResets = 0;
+    uint64_t generatedFrames = 0;
     uint64_t presentId = 0;
     uint64_t lastTrackLog = 0;
     uint64_t ensureTryAt = 0;
@@ -108,6 +110,7 @@ struct FgRegistry {
         PreparedMode& operator=(PreparedMode&&) = default;
 
         uint64_t token = 0;
+        bool attachWrapper = false;
         mcdr_fg_dispatch description{};
         uint64_t cameraGeneration = 0;
         std::unique_ptr<IFrameGenProvider> provider;
@@ -553,8 +556,10 @@ int32_t fgPrepareMode(const mcdr_fg_dispatch& description, uint64_t* token) {
     const bool matchingWrapper =
         (description.backend == MCDR_FG_BACKEND_FSRFG && state.chainOwner == MCDR_FG_CHAIN_FSR_WRAP) ||
         (description.backend == MCDR_FG_BACKEND_XESSFG && state.chainOwner == MCDR_FG_CHAIN_XESS_WRAP);
+    const bool attachWrapper = description.mode != 0 && wantsWrapper &&
+        state.chainOwner == MCDR_FG_CHAIN_APP_NATIVE && !state.provider;
     if (description.mode != 0 &&
-        ((wantsWrapper && !matchingWrapper) ||
+        ((wantsWrapper && !matchingWrapper && !attachWrapper) ||
             (state.provider != nullptr && state.applied != description.backend))) {
         state.lastReason = "restart to switch FG";
         return MCDR_FG_PREPARE_RESTART_REQUIRED;
@@ -607,6 +612,7 @@ int32_t fgPrepareMode(const mcdr_fg_dispatch& description, uint64_t* token) {
         }
     }
     candidate.description = description;
+    candidate.attachWrapper = attachWrapper;
     candidate.cameraGeneration = state.cameraGeneration;
     candidate.token = state.nextPreparationToken++;
     if (candidate.token == 0) candidate.token = state.nextPreparationToken++;
@@ -632,6 +638,8 @@ int32_t fgCommitPreparedConfiguration(uint64_t token, uint64_t srToken, int32_t 
         state.provider = std::move(state.preparedMode->provider);
         state.applied = description.backend;
     }
+    // 只在组合提交成功后请求重建，取消候选不能影响当前交换链。
+    if (state.preparedMode->attachWrapper) state.rebuildPending = true;
     state.preparedMode.reset();
     state.picked = description.mode == 0
         ? (state.provider != nullptr ? state.applied : MCDR_FG_BACKEND_NONE)
@@ -941,8 +949,7 @@ DisplayHistoryPublication fgAfterPresent(const FgPresentTicket& ticket, int32_t 
     if (s.provider != nullptr && s.providerStarted) {
         s.provider->afterPresent();
     }
-    if (presentSucceeded != 0)
-        publication.outputFrameCount = s.provider ? static_cast<uint32_t>(std::max(1, s.provider->presented())) : 1u;
+    if (presentSucceeded != 0) publication.outputFrameCount = 1u;
     if (presentSucceeded != 0 && s.provider && s.pendingCamera.valid &&
         s.pendingCamera.state == FgRegistry::TicketState::Queued &&
         s.pendingCamera.ticket == ticket &&
@@ -952,6 +959,10 @@ DisplayHistoryPublication fgAfterPresent(const FgPresentTicket& ticket, int32_t 
           s.pendingCamera.fence->GetCompletedValue() >= s.pendingCamera.fenceValue)) &&
         s.pendingCamera.providerGeneration == s.cameraGeneration &&
         s.provider->historyAcceptedAfterPresent()) {
+        publication.outputFrameCount = static_cast<uint32_t>(std::max(1, s.provider->presented()));
+        s.backendFrameId = ticket.realFrameId;
+        s.generatedFrames += publication.outputFrameCount - 1u;
+        if (s.constants.resetHistory) ++s.historyResets;
         s.pendingCamera.state = FgRegistry::TicketState::Presented;
         s.committedCamera = s.pendingCamera;
         s.committedCamera.facts = {};
@@ -990,6 +1001,7 @@ DisplayHistoryPublication fgAfterPresent(const FgPresentTicket& ticket, int32_t 
     }
     if (s.presentId - s.lastTrackLog >= 600) {
         s.lastTrackLog = s.presentId;
+        if (s.provider) dbgLogDebug("FG: generated=%llu resets=%llu", s.generatedFrames, s.historyResets);
         dbgLogInfo("fg tracks: app=%llu backend=%llu present=%llu chainOwner=%d mode=%d/%d",
                    static_cast<unsigned long long>(s.appFrameId),
                    static_cast<unsigned long long>(s.backendFrameId),

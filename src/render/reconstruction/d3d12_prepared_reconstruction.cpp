@@ -83,7 +83,7 @@ bool prepareDlssCamera(const mcdr_vanilla_frame_input& frame, bool reset) {
 }
 }
 
-void invalidatePreparedReconstructionHistory() {
+void invalidateUpscalerHistory() {
     auto& receipt = reconstructionReceipt();
     {
         std::lock_guard<std::mutex> lock(receipt.mutex);
@@ -91,6 +91,10 @@ void invalidatePreparedReconstructionHistory() {
         ++receipt.invalidationGeneration;
     }
     mcdr_dlss_clear_camera_constants();
+}
+
+void invalidatePreparedReconstructionHistory() {
+    invalidateUpscalerHistory();
     invalidateFrameGenerationHistory(1);
 }
 

@@ -1,6 +1,6 @@
 struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
-Texture2D<float4> srcTex : register(t0, space0);
-SamplerState blitSampler : register(s0, space0);
+MCDR_DRAW_SRV(srcTex, 0, 0, Texture2D<float4>)
+MCDR_DRAW_SAMPLER(blitSampler, 0, 0, SamplerState)
 cbuffer BlitHdrParams : register(b0, space0) {
     float sdrWhiteScale;  // SDR white (nits) / 80
     float hdrEnabled;     // 0 = pass-through, 1 = sRGB->linear

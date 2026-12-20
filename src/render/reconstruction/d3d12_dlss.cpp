@@ -1963,6 +1963,7 @@ sl::Result tagStreamlineFrameInputs(StreamlineEvalApi& api, const sl::FrameToken
     const sl::Extent displayExtent{0, 0, static_cast<uint32_t>(in.targetWidth),
                                    static_cast<uint32_t>(in.targetHeight)};
     const sl::ResourceTag tags[] = {
+        {nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle::eValidUntilPresent, &displayExtent},
         {&depth, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &renderExtent},
         {&motion, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow,
          &renderExtent},
@@ -2082,6 +2083,7 @@ bool makeStreamlineCamera(const mcdr_dlss_constants& camera, uint32_t dilated, s
     std::memcpy(&constants.clipToPrevClip, clipToPrevious, sizeof(clipToPrevious));
     std::memcpy(&constants.prevClipToClip, previousToClip, sizeof(previousToClip));
     constants.jitterOffset = {camera.jitterOffsetX, camera.jitterOffsetY};
+    constants.cameraPinholeOffset = {0.0f, 0.0f};
     constants.mvecScale = {camera.mvecScaleX, camera.mvecScaleY};
     constants.cameraPos = {camera.cameraPosX, camera.cameraPosY, camera.cameraPosZ};
     constants.cameraUp = {camera.cameraUpX, camera.cameraUpY, camera.cameraUpZ};

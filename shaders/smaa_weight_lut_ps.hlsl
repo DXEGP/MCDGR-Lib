@@ -1,9 +1,9 @@
 struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
-Texture2D<float2> edgesTex : register(t0, space0);
-Texture2D<float2> areaTex  : register(t1, space0);
-Texture2D<float>  searchTex: register(t2, space0);
-SamplerState smaaSampler    : register(s0, space0);
-SamplerState smaaLutSampler : register(s1, space0);
+MCDR_DRAW_SRV(edgesTex, 0, 0, Texture2D<float2>)
+MCDR_DRAW_SRV(areaTex, 0, 1, Texture2D<float2>)
+MCDR_DRAW_SRV(searchTex, 0, 2, Texture2D<float>)
+MCDR_DRAW_SAMPLER(smaaSampler, 0, 0, SamplerState)
+MCDR_DRAW_SAMPLER(smaaLutSampler, 0, 0, SamplerState)
 #define SMAA_THRESHOLD 0.10
 #define SMAA_MAX_SEARCH_STEPS 16
 #define SMAA_MAX_SEARCH_STEPS_DIAG 8

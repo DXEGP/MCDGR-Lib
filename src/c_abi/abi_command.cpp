@@ -475,6 +475,18 @@ mcdr_query_pool* MCDR_CALL mcdr_dx12CreateQueryPool(int32_t size) {
 
 void MCDR_CALL mcdr_dx12DestroyQueryPool(mcdr_query_pool* pool) { d3d12_mc::destroyQueryPool(pool); }
 
+void MCDR_CALL mcdr_dx12SetGpuTimingEnabled(int32_t enabled) {
+    setGpuTimingEnabled(enabled != 0);
+}
+
+void MCDR_CALL mcdr_dx12MarkGpuTiming(mcdr_command_ctx* ctx, int32_t stage) {
+    markGpuTiming(ctx, stage);
+}
+
+uint64_t MCDR_CALL mcdr_dx12ReadGpuTimingNs(int32_t stage) {
+    return readGpuTimingNs(stage);
+}
+
 void MCDR_CALL mcdr_dx12WriteTimestamp(mcdr_command_ctx* ctx, mcdr_query_pool* pool, int32_t index) {
     if (const auto r = d3d12_mc::writeTimestampToPool(ctx, pool, index); !r) {
         mcdr::abi::failVoid("mcdr_dx12WriteTimestamp", r.error().message);

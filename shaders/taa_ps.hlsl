@@ -8,9 +8,9 @@ cbuffer Params : register(b0, space0) {
     float2 PrevJitter;
     float2 ParamsPad;
 };
-Texture2D<float4> Scene : register(t1, space0);
-Texture2D<float4> HistoryBuffer : register(t2, space0);
-Texture2D<float2> Motion : register(t3, space0);
+MCDR_DRAW_SRV(Scene, 0, 0, Texture2D<float4>)
+MCDR_DRAW_SRV(HistoryBuffer, 0, 1, Texture2D<float4>)
+MCDR_DRAW_SRV(Motion, 0, 2, Texture2D<float2>)
 float3 toYCoCg(float3 c) {
     return float3(dot(c, float3(0.25, 0.5, 0.25)), dot(c, float3(0.5, 0.0, -0.5)),
                   dot(c, float3(-0.25, 0.5, -0.25)));

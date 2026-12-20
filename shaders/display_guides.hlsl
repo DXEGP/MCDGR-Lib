@@ -50,8 +50,8 @@ float canonicalDepth(Layer layer, uint2 coordinate, float depth, out bool valid)
     float4 encoded = mul(canonicalProjection, common);
     if (!all(isfinite(encoded)) || encoded.w <= 1e-7) { valid = false; return 0.0; }
     float result = encoded.z / encoded.w;
-    valid = result >= 0.0 && result <= 1.0;
-    return saturate(result);
+    valid = isfinite(result) && result >= -1e-5 && result <= 1.00001;
+    return valid ? saturate(result) : 0.0;
 }
 
 float4 sourceTuple(uint kind, Layer layer, float2 unwarpedUv, float2 currentFinal) {
@@ -65,8 +65,11 @@ float4 sourceTuple(uint kind, Layer layer, float2 unwarpedUv, float2 currentFina
         float depth = kind == 1u ? worldDepth.Load(int3(coordinate, 0)) : viewmodelDepth.Load(int3(coordinate, 0));
         float coverageSample = kind == 1u ? ((layer.flags & 8u) != 0u ? worldCoverage.Load(int3(coordinate, 0)).x
             : 3.0 / 255.0) : sourceTuples.Load(int3(coordinate, 0)).x;
-        if (!isfinite(coverageSample)) { guideValidity.InterlockedOr(0, 2u); continue; }
-        uint coverage = uint(round(saturate(coverageSample) * 255.0));
+        if (!isfinite(coverageSample) || coverageSample < 0.0 || coverageSample > 1.0) {
+            guideValidity.InterlockedOr(0, 2u);
+            continue;
+        }
+        uint coverage = uint(round(coverageSample * 255.0));
         if (coverage != 0u && coverage != 1u && coverage != 3u) {
             guideValidity.InterlockedOr(0, 2u);
             continue;
@@ -78,12 +81,14 @@ float4 sourceTuple(uint kind, Layer layer, float2 unwarpedUv, float2 currentFina
         if (encoded < selected.z || (encoded == selected.z && distance >= bestDistance)) continue;
         float2 motion = kind == 1u ? worldMotion.Load(int3(coordinate, 0))
             : viewmodelMotion.Load(int3(coordinate, 0)).xy;
-        bool motionValid = depthValid && (layer.flags & 3u) == 3u && (coverage & 2u) != 0u && all(isfinite(motion));
+        bool motionValid = depthValid && (layer.flags & 3u) == 3u && all(isfinite(motion));
+        bool hasHistory = (coverage & 2u) != 0u;
         float2 previousUv = unwarpedUv + motion / float2(layer.extent);
         float2 previousFinal = mapUv(previousPost, previousUv);
         float2 displayMotion = (previousFinal - currentFinal) * float2(displayExtent);
         motionValid = motionValid && all(isfinite(displayMotion)) && all(abs(displayMotion) <= 65504.0);
-        uint provenance = kind | ((layer.flags & 4u) != 0u ? 4u : 0u) | (motionValid ? 8u : 0u);
+        uint provenance = kind | ((layer.flags & 4u) != 0u ? 4u : 0u) |
+            (motionValid ? (hasHistory ? 8u : 16u) : 0u);
         selected = float4(motionValid ? displayMotion : float2(0.0, 0.0), encoded, (float)provenance);
         bestDistance = distance;
     }
@@ -110,17 +115,31 @@ void DisplayGuides(DispatchNodeInputRecord<DisplayRecord> input, uint3 threadId 
         return;
     }
     float4 selected = sourceTuples.Load(int3(pixel, 0));
-    if (dilate != 0u) {
+    bool reconstruct = (uint(selected.w) & 16u) != 0u;
+    if (dilate != 0u || reconstruct) {
+        float bestDistance = 1e30;
+        float4 nearest = selected;
         [unroll]
         for (int index = 0; index < 9; ++index) {
             int2 coordinate = clamp(int2(pixel) + int2(index % 3 - 1, index / 3 - 1),
                 int2(0, 0), int2(displayExtent) - 1);
             float4 candidate = sourceTuples.Load(int3(coordinate, 0));
-            if (candidate.z > selected.z) selected = candidate;
+            if (dilate != 0u && candidate.z > selected.z) {
+                selected = candidate;
+                bestDistance = 1e30;
+            }
+            if ((uint(selected.w) & 16u) != 0u && (uint(candidate.w) & 11u) == ((uint(selected.w) & 3u) | 8u)) {
+                float distance = abs(candidate.z - selected.z);
+                if (distance < bestDistance) {
+                    bestDistance = distance;
+                    nearest = candidate;
+                }
+            }
         }
+        if (bestDistance <= max(selected.z * 0.02, 1e-6)) selected.xy = nearest.xy;
     }
     finalDepth[pixel] = selected.z;
-    bool motionValid = (uint(selected.w) & 8u) != 0u;
+    bool motionValid = (uint(selected.w) & 24u) != 0u;
     if (!motionValid) guideValidity.InterlockedOr(0, 1u);
     finalMotion[pixel] = motionValid ? selected.xy : float2(0.0, 0.0);
 }

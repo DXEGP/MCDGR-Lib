@@ -476,9 +476,7 @@ public:
         params.pTempTextureHeap = nullptr;
         params.textureHeapOffset = 0;
         params.pPipelineLibrary = nullptr;
-        params.uiMode = (uiTexture_ != nullptr)
-                            ? XEFG_SWAPCHAIN_UI_MODE_HUDLESS_UITEXTURE
-                            : XEFG_SWAPCHAIN_UI_MODE_AUTO;
+        params.uiMode = XEFG_SWAPCHAIN_UI_MODE_HUDLESS_UITEXTURE;
 
         {
             xefg_swapchain_properties_t props{};
@@ -660,9 +658,6 @@ public:
         if (frameId_ == 0 || !markerOpen_) return FgInputAcceptance::Failed;
         const uint32_t presentId = frameId_;
         presentId_ = presentId;
-        if (api_.setPresentId(handle_, presentId) != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
-            return FgInputAcceptance::Failed;
-        }
         if (api_.tagFrameConstants != nullptr && hasConstants_) {
             xefg_swapchain_frame_constant_data_t frameConstants = {};
             for (int32_t i = 0; i < 16; ++i) {
@@ -694,13 +689,14 @@ public:
             data.pResource = static_cast<ID3D12Resource*>(resource);
             const auto state = static_cast<D3D12_RESOURCE_STATES>(resourceSubresourceState(
                 ctx, resource, 0, initial));
-            transitionTo(ctx, data.pResource, initial, state);
-            data.incomingState = state;
+            data.incomingState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            transitionTo(ctx, data.pResource, state, data.incomingState);
             data.resourceBase = {0, 0};
             data.resourceSize = {static_cast<uint32_t>(in.displayWidth),
                                  static_cast<uint32_t>(in.displayHeight)};
             const xefg_swapchain_result_t tagged = api_.tagFrameResource(
                 handle_, in.cmdList, presentId, &data);
+            transitionTo(ctx, data.pResource, data.incomingState, state);
             if (tagged != XEFG_SWAPCHAIN_RESULT_SUCCESS) {
                 tagsOk = false;
                 if (!tagFailLogged_) {
@@ -750,6 +746,8 @@ public:
                 return FgInputAcceptance::Failed;
             }
         }
+        if (api_.setPresentId(handle_, presentId) != XEFG_SWAPCHAIN_RESULT_SUCCESS)
+            return FgInputAcceptance::Failed;
         taggedThisFrame_ = true;
         rejection.accepted = true;
         if (tagCalls_ == 1) {

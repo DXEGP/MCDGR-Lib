@@ -1370,7 +1370,7 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
             ID3D12PipelineState* presentPso = (hdr && bp->psoHdr) ? bp->psoHdr.Get() : bp->pso.Get();
             cmd->SetPipelineState(presentPso);
             const float hdrParams[4] = {hdr ? s->hdrSdrWhiteScale : 1.0f, hdr ? 1.0f : 0.0f, 0.0f, 0.0f};
-            cmd->SetGraphicsRoot32BitConstants(1, 4, hdrParams, 0);
+            cmd->SetGraphicsRoot32BitConstants(2, 4, hdrParams, 0);
             dbgLogDebug("blitSurface: set blit rootSig=%p pso=%p hdr=%d scale=%.3f",
                         reinterpret_cast<void*>(bp->rootSig.Get()),
                         reinterpret_cast<void*>(presentPso), hdr ? 1 : 0,
@@ -1396,6 +1396,8 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
         cmd->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
     }
     transitionTextureTo(ctx, srcTex, D3D12_RESOURCE_STATE_COMMON);
+    auto& timing = ctx->gpuTiming.slots[ctx->currentListSlot];
+    timing.display = timing.generation != 0;
     s->lastBlitIndex = s->currentImageIndex;
     s->blittedThisFrame.store(true, std::memory_order_release);
     return {};
@@ -1442,7 +1444,7 @@ mcdr::Result<void> blitTextureToTexture(CommandContext* ctx, Dx12Object* src, Dx
     cmd->SetGraphicsRootSignature(bp->rootSig.Get());
     cmd->SetPipelineState(bp->pso.Get());
     const float sdrHdrParams[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-    cmd->SetGraphicsRoot32BitConstants(1, 4, sdrHdrParams, 0);
+    cmd->SetGraphicsRoot32BitConstants(2, 4, sdrHdrParams, 0);
     auto bind = blitBindSourceTexture(ctx, src, cmd);
     if (!bind) {
         return mcdr::err("blitTextureToTexture", "blitTextureToTexture: " + bind.error().message);
@@ -1511,7 +1513,7 @@ mcdr::Result<void> sharpenTextureToTexture(CommandContext* ctx, Dx12Object* src,
     const float params[4] = {
         srcDesc.Width == 0 ? 0.0f : 1.0f / static_cast<float>(srcDesc.Width),
         srcDesc.Height == 0 ? 0.0f : 1.0f / static_cast<float>(srcDesc.Height), amount, 0.0f};
-    cmd->SetGraphicsRoot32BitConstants(1, 4, params, 0);
+    cmd->SetGraphicsRoot32BitConstants(2, 4, params, 0);
 
     cmd->IASetVertexBuffers(0, 1, &sp->vbView);
     cmd->IASetIndexBuffer(&sp->ibView);

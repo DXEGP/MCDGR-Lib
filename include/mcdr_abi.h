@@ -77,6 +77,7 @@ using mcdr_binding_slot = struct mcdr_binding_slot {
     int32_t texelFormat; // type 2: GpuFormat ordinal, -1 = RAW SRV (offset aligned to 4 bytes)
     mcdr_object* buffer; // type 0/2 only
     mcdr_object* view; // type 1 only
+    mcdr_object* sampler; // type 1 only; null selects the default sampler
     int64_t offset; // type 0/2 only
     int64_t length; // type 0/2 only
 };
@@ -935,6 +936,9 @@ MCDR_API mcdr_query_pool* MCDR_CALL mcdr_dx12CreateQueryPool(int32_t size);
 MCDR_API void MCDR_CALL mcdr_dx12DestroyQueryPool(mcdr_query_pool* pool);
 MCDR_API void MCDR_CALL mcdr_dx12WriteTimestamp(mcdr_command_ctx* ctx, mcdr_query_pool* pool, int32_t index);
 MCDR_API uint64_t MCDR_CALL mcdr_dx12ReadQueryValue(mcdr_query_pool* pool, int32_t index);
+MCDR_API void MCDR_CALL mcdr_dx12SetGpuTimingEnabled(int32_t enabled);
+MCDR_API void MCDR_CALL mcdr_dx12MarkGpuTiming(mcdr_command_ctx* ctx, int32_t stage);
+MCDR_API uint64_t MCDR_CALL mcdr_dx12ReadGpuTimingNs(int32_t stage);
 MCDR_API int32_t MCDR_CALL mcdr_dx12ReadQueryValues(mcdr_query_pool* pool, int32_t start, int32_t count,
                                                     int64_t* out);
 

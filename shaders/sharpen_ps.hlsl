@@ -1,6 +1,6 @@
 struct VS_OUT { float4 pos : SV_Position; float2 tc : TEXCOORD0; };
-Texture2D<float4> srcTex : register(t0, space0);
-SamplerState sharpenSampler : register(s0, space0);
+MCDR_DRAW_SRV(srcTex, 0, 0, Texture2D<float4>)
+MCDR_DRAW_SAMPLER(sharpenSampler, 0, 0, SamplerState)
 cbuffer SharpenParams : register(b1, space0) {
     float2 RcpSize;
     float Amount;

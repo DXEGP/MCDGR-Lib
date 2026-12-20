@@ -1,11 +1,18 @@
-cbuffer MCDRDrawIndices : register(b0, space2) {
-    uint4 MCDRIndices[16];
+struct MCDRMaterialRecord {
+    uint4 srvIndices[16];
+    uint4 samplerIndices[16];
+    uint4 metadata;
 };
-SamplerState MCDRPointWrap : register(s0);
 
+cbuffer MCDRMaterialTable : register(b0, space2) {
+    MCDRMaterialRecord MCDRMaterials[120];
+};
+cbuffer MCDRMaterialSelection : register(b1, space2) {
+    uint MCDRMaterialIndex;
+};
 #define MCDR_DRAW_SRV(Name, Row, Component, ...) \
-    static const __VA_ARGS__ Name = ResourceDescriptorHeap[MCDRIndices[Row][Component]];
+    static const __VA_ARGS__ Name = ResourceDescriptorHeap[MCDRMaterials[MCDRMaterialIndex].srvIndices[Row][Component]];
 
-#define MCDR_DRAW_SAMPLER(Name, ...) \
-    static const __VA_ARGS__ Name = MCDRPointWrap;
+#define MCDR_DRAW_SAMPLER(Name, Row, Component, ...) \
+    static const __VA_ARGS__ Name = SamplerDescriptorHeap[MCDRMaterials[MCDRMaterialIndex].samplerIndices[Row][Component]];
 

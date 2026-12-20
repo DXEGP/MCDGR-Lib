@@ -30,6 +30,19 @@ RAW 用于转换后的 R8_SINT 字节 texel buffer：HLSL 是 ByteAddressBuffer�
 `createBuffer` 按 256 字节对齐分配物理资源，逻辑 size 仍为调用方长度；RAW 尾部填充不改变逻辑可读字节数。
 地形 mesh 专用 t14/t15/t16 的 RAW 描述符由独立 mesh 录制路径维护，其资源契约保持不变。
 
+## 普通图形无绑定资源
+
+普通 graphics 管线使用持久化 SRV 和 sampler 索引。`mcdr_binding_slot` 的 `type=1` 同时携带
+`view` 与 `sampler`，两者都由资源对象的持久化描述符槽标识。采样器从 `SamplerDescriptorHeap`
+按索引读取，默认槽 0 保留 point-wrap 采样器。
+
+每个录制上下文按帧追加 `GpuMaterialRecord`。记录保存 64 个 SRV 索引和 64 个 sampler 索引，
+上传页以 `b0, space2` 的 CBV 绑定，绘制只更新 `b1, space2` 的材质记录下标。资源索引在资源销毁
+完成后才回收，普通 graphics 不会为每个 SRV 重新创建 transient descriptor。普通 graphics 与
+Blit、SMAA、TAA、锐化都启用 CBV/SRV heap 和 sampler heap 直接索引，后处理输入由持久化 SRV
+索引写入材质表，采样器使用持久化 linear-clamp sampler。后处理仍保留各自的 root signature、
+常量布局和 shader 契约。terrain work graph、GL/VK 路径保持原契约。
+
 ## Mesh 派发契约
 
 `drawMeshlets` 的 `meshletCount` 参数表示本次 `DispatchMesh` 的组数：MS-only 为 meshlet 数，

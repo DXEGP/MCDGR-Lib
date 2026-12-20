@@ -213,6 +213,7 @@ const std::vector<mcdr_abi_field>& layoutTable() {
         MCDR_FIELD(mcdr_binding_slot, texelFormat),
         MCDR_FIELD(mcdr_binding_slot, buffer),
         MCDR_FIELD(mcdr_binding_slot, view),
+        MCDR_FIELD(mcdr_binding_slot, sampler),
         MCDR_FIELD(mcdr_binding_slot, offset),
         MCDR_FIELD(mcdr_binding_slot, length),
 
