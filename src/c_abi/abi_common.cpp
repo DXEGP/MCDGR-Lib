@@ -1,12 +1,10 @@
-// abi_common.cpp — module mcdr.abi.common: thread-local error slot, failWith* helpers, writeString.
-
 module;
 
 #include "_d3d12_module_prelude.h"
 
 module mcdr.abi.common;
 
-#include "mcdr_abi.h"   // public C ABI：extern "C" 声明无法从模块导出，故保持头文件
+#include "mcdr_abi.h"
 
 import mcdr.d3d12.device;
 
@@ -14,11 +12,9 @@ namespace mcdr::abi {
 
 namespace {
 
-// One error slot per thread (async render thread, descriptor workers, native-thread FFM upcalls all
-// report); a shared slot would lose one thread's text before Java reads it. 见 docs\c_abi\README.md §1.3
 thread_local std::string gLastError;
 
-}  // namespace
+}
 
 const std::string& lastErrorText() { return gLastError; }
 
@@ -51,8 +47,6 @@ int32_t failWith(const char* what, const std::string& err) {
 
 void failVoid(const char* what, const std::string& err) {
     setLastError(what, err);
-    // setLastError only fills the slot; printing happens here and nowhere else, so any failure that
-    // must log has to go through failVoid.
     char line[2304];
     const int n = d3d12_mc::formatLogPrefix(line, sizeof(line), "ERROR", "mcdr");
     if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
@@ -66,7 +60,7 @@ void failVoid(const char* what, const std::string& err) {
 }
 
 int32_t writeString(const std::string& s, char* buf, int32_t cap) {
-    const int32_t required = static_cast<int32_t>(s.size()) + 1;  // includes NUL
+    const int32_t required = static_cast<int32_t>(s.size()) + 1;
     if (buf && cap > 0) {
         const size_t room = static_cast<size_t>(cap - 1);
         const size_t n = s.size() < room ? s.size() : room;
@@ -78,4 +72,4 @@ int32_t writeString(const std::string& s, char* buf, int32_t cap) {
     return required;
 }
 
-}  // namespace mcdr::abi
+}

@@ -1,14 +1,9 @@
-// abi_async.cpp — async rendering infrastructure: partitioned descriptor allocator, bundle
-// recorder pool, fence manager, main-list executor, and the barrier pre-passes that glue them
-// onto the sync path. 见 docs\async\README.md
-//
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "mcdr_abi.h"
 
 module mcdr.abi.common;
-
-#include "mcdr_abi.h"   // public C ABI：extern "C" 声明无法从模块导出，故保持头文件
 
 import mcdr.d3d12.device;
 import mcdr.d3d12.mesh;
@@ -16,18 +11,31 @@ import mcdr.d3d12.async_bundle;
 import mcdr.d3d12.async_descriptor;
 import mcdr.d3d12.async_executor;
 import mcdr.d3d12.async_fence;
-// mcdr.error 是叶子模块；这里要用 mcdr::describe() 组装 init 失败原因，
-// 而 import 不会被传递（mcdr.abi.common 的 import 不会顺带带进来）。
 import mcdr.error;
 
 using namespace d3d12_mc;
 
 namespace {
 
-// 统一走 native 日志前缀（与 JVM 侧 log4j 同形），与 dbgLog* 的行外观一致。
+PartitionedDescriptorAllocator* descriptorAllocator(mcdr_desc_alloc* handle) {
+    return reinterpret_cast<PartitionedDescriptorAllocator*>(handle);
+}
+
+BundleRecorderPool* bundlePool(mcdr_bundle_pool* handle) {
+    return reinterpret_cast<BundleRecorderPool*>(handle);
+}
+
+AsyncFenceManager* fenceManager(mcdr_fence_mgr* handle) {
+    return reinterpret_cast<AsyncFenceManager*>(handle);
+}
+
+MainCommandExecutor* commandExecutor(mcdr_executor* handle) {
+    return reinterpret_cast<MainCommandExecutor*>(handle);
+}
+
 void logFail(const char* what) {
     char line[1024];
-    const int n = d3d12_mc::formatLogPrefix(line, sizeof(line), "ERROR", "dx12");
+    const int n = formatLogPrefix(line, sizeof(line), "ERROR", "dx12");
     if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
         std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n), "%s failed", what);
         std::fprintf(stderr, "%s\n", line);
@@ -37,12 +45,9 @@ void logFail(const char* what) {
     std::fflush(stderr);
 }
 
-// A CBV's GPU address must be a multiple of 256. Those offsets come from the JVM and an
-// unaligned one yields shader-side garbage rather than a driver error, so report it instead of
-// recording an invalid list.
 void logAlignmentFail(const char* what, long long offset) {
     char line[1024];
-    const int n = d3d12_mc::formatLogPrefix(line, sizeof(line), "ERROR", "dx12");
+    const int n = formatLogPrefix(line, sizeof(line), "ERROR", "dx12");
     if (n > 0 && static_cast<size_t>(n) < sizeof(line)) {
         std::snprintf(line + n, sizeof(line) - static_cast<size_t>(n),
                       "%s: CBV is not 256-byte aligned (buffer offset=%lld)", what, offset);
@@ -53,18 +58,12 @@ void logAlignmentFail(const char* what, long long offset) {
     std::fflush(stderr);
 }
 
-// Shared body of mcdr_dx12AsyncBundleRecordPartition for both indexing modes. Indexing contract:
-// draws[i] is draw i of THIS partition (already advanced past its first draw); with
-// sharedBindings == 0 draw i's slot j is bindings[i * bindingCount + j], otherwise every draw
-// reads bindings[j]. The SRV table is always built from bindings[j], because the JVM only takes
-// the bundle path once every draw in the batch shares one SRV set.
 int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, int32_t baseSlot,
                         int32_t bindingCount, int32_t sharedBindings, const mcdr_binding_slot* bindings,
                         const mcdr_partition_draw* draws, int32_t drawCount, const char* what) {
     const int bcount = bindingCount;
     const int n = drawCount;
 
-    // CBV -> root parameter index (dense, in binding order); SRV -> SRV table index.
     int cbvCount = 0;
     int srvCount = 0;
     for (int j = 0; j < bcount; ++j) {
@@ -75,7 +74,6 @@ int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, in
         }
     }
 
-    // Write the SRV block and its table once for the whole partition, not per draw.
     if (srvCount > 0) {
         int s = 0;
         for (int j = 0; j < bcount; ++j) {
@@ -95,9 +93,6 @@ int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, in
         r->setDescriptorTable(static_cast<UINT>(cbvCount), a->gpuHandle(static_cast<UINT>(baseSlot)));
     }
 
-    // Constant-CBV hoisting: usually only one CBV of a batch varies per draw, the rest are set
-    // once before the loop. Bit i of varyMask = the i-th CBV binding varies; above 64 bindings the
-    // optimisation is skipped. A shared block cannot vary by construction.
     UINT64 varyMask = 0;
     if (sharedBindings) {
     } else if (cbvCount <= 64) {
@@ -120,7 +115,6 @@ int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, in
         varyMask = ~static_cast<UINT64>(0);
     }
 
-    // Constant CBVs: set once before the loop.
     if (!sharedBindings) {
         int ci = 0;
         for (int j = 0; j < bcount; ++j) {
@@ -151,8 +145,6 @@ int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, in
         }
     }
 
-    // The batch is uniformly one VB + one IB, so probe for that and hoist the two IASet* calls
-    // out of the loop.
     bool vbIbUniform = true;
     if (!sharedBindings) {
         for (int i = 1; i < n; ++i) {
@@ -169,8 +161,6 @@ int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, in
 
     for (int i = 0; i < n; ++i) {
         if (!sharedBindings) {
-            // CBVs go through root descriptors, so there are zero descriptor-heap writes per
-            // draw; only the varying ones are re-issued.
             int cbvIdx = 0;
             for (int j = 0; j < bcount; ++j) {
                 if (bindings[j].type != 0) {
@@ -222,8 +212,6 @@ int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, in
             D3D12_VERTEX_BUFFER_VIEW vbv{};
             vbv.BufferLocation = vb->resource->GetGPUVirtualAddress() + static_cast<UINT64>(voff);
             vbv.SizeInBytes = static_cast<UINT>(vb->size - static_cast<UINT64>(voff));
-            // The pipeline's corrected stride wins over the Java-supplied value, because Java's
-            // getVertexSize() is wrong for some pipelines.
             UINT effStride = static_cast<UINT>(draws[i].vertexStride);
             const UINT corrected = r->correctedStride(draws[i].vertexSlot);
             if (corrected > 0) {
@@ -234,14 +222,12 @@ int32_t recordPartition(PartitionedDescriptorAllocator* a, BundleRecorder* r, in
         }
 
         r->drawIndexedInstanced(static_cast<UINT>(draws[i].indexCount), 1,
-                                static_cast<UINT>(draws[i].firstIndex), static_cast<INT>(draws[i].baseVertex),
+                                static_cast<UINT>(draws[i].firstIndex), draws[i].baseVertex,
                                 0);
     }
     return 1;
 }
 
-// Shared body of the three barrier pre-passes: one apply() per object, null or wrong-kind entries
-// are skipped, count <= 0 is a no-op success.
 template <typename Fn>
 int32_t prepareObjects(mcdr_command_ctx* ctx, mcdr_object* const* objects, int32_t count, const char* what,
                        Fn&& apply) {
@@ -257,13 +243,6 @@ int32_t prepareObjects(mcdr_command_ctx* ctx, mcdr_object* const* objects, int32
     return 1;
 }
 
-}  // namespace
-
-// Per-slot corrected stride captured by setCorrectedStride from the Dx12Pipeline handed in
-// mcdr_dx12AsyncBundleSetPipelineState (this module does not import the device module).
-UINT BundleRecorder::correctedStride(int slot) const {
-    auto it = m_correctedStrides.find(slot);
-    return it == m_correctedStrides.end() ? 0u : it->second;
 }
 
 extern "C" {
@@ -277,30 +256,25 @@ mcdr_desc_alloc* MCDR_CALL mcdr_dx12AsyncDescriptorCreate(int32_t workerCount) {
     }
     const D3D12_DESCRIPTOR_HEAP_DESC desc = dc.drawHeap->GetDesc();
     auto* alloc = new PartitionedDescriptorAllocator();
-    // 全限定 mcdr::abi:: 见 abi_mesh.cpp 同处的说明：ADL 不会把 mcdr::abi 拉进来。
     if (const auto r = alloc->init(dc.device.Get(), dc.drawHeap.Get(), desc.NumDescriptors,
                                    static_cast<UINT>(workerCount), kAsyncSyncRingReserve);
         !r) {
-        // describe(e) == "<where>: <message>"，故前缀仍是原来的 init failed，后面多了真实失败原因。
         mcdr::abi::setLastError("mcdr_dx12AsyncDescriptorCreate",
                                 "PartitionedDescriptorAllocator::init failed: " +
-                                    mcdr::describe(r.error()));
+                                mcdr::describe(r.error()));
         logFail("dx12AsyncDescriptorCreate: init");
         delete alloc;
         return nullptr;
     }
-    // The sync ring's slots at the start of each frame section; pushDescriptors/blitBindSourceTexture
-    // must not overwrite worker descriptors. Must equal the reservedPerSection passed to init().
     dc.syncRingReserve = kAsyncSyncRingReserve;
-    return alloc;
+    return reinterpret_cast<mcdr_desc_alloc*>(alloc);
 }
 
 void MCDR_CALL mcdr_dx12AsyncDescriptorDestroy(mcdr_desc_alloc* alloc) {
     if (alloc != nullptr) {
-        // Async partitioning goes offline, so the sync path may use the whole drawHeap section.
         deviceContext().syncRingReserve = 0;
     }
-    delete alloc;
+    delete descriptorAllocator(alloc);
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncDescriptorRegionBase(mcdr_desc_alloc* alloc, int32_t frameSlot,
@@ -308,7 +282,8 @@ int32_t MCDR_CALL mcdr_dx12AsyncDescriptorRegionBase(mcdr_desc_alloc* alloc, int
     if (!alloc) {
         return -1;
     }
-    const UINT base = alloc->regionBaseSlot(static_cast<UINT>(frameSlot), static_cast<UINT>(worker));
+    const UINT base = descriptorAllocator(alloc)->regionBaseSlot(static_cast<UINT>(frameSlot),
+                                                                 static_cast<UINT>(worker));
     return base == UINT_MAX ? -1 : static_cast<int32_t>(base);
 }
 
@@ -317,14 +292,14 @@ int32_t MCDR_CALL mcdr_dx12AsyncDescriptorAllocate(mcdr_desc_alloc* alloc, int32
     if (!alloc || count <= 0) {
         return -1;
     }
-    const UINT slot =
-        alloc->allocate(static_cast<UINT>(frameSlot), static_cast<UINT>(worker), static_cast<UINT>(count));
+    const UINT slot = descriptorAllocator(alloc)->allocate(
+        static_cast<UINT>(frameSlot), static_cast<UINT>(worker), static_cast<UINT>(count));
     return slot == UINT_MAX ? -1 : static_cast<int32_t>(slot);
 }
 
 void MCDR_CALL mcdr_dx12AsyncDescriptorResetFrame(mcdr_desc_alloc* alloc, int32_t frameSlot) {
     if (alloc) {
-        alloc->resetFrame(static_cast<UINT>(frameSlot));
+        descriptorAllocator(alloc)->resetFrame(static_cast<UINT>(frameSlot));
     }
 }
 
@@ -332,7 +307,7 @@ uint64_t MCDR_CALL mcdr_dx12AsyncDescriptorGpuHandle(mcdr_desc_alloc* alloc, int
     if (!alloc || slot < 0) {
         return 0;
     }
-    return static_cast<uint64_t>(alloc->gpuHandle(static_cast<UINT>(slot)).ptr);
+    return descriptorAllocator(alloc)->gpuHandle(static_cast<UINT>(slot)).ptr;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncDescriptorWriteCBV(mcdr_desc_alloc* alloc, int32_t slot, mcdr_object* buffer,
@@ -344,13 +319,13 @@ int32_t MCDR_CALL mcdr_dx12AsyncDescriptorWriteCBV(mcdr_desc_alloc* alloc, int32
     if (slot < 0 || offset < 0 || size < 0) {
         return 0;
     }
-    // Descriptor-heap CBV, same 256-byte address rule as the root-descriptor paths.
     if ((buf->resource->GetGPUVirtualAddress() + static_cast<UINT64>(offset)) % 256ULL != 0) {
         return mcdr::abi::failWith("mcdr_dx12AsyncDescriptorWriteCBV",
-                                   "CBV is not 256-byte aligned (buffer offset=" + std::to_string(offset) + ")");
+                                   "CBV is not 256-byte aligned (buffer offset=" + std::to_string(offset) +
+                                   ")");
     }
-    return alloc->writeCBV(static_cast<UINT>(slot), buf->resource.Get(), static_cast<UINT64>(offset),
-                           static_cast<UINT64>(size))
+    return descriptorAllocator(alloc)->writeCBV(static_cast<UINT>(slot), buf->resource.Get(),
+                                                static_cast<UINT64>(offset), static_cast<UINT64>(size))
                ? 1
                : 0;
 }
@@ -360,7 +335,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncDescriptorWriteSRV(mcdr_desc_alloc* alloc, int32
     if (!alloc || !v || v->cpuHandle.ptr == 0 || slot < 0) {
         return mcdr::abi::failWith("mcdr_dx12AsyncDescriptorWriteSRV", "invalid args");
     }
-    return alloc->writeDescriptor(static_cast<UINT>(slot), v->cpuHandle) ? 1 : 0;
+    return descriptorAllocator(alloc)->writeDescriptor(static_cast<UINT>(slot), v->cpuHandle) ? 1 : 0;
 }
 
 mcdr_bundle_pool* MCDR_CALL mcdr_dx12AsyncBundlePoolCreate(int32_t workerCount) {
@@ -371,8 +346,6 @@ mcdr_bundle_pool* MCDR_CALL mcdr_dx12AsyncBundlePoolCreate(int32_t workerCount) 
         return nullptr;
     }
     auto* pool = new BundleRecorderPool();
-    // A bundle records SetGraphicsRootDescriptorTable, so it must bind a shader-visible heap
-    // itself: pass the same (non-owned) drawHeap the parent command list uses.
     if (const auto r = pool->init(dc.device.Get(), dc.drawHeap.Get(), static_cast<UINT>(workerCount),
                                   dc.cmdSigIndexed.Get(), dc.cmdSigNonIndexed.Get());
         !r) {
@@ -382,14 +355,14 @@ mcdr_bundle_pool* MCDR_CALL mcdr_dx12AsyncBundlePoolCreate(int32_t workerCount) 
         delete pool;
         return nullptr;
     }
-    return pool;
+    return reinterpret_cast<mcdr_bundle_pool*>(pool);
 }
 
-void MCDR_CALL mcdr_dx12AsyncBundlePoolDestroy(mcdr_bundle_pool* pool) { delete pool; }
+void MCDR_CALL mcdr_dx12AsyncBundlePoolDestroy(mcdr_bundle_pool* pool) { delete bundlePool(pool); }
 
 int32_t MCDR_CALL mcdr_dx12AsyncBundleBegin(mcdr_bundle_pool* pool, int32_t worker, int32_t frameSlot,
                                             uint64_t frameValue) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     if (!r || frameSlot < 0 || !r->begin(static_cast<UINT>(frameSlot), frameValue)) {
         return mcdr::abi::failWith("mcdr_dx12AsyncBundleBegin", "begin failed");
     }
@@ -397,7 +370,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleBegin(mcdr_bundle_pool* pool, int32_t work
 }
 
 uint64_t MCDR_CALL mcdr_dx12AsyncBundleEnd(mcdr_bundle_pool* pool, int32_t worker) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     if (!r) {
         return 0;
     }
@@ -406,7 +379,7 @@ uint64_t MCDR_CALL mcdr_dx12AsyncBundleEnd(mcdr_bundle_pool* pool, int32_t worke
 
 int32_t MCDR_CALL mcdr_dx12AsyncBundleSetPipelineState(mcdr_bundle_pool* pool, int32_t worker,
                                                        mcdr_pipeline* pipeline, int32_t hasDepth) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     Dx12Pipeline* pl = pipeline;
     if (!r || !pl) {
         return mcdr::abi::failWith("mcdr_dx12AsyncBundleSetPipelineState", "invalid args");
@@ -421,8 +394,6 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleSetPipelineState(mcdr_bundle_pool* pool, i
     r->setRootSignature(pl->rootSignature.Get());
     r->setPipelineState(pso);
     r->setPrimitiveTopology(bundlePrimitiveTopology(pl->topology));
-    // Remember the pipeline's corrected per-slot strides so setVertexBuffer can apply the same
-    // override the sync path uses.
     for (const auto& kv : pl->vertexStrides) {
         r->setCorrectedStride(kv.first, kv.second);
     }
@@ -431,7 +402,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleSetPipelineState(mcdr_bundle_pool* pool, i
 
 int32_t MCDR_CALL mcdr_dx12AsyncBundleSetDescriptorTable(mcdr_bundle_pool* pool, int32_t worker, int32_t slot,
                                                          uint64_t gpuHandle) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     if (!r) {
         return mcdr::abi::failWith("mcdr_dx12AsyncBundleSetDescriptorTable", "invalid recorder");
     }
@@ -443,7 +414,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleSetDescriptorTable(mcdr_bundle_pool* pool,
 
 int32_t MCDR_CALL mcdr_dx12AsyncBundleSetVertexBuffer(mcdr_bundle_pool* pool, int32_t worker, int32_t slot,
                                                       mcdr_object* buffer, int64_t offset, int32_t stride) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     Dx12Object* buf = buffer;
     if (!r || !buf || buf->kind != Dx12Object::Kind::Buffer || !buf->resource || slot < 0 || offset < 0
         || offset >= buf->size) {
@@ -452,8 +423,6 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleSetVertexBuffer(mcdr_bundle_pool* pool, in
     D3D12_VERTEX_BUFFER_VIEW vb{};
     vb.BufferLocation = buf->resource->GetGPUVirtualAddress() + static_cast<UINT64>(offset);
     vb.SizeInBytes = static_cast<UINT>(buf->size - offset);
-    // Match the sync setVertexBuffer: prefer the pipeline's corrected stride, because Java's
-    // getVertexSize() does not equal the real vertex pitch on every pipeline.
     UINT effectiveStride = static_cast<UINT>(stride);
     const UINT corrected = r->correctedStride(slot);
     if (corrected > 0) {
@@ -466,7 +435,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleSetVertexBuffer(mcdr_bundle_pool* pool, in
 
 int32_t MCDR_CALL mcdr_dx12AsyncBundleSetIndexBuffer(mcdr_bundle_pool* pool, int32_t worker,
                                                      mcdr_object* buffer, int32_t indexType) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     Dx12Object* buf = buffer;
     if (!r || !buf || buf->kind != Dx12Object::Kind::Buffer || !buf->resource) {
         return mcdr::abi::failWith("mcdr_dx12AsyncBundleSetIndexBuffer", "invalid args");
@@ -482,12 +451,12 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleSetIndexBuffer(mcdr_bundle_pool* pool, int
 int32_t MCDR_CALL mcdr_dx12AsyncBundleDrawIndexed(mcdr_bundle_pool* pool, int32_t worker, int32_t indexCount,
                                                   int32_t instanceCount, int32_t firstIndex,
                                                   int32_t baseVertex, int32_t firstInstance) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     if (!r) {
         return 0;
     }
     r->drawIndexedInstanced(static_cast<UINT>(indexCount), static_cast<UINT>(instanceCount),
-                            static_cast<UINT>(firstIndex), static_cast<INT>(baseVertex),
+                            static_cast<UINT>(firstIndex), baseVertex,
                             static_cast<UINT>(firstInstance));
     return 1;
 }
@@ -495,7 +464,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleDrawIndexed(mcdr_bundle_pool* pool, int32_
 int32_t MCDR_CALL mcdr_dx12AsyncBundleDraw(mcdr_bundle_pool* pool, int32_t worker, int32_t vertexCount,
                                            int32_t instanceCount, int32_t firstVertex,
                                            int32_t firstInstance) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     if (!r) {
         return 0;
     }
@@ -507,7 +476,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleDraw(mcdr_bundle_pool* pool, int32_t worke
 int32_t MCDR_CALL mcdr_dx12AsyncBundleDrawIndexedIndirect(mcdr_bundle_pool* pool, int32_t worker,
                                                           mcdr_object* commands, int64_t offset,
                                                           int32_t drawCount) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     Dx12Object* cmds = commands;
     if (!r || !cmds || cmds->kind != Dx12Object::Kind::Buffer || !cmds->resource) {
         return mcdr::abi::failWith("mcdr_dx12AsyncBundleDrawIndexedIndirect", "invalid args");
@@ -524,19 +493,18 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleRecordPartition(mcdr_desc_alloc* alloc, mc
                                                       int32_t sharedBindings,
                                                       const mcdr_binding_slot* bindings,
                                                       const mcdr_partition_draw* draws, int32_t drawCount) {
-    BundleRecorder* r = pool ? pool->recorder(static_cast<UINT>(worker)) : nullptr;
+    BundleRecorder* r = pool ? bundlePool(pool)->recorder(static_cast<UINT>(worker)) : nullptr;
     if (!alloc || !r || bindingCount <= 0 || drawCount <= 0 || baseSlot < 0 || !bindings || !draws) {
         return mcdr::abi::failWith("mcdr_dx12AsyncBundleRecordPartition", "invalid args");
     }
-    const int32_t ok = recordPartition(alloc, r, baseSlot, bindingCount, sharedBindings, bindings, draws,
-                                       drawCount, "dx12AsyncBundleRecordPartition");
+    const int32_t ok = recordPartition(descriptorAllocator(alloc), r, baseSlot, bindingCount,
+                                       sharedBindings, bindings, draws, drawCount,
+                                       "dx12AsyncBundleRecordPartition");
     if (!ok) {
         mcdr::abi::setLastError("mcdr_dx12AsyncBundleRecordPartition", "invalid buffer/view in partition");
     }
     return ok;
 }
-
-// Fence manager
 
 mcdr_fence_mgr* MCDR_CALL mcdr_dx12AsyncFenceCreate(void) {
     DeviceContext& dc = deviceContext();
@@ -553,25 +521,26 @@ mcdr_fence_mgr* MCDR_CALL mcdr_dx12AsyncFenceCreate(void) {
         delete mgr;
         return nullptr;
     }
-    return mgr;
+    return reinterpret_cast<mcdr_fence_mgr*>(mgr);
 }
 
-void MCDR_CALL mcdr_dx12AsyncFenceDestroy(mcdr_fence_mgr* manager) { delete manager; }
+void MCDR_CALL mcdr_dx12AsyncFenceDestroy(mcdr_fence_mgr* manager) { delete fenceManager(manager); }
 
 int32_t MCDR_CALL mcdr_dx12AsyncFenceSignal(mcdr_fence_mgr* manager, uint64_t value) {
-    return (manager && manager->signal(value)) ? 1 : 0;
+    return (manager && fenceManager(manager)->signal(value)) ? 1 : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncFenceWait(mcdr_fence_mgr* manager, uint64_t value, int64_t timeoutMs) {
     if (!manager) {
         return 0;
     }
-    // timeoutMs == 0 means wait forever; a negative value means the same.
-    return manager->waitFence(value, static_cast<UINT64>(timeoutMs < 0 ? 0 : timeoutMs)) ? 1 : 0;
+    return fenceManager(manager)->waitFence(value, static_cast<UINT64>(timeoutMs < 0 ? 0 : timeoutMs))
+               ? 1
+               : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncFenceIsComplete(mcdr_fence_mgr* manager, uint64_t value) {
-    return (manager && manager->isFenceComplete(value)) ? 1 : 0;
+    return (manager && fenceManager(manager)->isFenceComplete(value)) ? 1 : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncFenceRegisterCallback(mcdr_fence_mgr* manager, uint64_t value,
@@ -580,44 +549,33 @@ int32_t MCDR_CALL mcdr_dx12AsyncFenceRegisterCallback(mcdr_fence_mgr* manager, u
     if (!manager || !cb) {
         return mcdr::abi::failWith("mcdr_dx12AsyncFenceRegisterCallback", "invalid args");
     }
-    // The callback fires on the monitor thread, outside the registry lock, so it may re-register
-    // or unregister. The stub must not throw: an escaping exception out of an upcall terminates
-    // the JVM, so the Java side wraps it with MethodHandles.catchException.
-    manager->registerCallback(
+    fenceManager(manager)->registerCallback(
         value, [cb, userHandle](UINT64 v, bool ok) { cb(userHandle, v, ok ? 1 : 0); },
         static_cast<UINT64>(timeoutMs < 0 ? 0 : timeoutMs));
     return 1;
 }
-
-// Executing bundles on an existing (synchronous) command list.
-// The main list stays the only place for render-pass boundaries, viewport/scissor, clears, copies and
-// barriers; draw-dense regions are recorded into bundles and replayed here in order.
 
 int32_t MCDR_CALL mcdr_dx12AsyncCurrentFrameSlot(mcdr_command_ctx* ctx) {
     return ctx ? static_cast<int32_t>(currentDrawFrameSlot(ctx)) : -1;
 }
 
 uint64_t MCDR_CALL mcdr_dx12AsyncCurrentFrameValue(mcdr_command_ctx* ctx) {
-    // The raw frame number (ctx->fenceValue): the slot comes from (frameSlot, batch) but the allocator
-    // needs the raw number to tell "a new frame" from "the same slot came round again". ~0 (JVM -1) = null ctx.
-    return ctx ? static_cast<uint64_t>(ctx->fenceValue) : ~static_cast<uint64_t>(0);
+    return ctx ? ctx->fenceValue : ~static_cast<uint64_t>(0);
 }
 
 int32_t MCDR_CALL mcdr_dx12ExecuteBundle(mcdr_command_ctx* ctx, uint64_t bundle) {
-    auto* b = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(bundle));
+    auto* b = reinterpret_cast<ID3D12GraphicsCommandList*>(bundle);
     if (!ctx || !ctx->commandList || !ctx->listOpen || !b) {
         return mcdr::abi::failWith("mcdr_dx12ExecuteBundle", "invalid args");
     }
     ctx->commandList->ExecuteBundle(b);
-    // A PSO/root signature set inside a bundle does not roll back to the parent list, so the
-    // parent's binding state is no longer knowable — invalidate the setPipeline fast path.
+    if (ctx->activeDepthTarget) invalidateTerrainOcclusion(ctx, ctx->activeDepthTarget->resource.Get());
+    restoreGraphicsInputAssembly(ctx);
+    invalidateGraphicsInputBindings(ctx, false);
     ctx->cachedPso = nullptr;
     return 1;
 }
 
-// Main-list only: the batch's CBV buffers go to VERTEX_AND_CONSTANT_BUFFER before the bundles
-// are dispatched, because a bundle may not contain a ResourceBarrier. Same semantics as
-// pushDescriptors' type == 0 handling; a matching state is a no-op.
 int32_t MCDR_CALL mcdr_dx12AsyncPrepareCBVBuffers(mcdr_command_ctx* ctx, mcdr_object* const* buffers,
                                                   int32_t count) {
     return prepareObjects(ctx, buffers, count, "mcdr_dx12AsyncPrepareCBVBuffers", [ctx](mcdr_object* o) {
@@ -629,8 +587,6 @@ int32_t MCDR_CALL mcdr_dx12AsyncPrepareCBVBuffers(mcdr_command_ctx* ctx, mcdr_ob
     });
 }
 
-// Same reason: the batch's index buffers go to INDEX_BUFFER. Vertex buffers ride along with
-// PrepareCBVBuffers because their target state equals a CBV's.
 int32_t MCDR_CALL mcdr_dx12AsyncPrepareIndexBuffers(mcdr_command_ctx* ctx, mcdr_object* const* buffers,
                                                     int32_t count) {
     return prepareObjects(ctx, buffers, count, "mcdr_dx12AsyncPrepareIndexBuffers", [ctx](mcdr_object* o) {
@@ -642,8 +598,6 @@ int32_t MCDR_CALL mcdr_dx12AsyncPrepareIndexBuffers(mcdr_command_ctx* ctx, mcdr_
     });
 }
 
-// Same reason: the batch's sampled views go to PIXEL/NON_PIXEL_SHADER_RESOURCE, matching
-// pushDescriptors' type == 1 handling; a view without a sourceTexture is skipped.
 int32_t MCDR_CALL mcdr_dx12AsyncPrepareTextureViews(mcdr_command_ctx* ctx, mcdr_object* const* views,
                                                     int32_t count) {
     return prepareObjects(ctx, views, count, "mcdr_dx12AsyncPrepareTextureViews", [ctx](mcdr_object* o) {
@@ -653,7 +607,7 @@ int32_t MCDR_CALL mcdr_dx12AsyncPrepareTextureViews(mcdr_command_ctx* ctx, mcdr_
         }
         transitionTextureTo(ctx, v->sourceTexture,
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     });
 }
 
@@ -672,21 +626,21 @@ mcdr_executor* MCDR_CALL mcdr_dx12AsyncExecutorCreate(void) {
         delete exec;
         return nullptr;
     }
-    return exec;
+    return reinterpret_cast<mcdr_executor*>(exec);
 }
 
-void MCDR_CALL mcdr_dx12AsyncExecutorDestroy(mcdr_executor* executor) { delete executor; }
+void MCDR_CALL mcdr_dx12AsyncExecutorDestroy(mcdr_executor* executor) { delete commandExecutor(executor); }
 
 int32_t MCDR_CALL mcdr_dx12AsyncExecutorTryBeginFrame(mcdr_executor* executor) {
-    return (executor && executor->tryBeginFrame()) ? 1 : 0;
+    return (executor && commandExecutor(executor)->tryBeginFrame()) ? 1 : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncExecutorAddBundle(mcdr_executor* executor, uint64_t bundle) {
     if (!executor) {
         return 0;
     }
-    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(static_cast<uintptr_t>(bundle));
-    return executor->addBundle(list) ? 1 : 0;
+    auto* list = reinterpret_cast<ID3D12GraphicsCommandList*>(bundle);
+    return commandExecutor(executor)->addBundle(list) ? 1 : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncExecutorAddTransition(mcdr_executor* executor, mcdr_object* object,
@@ -695,22 +649,23 @@ int32_t MCDR_CALL mcdr_dx12AsyncExecutorAddTransition(mcdr_executor* executor, m
     if (!executor || !obj || !obj->resource) {
         return mcdr::abi::failWith("mcdr_dx12AsyncExecutorAddTransition", "invalid args");
     }
-    return executor->addTransition(obj->resource.Get(), static_cast<D3D12_RESOURCE_STATES>(stateBefore),
-                                   static_cast<D3D12_RESOURCE_STATES>(stateAfter))
+    return commandExecutor(executor)->addTransition(
+               obj->resource.Get(), static_cast<D3D12_RESOURCE_STATES>(stateBefore),
+               static_cast<D3D12_RESOURCE_STATES>(stateAfter))
                ? 1
                : 0;
 }
 
 uint64_t MCDR_CALL mcdr_dx12AsyncExecutorEndFrame(mcdr_executor* executor) {
-    return executor ? static_cast<uint64_t>(executor->endFrame()) : 0;
+    return executor ? commandExecutor(executor)->endFrame() : 0;
 }
 
 uint64_t MCDR_CALL mcdr_dx12AsyncExecutorLastFenceValue(mcdr_executor* executor) {
-    return executor ? static_cast<uint64_t>(executor->lastFenceValue()) : 0;
+    return executor ? commandExecutor(executor)->lastFenceValue() : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncExecutorIsFrameInProgress(mcdr_executor* executor) {
-    return (executor && executor->isFrameInProgress()) ? 1 : 0;
+    return (executor && commandExecutor(executor)->isFrameInProgress()) ? 1 : 0;
 }
 
 int32_t MCDR_CALL mcdr_dx12AsyncExecutorWaitFrame(mcdr_executor* executor, uint64_t fenceValue,
@@ -718,7 +673,10 @@ int32_t MCDR_CALL mcdr_dx12AsyncExecutorWaitFrame(mcdr_executor* executor, uint6
     if (!executor) {
         return 0;
     }
-    return executor->waitForFrame(fenceValue, static_cast<UINT64>(timeoutMs < 0 ? 0 : timeoutMs)) ? 1 : 0;
+    return commandExecutor(executor)->waitForFrame(
+               fenceValue, static_cast<UINT64>(timeoutMs < 0 ? 0 : timeoutMs))
+               ? 1
+               : 0;
 }
 
-}  // extern "C"
+}

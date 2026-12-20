@@ -20,8 +20,8 @@
       2. DLSS：导入库在上游 lib\Windows_x86_64\x64\，vcxproj 直接指向那里；
          运行时 nvngx_*.dll 不在上游仓库里，必须是 MCDR\lib\dlss\ 下单独准备的那份
          （git 不记录，见 .gitignore 的 /lib/）。
-      3. NRD：上游不带预编译静态库，Lib\x64\<cfg>\NRD.lib 与 ShaderMakeBlob.lib
-         需用 external\nrd 的 CMake 工程编译后放进去（本脚本缺失时只报命令，不自动编）。
+      3. NRD：用 build-nrd.ps1 生成 build\nrd\lib\<cfg> 下的 NRD.lib 与
+         ShaderMakeBlob.lib（本脚本缺失时只报命令，不自动编）。
       4. FidelityFX：头文件/导入库从 Kits\FidelityFX\api\include\ 与
          Kits\FidelityFX\signedbin\ 同步到 external\fidelityfx\include|lib\
          （派生目录，已 gitignore）；运行时 amd_fidelityfx_*.dll 同样在
@@ -68,15 +68,15 @@ foreach ($s in @('dlss','nrd','xess','fidelityfx','nrc')) {
 $dlssLib = Join-Path $ext 'dlss\lib\Windows_x86_64\x64'
 if (Test-Path $dlssLib) { Ok "DLSS 导入库就位" } else { Bad "缺少 $dlssLib（子模块未初始化？）" }
 
-'== 3) NRD 预编译静态库（上游不带，需自行编译）=='
-foreach ($cfg in @('Release','Debug')) {
-    $nrdLib = Join-Path $ext "nrd\Lib\x64\$cfg\NRD.lib"
-    if (Test-Path $nrdLib) { Ok "NRD.lib ($cfg) 就位" }
-    else {
-        Bad "缺少 $nrdLib"
-        Say "用 CMake 编译 external\nrd，再把 NRD.lib 与 ShaderMakeBlob.lib 放进 Lib\x64\<cfg>\；"
-        Say "参考：cmake -S external\nrd -B external\nrd\_build -A x64 -DNRD_BUILD_SHARED_LIBS=OFF 然后 cmake --build external\nrd\_build --config Release"
-    }
+'== 3) NRD 静态库 =='
+foreach ($configuration in @('Release', 'Debug')) {
+    $nrdLibraryDirectory = Join-Path $root "build\nrd\lib\$configuration"
+    $nrdLibraries = 'NRD.lib', 'ShaderMakeBlob.lib'
+    $missing = $nrdLibraries | Where-Object { -not (Test-Path -LiteralPath (Join-Path $nrdLibraryDirectory $_)) }
+    if ($missing) {
+        Bad "缺少 NRD 静态库 ($configuration)：$($missing -join ', ')"
+        Say "运行 .\scripts\build-nrd.ps1 -Configuration $configuration"
+    } else { Ok "NRD 静态库 ($configuration) 就位" }
 }
 
 '== 4) FidelityFX 头/导入库同步 + 运行时 DLL 检查 =='

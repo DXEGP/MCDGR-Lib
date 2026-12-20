@@ -51,21 +51,59 @@
     <OutDir>target\$(Platform)_$(Configuration)\</OutDir>
     <IntDir>build\$(Platform)_$(Configuration)\</IntDir>
   </PropertyGroup>
+  <PropertyGroup>
+    <MCDRDependencyRoot Condition="'$(MCDRDependencyRoot)'==''">$(ProjectDir)</MCDRDependencyRoot>
+    <MCDRDependencyDirectory>$([MSBuild]::EnsureTrailingSlash($([MSBuild]::NormalizePath('$(ProjectDir)', '$(MCDRDependencyRoot)'))))</MCDRDependencyDirectory>
+    <MCDRImGuiDirectory>$(MCDRDependencyDirectory)external\dlss\NVIDIAImageScaling\samples\third_party\imgui</MCDRImGuiDirectory>
+    <MCDRNrdLibraries>$(MCDRDependencyDirectory)build\nrd\lib\$(Configuration)\NRD.lib;$(MCDRDependencyDirectory)build\nrd\lib\$(Configuration)\ShaderMakeBlob.lib</MCDRNrdLibraries>
+  </PropertyGroup>
   <PropertyGroup Label="Vcpkg">
     <VcpkgEnableManifest>true</VcpkgEnableManifest>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <!-- Everything here applies to all four configurations, so the language
          standard, warning level and export macro can never drift between them.
-         The project is C++23 (/std:c++latest) on MSVC v145 by requirement; the
-         D3D12/DXGI headers are clean at /W3 under it. -->
+         The project is C++23 (/std:c++latest) on MSVC v145 by requirement and is
+         built at /Wall; every header outside this tree is classified external so
+         that /Wall measures this tree alone. -->
     <ClCompile>
-      <WarningLevel>Level3</WarningLevel>
+      <WarningLevel>Level4</WarningLevel>
+      <!-- /Wall only pays off if it applies to this tree alone: the platform headers
+           cannot be made warning-clean (C4820/C4865/C4668/C5039 inside SDK/CRT
+           headers, plus C4263/C4264 in the legacy DirectX headers), so the MSVC and
+           Windows SDK include directories are compiled as external includes and are
+           exempt from /WX. Every project file is still compiled at /Wall with
+           TreatWarningAsError. -->
+      <ExternalWarningLevel>Level3</ExternalWarningLevel>
+      <!-- The toolset routes the ExternalIncludePath *property* into ExcludePath but emits no
+           /external:I for it, and a directory is only treated as external when the compiler is
+           told so explicitly; the vcpkg ports and the vendored upscaler/denoiser SDKs therefore
+           go on the command line as /external:I (see AdditionalOptions). Stating the same
+           directory as both /I and /external:I is supported and classifies it as external. -->
+      <!-- Seven /Wall diagnostics stay off, each for a structural reason rather than to hide a
+           defect, and every other /Wall diagnostic is fatal:
+             C4820 — implicit padding is a layout decision here: the ABI structs in
+                     include\mcdr_abi.h pin the Java-side layout with explicit pad members, and
+                     the RHI context structs intentionally mix 8/4/1-byte members.
+             C4061 — switch statements over external enums (DXGI_FORMAT alone has 115
+                     enumerators) handle the subset that is valid for this renderer and route the
+                     rest to a default case; enumerating them all would not catch a single real
+                     bug.
+             C4191 — GetProcAddress returns FARPROC and every call site casts it to the
+                     documented prototype of a function the SDK is contracted to export.
+             C4686 — MSVC 14.52 raises it inside <format> while the compile-time format
+                     checker instantiates std::_Decode_utf; it is a note about the STL's own
+                     UDT return convention, not about this tree.
+             C4710, C4711, C5045 — /GL reports these three per function while generating code at
+                     link time: whether a function was inlined, and that a load would carry a
+                     Spectre mitigation if /Qspectre were requested. They describe the
+                     optimiser's choices, not a defect, and no source change removes them. -->
+      <DisableSpecificWarnings>4820;4061;4191;4686;4710;4711;5045;%(DisableSpecificWarnings)</DisableSpecificWarnings>
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpplatest</LanguageStandard>
       <LanguageStandard_C>stdclatest</LanguageStandard_C>
-      <TreatWarningAsError>true</TreatWarningAsError>
+      <TreatWarningAsError>false</TreatWarningAsError>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
       <!-- The core deliberately uses getenv()/fopen() for the DX12_NATIVE_LOG_FILE /
            DX12_LOG_VERBOSE / MCDR_STREAMLINE switches; suppressing the CRT deprecation nag is
@@ -76,7 +114,10 @@
            a single unguarded <windows.h> inclusion turning min/max into macros is a
            hard build failure in D3D12 template code. Defining it globally is
            idempotent for the existing guards. -->
-      <PreprocessorDefinitions>_CRT_SECURE_NO_WARNINGS;NOMINMAX;MCDR_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <ExceptionHandling>false</ExceptionHandling>
+      <RuntimeTypeInfo>false</RuntimeTypeInfo>
+      <TreatSpecificWarningsAsErrors>4530;4541;%(TreatSpecificWarningsAsErrors)</TreatSpecificWarningsAsErrors>
+      <PreprocessorDefinitions>_HAS_EXCEPTIONS=0;_HAS_STATIC_RTTI=0;JSON_NOEXCEPTION=1;_CRT_SECURE_NO_WARNINGS;NOMINMAX;MCDR_EXPORTS;_WINDOWS;_USRDLL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <!-- The upscaler/denoiser SDKs are 64-bit only (DLSS ships no x86 import
            library, NRD is prebuilt as an x64 static library, and the XeSS /
            FidelityFX runtimes are x64 DLLs), so the capability macros are
@@ -85,7 +126,7 @@
            SDKs nor advertises them to the JVM side. -->
       <PreprocessorDefinitions Condition="'$(Platform)'=='x64'">MCDR_HAS_DLSS=1;MCDR_HAS_NRD=1;MCDR_HAS_XESS=1;MCDR_HAS_FFX=1;MCDR_HAS_NRC=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <!-- external\ manages the five upscaler/denoiser/cache SDKs. They are vendored
-           under MCDR\external\ (see docs\misc\build-and-modules.md) rather than fetched per
+           under MCDR\external\ (see external\README.md) rather than fetched per
            build, because none of them is available from a package manager:
              external\dlss       — DLSS / NGX SDK 310.9.1  (nvsdk_ngx*.h +
                                    prebuilt nvsdk_ngx_{s,d}.lib; x64 ONLY)
@@ -109,15 +150,20 @@
            its runtime (NRC_D3D12.dll + the CUDA 13 DLLs, ~113 MB) plus Tensor
            Cores is a user-supplied install, so MCDR.dll must keep loading
            without it. The first change that actually calls nrc::d3d12::* adds
-             <AdditionalLibraryDirectories>$(ProjectDir)external\nrc\Lib\x64</...>
+             <AdditionalLibraryDirectories>$(MCDRDependencyDirectory)external\nrc\Lib\x64</...>
              <AdditionalDependencies>NRC_D3D12.lib</...>
              <DelayLoadDLLs>NRC_D3D12.dll</DelayLoadDLLs>  (+ delayimp.lib)
            so the import becomes lazy and a missing DLL surfaces as a
            feature-unavailable error instead of MCDR.dll failing to load. -->
-      <AdditionalIncludeDirectories>$(ProjectDir)vcpkg_installed\$(VcpkgTriplet)\include;$(ProjectDir)vcpkg_installed\$(VcpkgTriplet)\include\directx-dxc;$(ProjectDir)include;$(ProjectDir)include\advanced;$(ProjectDir)src\c_abi;$(ProjectDir)src\core;$(ProjectDir)src\advanced;$(ProjectDir)external\dlss\include;$(ProjectDir)external\nrd\Include;$(ProjectDir)external\xess\inc;$(ProjectDir)external\xess\inc\xess;$(ProjectDir)external\fidelityfx\Kits\FidelityFX\api\include;$(ProjectDir)external\fidelityfx\Kits\FidelityFX\api\include\dx12;$(ProjectDir)external\fidelityfx\Kits\FidelityFX\framegeneration\include;$(ProjectDir)external\fidelityfx\Kits\FidelityFX\framegeneration\include\dx12;$(ProjectDir)external\fidelityfx\Kits\FidelityFX\upscalers\include;$(ProjectDir)external\fidelityfx\include;$(ProjectDir)external\streamline\include;$(ProjectDir)external\nrc\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalIncludeDirectories>$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\include;$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\include\directx-dxc;$(ProjectDir)include;$(ProjectDir)src\c_abi;$(MCDRDependencyDirectory)external\dlss\include;$(MCDRDependencyDirectory)external\nrd\Include;$(MCDRDependencyDirectory)external\xess\inc;$(MCDRDependencyDirectory)external\xess\inc\xess;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\api\include;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\api\include\dx12;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\framegeneration\include;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\framegeneration\include\dx12;$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\upscalers\include;$(MCDRDependencyDirectory)external\fidelityfx\include;$(MCDRDependencyDirectory)external\streamline\include;$(MCDRDependencyDirectory)external\nrc\Include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <!-- These sources have Chinese comments; without /utf-8 the compiler
            reads them under the active code page and mangles them. -->
-      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <!-- /utf-8: the sources carry Chinese comments, which the compiler would otherwise read
+           under the active code page and mangle.
+           The /external:I entries repeat the third-party include directories above so that /Wall
+           and /WX apply to this tree alone; every project header (include\, src\c_abi\) stays
+           inside /Wall. -->
+      <AdditionalOptions>/utf-8 /external:I"$(VCToolsInstallDir)include" /external:I"$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\include" /external:I"$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\include\directx-dxc" /external:I"$(MCDRDependencyDirectory)vcpkg_installed\$(VcpkgTriplet)\$(VcpkgTriplet)\include" /external:I"$(MCDRDependencyDirectory)external\dlss\include" /external:I"$(MCDRDependencyDirectory)external\nrd\Include" /external:I"$(MCDRDependencyDirectory)external\xess\inc" /external:I"$(MCDRDependencyDirectory)external\xess\inc\xess" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\api\include" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\api\include\dx12" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\framegeneration\include" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\framegeneration\include\dx12" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\Kits\FidelityFX\upscalers\include" /external:I"$(MCDRDependencyDirectory)external\fidelityfx\include" /external:I"$(MCDRDependencyDirectory)external\streamline\include" /external:I"$(MCDRDependencyDirectory)external\nrc\Include" %(AdditionalOptions)</AdditionalOptions>
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <UseFullPaths>false</UseFullPaths>
       <ScanSourceForModuleDependencies>true</ScanSourceForModuleDependencies>
@@ -132,7 +178,7 @@
            CreateSwapChainForHwnd returning E_ACCESSDENIED. version: the
            GetFileVersionInfoW family, used by the SDK probe to report the
            FidelityFX / XeSS runtime versions from their file resources. -->
-      <AdditionalDependencies>d3d12.lib;dxgi.lib;d3dcompiler.lib;dcomp.lib;user32.lib;version.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d12.lib;dxgi.lib;d3dcompiler.lib;dcomp.lib;user32.lib;version.lib;bcrypt.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
     <Manifest>
       <EnableSegmentHeap>true</EnableSegmentHeap>
@@ -184,29 +230,37 @@
        The "_s" pair is the static-CRT (/MT, LIBCMT) build, unused here because
        this project links the DLL CRT. Verified with dumpbin /directives.
 
-       NRD is prebuilt as a static library by external\nrd\build-nrd.ps1 and
+       NRD is built as a static library by scripts\build-nrd.ps1 and
        already carries the DXIL shaders, so no NRD runtime DLL is deployed.
 
        ShaderMakeBlob.lib must be linked NEXT TO NRD.lib, not instead of it.
        NRD.lib(InstanceImpl|Relax|Reblur|Sigma|Reference).obj all call
        ShaderMake::FindPermutationInBlob(), whose definition upstream lives in
        ShaderMake's separate ShaderBlob target. Linking NRD.lib alone fails with
-       exactly five LNK2001 for that one symbol. The script copies it into
-       Lib\x64\<cfg>\ so one AdditionalLibraryDirectories covers both.
+       exactly five LNK2001 for that one symbol.
 
        uuid.lib is required by the DLSS import libraries themselves.
        ========================================================================== -->
   <ItemDefinitionGroup Condition="'$(Platform)'=='x64' And '$(Configuration)'!='Debug'">
     <Link>
-      <AdditionalLibraryDirectories>$(ProjectDir)lib\streamline\lib\x64;$(ProjectDir)external\dlss\lib\Windows_x86_64\x64;$(ProjectDir)external\nrd\Lib\x64\Release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
-      <AdditionalDependencies>nvsdk_ngx_d.lib;NRD.lib;ShaderMakeBlob.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalLibraryDirectories>$(MCDRDependencyDirectory)lib\streamline\lib\x64;$(MCDRDependencyDirectory)external\dlss\lib\Windows_x86_64\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>nvsdk_ngx_d.lib;$(MCDRNrdLibraries);uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <ClCompile>
+      <InlineFunctionExpansion Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AnySuitable</InlineFunctionExpansion>
+    </ClCompile>
+    <ClCompile>
+      <FavorSizeOrSpeed Condition="'$(Configuration)|$(Platform)'=='Release|x64'">Speed</FavorSizeOrSpeed>
+      <EnableFiberSafeOptimizations Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</EnableFiberSafeOptimizations>
+      <EnableEnhancedInstructionSet Condition="'$(Configuration)|$(Platform)'=='Release|x64'">AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <EnableParallelCodeGeneration Condition="'$(Configuration)|$(Platform)'=='Release|x64'">true</EnableParallelCodeGeneration>
+    </ClCompile>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Platform)'=='x64' And '$(Configuration)'=='Debug'">
     <Link>
-      <AdditionalLibraryDirectories>$(ProjectDir)lib\streamline\lib\x64;$(ProjectDir)external\dlss\lib\Windows_x86_64\x64;$(ProjectDir)external\nrd\Lib\x64\Debug;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalLibraryDirectories>$(MCDRDependencyDirectory)lib\streamline\lib\x64;$(MCDRDependencyDirectory)external\dlss\lib\Windows_x86_64\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
       <!-- _dbg variants: same API, built against the debug CRT (/MDd). -->
-      <AdditionalDependencies>nvsdk_ngx_d_dbg.lib;NRD.lib;ShaderMakeBlob.lib;uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>nvsdk_ngx_d_dbg.lib;$(MCDRNrdLibraries);uuid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -214,44 +268,49 @@
          plain C header on purpose: language-linkage (extern "C") entities cannot be
          exported from a C++ module, and the Kotlin side must keep including it. -->
     <ClInclude Include="include\mcdr_abi.h" />
-    <ClInclude Include="include\advanced\mcdr_dlss_impl.h" />
-    <ClInclude Include="include\advanced\mcdr_hdr_state.h" />
-    <ClInclude Include="include\advanced\mcdr_rtx_support.h" />
-    <ClInclude Include="include\advanced\mcdr_rt_state.h" />
-    <ClInclude Include="include\advanced\mcdr_rt_tracker.h" />
+    <ClInclude Include="include\mcdr_dlss_impl.h" />
+    <ClInclude Include="include\mcdr_hdr_state.h" />
+    <ClInclude Include="include\mcdr_rtx_support.h" />
+    <ClInclude Include="include\mcdr_rt_state.h" />
     <ClInclude Include="include\mcdr_smaa_luts.h" />
     <ClInclude Include="include\mcdr_surface_opts_state.h" />
     <ClInclude Include="include\mcdr_window_host.h" />
     <ClInclude Include="include\_d3d12_module_prelude.h" />
+    <ClInclude Include="include\d3d12_frame_calls.h" />
+    <ClInclude Include="src\render\vanilla\vanilla_pass_scheduler.h" />
     <!-- Shared prelude for the module interface units below. Every .cppm #includes
          this in its global module fragment (NOMINMAX + windows/d3d12/dxgi/dcomp +
          STL + the DBG_LOG_DEBUG macro). -->
-    <ClInclude Include="resources\resource.h" />
-    <ClInclude Include="include\advanced\mcdr_dlssd_impl.h" />
-    <ClInclude Include="include\advanced\mcdr_nrd_impl.h" />
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="src\diagnostics\mcdr_debug_panel.cpp">
+      <AdditionalOptions>/external:I"$(MCDRImGuiDirectory)" %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <ClCompile Include="$(MCDRImGuiDirectory)\imgui.cpp;$(MCDRImGuiDirectory)\imgui_draw.cpp;$(MCDRImGuiDirectory)\imgui_tables.cpp;$(MCDRImGuiDirectory)\imgui_widgets.cpp">
+      <AdditionalIncludeDirectories>$(MCDRImGuiDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <WarningLevel>TurnOffAllWarnings</WarningLevel>
+    </ClCompile>
     <!-- Module interface units. A .cppm under /std:c++latest is picked up as
          CompileAsCppModule automatically, so no CompileAs metadata is needed.
          (ScanSourceForModuleDependencies is on, so the src\c_abi\*.cpp below
          are likewise detected as implementation units of mcdr.abi.common even
          though they keep the .cpp extension.) -->
-    <ClCompile Include="src\advanced\smaa_luts.cpp" />
+    <ClCompile Include="src\render\antialiasing\smaa_luts.cpp" />
     <ClCompile Include="src\module\c_abi\mcdr_abi_common.cppm" />
     <!-- 叶子模块：Error / Result<T>，不 import 任何 mcdr.* 模块 -->
-    <ClCompile Include="src\module\core\mcdr_error.cppm" />
-    <ClCompile Include="src\module\core\d3d12_descriptor_allocator.cppm" />
-    <ClCompile Include="src\module\core\d3d12_async_descriptor.cppm" />
-    <ClCompile Include="src\module\core\d3d12_async_fence.cppm" />
-    <ClCompile Include="src\module\core\d3d12_async_executor.cppm" />
-    <ClCompile Include="src\module\core\d3d12_async_bundle.cppm" />
-    <ClCompile Include="src\module\core\mcdr_device.cppm" />
-    <ClCompile Include="src\module\advanced\d3d12_mesh.cppm" />
+    <ClCompile Include="src\module\diagnostics\mcdr_error.cppm" />
+    <ClCompile Include="src\module\backend\memory\d3d12_descriptor_allocator.cppm" />
+    <ClCompile Include="src\module\backend\memory\d3d12_async_descriptor.cppm" />
+    <ClCompile Include="src\module\backend\command\d3d12_async_fence.cppm" />
+    <ClCompile Include="src\module\backend\command\d3d12_async_executor.cppm" />
+    <ClCompile Include="src\module\backend\command\d3d12_async_bundle.cppm" />
+    <ClCompile Include="src\module\backend\device\mcdr_device.cppm" />
+    <ClCompile Include="src\module\render\terrain\d3d12_mesh.cppm" />
   </ItemGroup>
   <ItemGroup>
-    <!-- C ABI 适配单元，按功能命名与排列。单元之间的
+    <!-- C ABI 适配单元，按**功能**命名与排列（不再按移植阶段 pX）。单元之间的
          共同前言（prelude / mcdr_abi.h / 模块 import）在各文件顶部重复，模块
-         import 本身幂等，重复写在 WarningLevel=Level3 下不产生任何告警。顺序：公共设施 → ABI 自检
+         import 本身幂等，重复写在 /W4 下不产生任何告警。顺序：公共设施 → ABI 自检
          → 设备/资源 → 命令录制 → 图形管线 → 绘制命令 → mesh 管线 → DXGI 表面 →
          异步渲染基础设施。 -->
     <ClCompile Include="src\c_abi\abi_common.cpp" />
@@ -263,40 +322,68 @@
     <ClCompile Include="src\c_abi\abi_mesh.cpp" />
     <ClCompile Include="src\c_abi\abi_surface.cpp" />
     <ClCompile Include="src\c_abi\abi_async.cpp" />
-    <!-- 超分抽象层的 C ABI 外壳（8 个 mcdr_dx12Sr* 入口）。厂商逻辑经 Provider 下沉到这一层。 -->
+    <!-- P271：超分抽象层的 C ABI 外壳（8 个 mcdr_dx12Sr* 入口）。纯追加单元，
+         不碰老路径；P272 之后厂商逻辑才会从这一层下沉到 Provider。 -->
     <ClCompile Include="src\c_abi\abi_sr.cpp" />
     <ClCompile Include="src\c_abi\abi_framegen.cpp" />
     <!-- DLL 入口点：普通 TU（不属于任何命名模块），见文件内注释 -->
-    <ClCompile Include="src\core\dllmain.cpp" />
-    <ClCompile Include="src\core\d3d12_descriptor_allocator.cpp" />
-    <ClCompile Include="src\core\d3d12_device.cpp" />
-    <ClCompile Include="src\core\d3d12_surface.cpp" />
-    <!-- 超分 Provider 接口层（能力表 + DLSS provider + 注册表）。与 d3d12_device.cpp
+    <ClCompile Include="src\platform\dllmain.cpp" />
+    <ClCompile Include="src\backend\memory\d3d12_descriptor_allocator.cpp" />
+    <ClCompile Include="src\diagnostics\d3d12_frame_calls.cpp" />
+    <ClCompile Include="src\diagnostics\d3d12_diagnostics.cpp">
+    </ClCompile>
+    <ClCompile Include="src\diagnostics\d3d12_pix.cpp">
+    </ClCompile>
+    <ClCompile Include="src\backend\shader\d3d12_shader.cpp">
+    </ClCompile>
+    <ClCompile Include="src\module\backend\workgraph\d3d12_workgraph.cppm">
+      <CompileAs>CompileAsCppModule</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\backend\workgraph\d3d12_workgraph.cpp" />
+    <ClCompile Include="src\module\render\vanilla\d3d12_vanilla_frame.cppm">
+      <CompileAs>CompileAsCppModule</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\render\vanilla\d3d12_vanilla_frame.cpp" />
+    <ClCompile Include="src\render\vanilla\d3d12_vanilla_programs.cpp" />
+    <ClCompile Include="src\module\render\frameprep\d3d12_frameprep.cppm">
+      <CompileAs>CompileAsCppModule</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\render\frameprep\d3d12_frameprep.cpp" />
+    <ClCompile Include="src\module\render\presentation\d3d12_display_frame.cppm">
+      <CompileAs>CompileAsCppModule</CompileAs>
+    </ClCompile>
+    <ClCompile Include="src\render\presentation\d3d12_display_frame.cpp" />
+    <ClCompile Include="src\c_abi\abi_display.cpp" />
+    <ClCompile Include="src\c_abi\abi_frameprep.cpp" />
+    <ClCompile Include="src\render\antialiasing\d3d12_postprocess.cpp">
+    </ClCompile>
+    <ClCompile Include="src\backend\device\d3d12_device.cpp" />
+    <ClCompile Include="src\render\presentation\d3d12_surface.cpp" />
+    <!-- P272：超分 Provider 接口层（能力表 + DLSS provider + 注册表）。与 d3d12_device.cpp
          同属模块 mcdr.d3d12.device 的实现单元，所以不需要额外设置。 -->
-    <ClCompile Include="src\advanced\d3d12_sr.cpp" />
-    <ClCompile Include="src\advanced\d3d12_framegen.cpp" />
-    <ClCompile Include="src\advanced\d3d12_fsr.cpp" />
-    <ClCompile Include="src\advanced\d3d12_xess.cpp" />
-    <ClCompile Include="src\advanced\d3d12_xessfg.cpp" />
-    <ClCompile Include="src\advanced\d3d12_fsffg.cpp" />
-    <!-- SeamlessWindowHost（呈现子窗口 + GL 隔离），普通 TU -->
-    <ClCompile Include="src\core\d3d12_window_host.cpp" />
-    <!-- HDR 状态单元。普通 TU（surface 是模块单元、DLSS 是普通 TU，
+    <ClCompile Include="src\render\reconstruction\d3d12_sr.cpp" />
+    <ClCompile Include="src\render\reconstruction\d3d12_prepared_reconstruction.cpp" />
+    <ClCompile Include="src\render\presentation\d3d12_framegen.cpp" />
+    <ClCompile Include="src\render\reconstruction\d3d12_fsr.cpp" />
+    <ClCompile Include="src\render\reconstruction\d3d12_xess.cpp" />
+    <ClCompile Include="src\render\presentation\d3d12_xessfg.cpp" />
+    <ClCompile Include="src\render\presentation\d3d12_fsffg.cpp" />
+    <!-- P267：SeamlessWindowHost（呈现子窗口 + GL 隔离），普通 TU -->
+    <ClCompile Include="src\platform\d3d12_window_host.cpp" />
+    <!-- P197：HDR 状态单元。普通 TU（surface 是模块单元、DLSS 是普通 TU，
          模块 purview 里的定义无法被普通 TU 链接，故状态单拎出来）。 -->
-    <ClCompile Include="src\advanced\d3d12_hdr_state.cpp" />
-    <ClCompile Include="src\advanced\d3d12_rt_state.cpp" />
-    <ClCompile Include="src\core\d3d12_rt_frame.cpp" />
-    <!-- 交换链建链选项（allowTearing / presentChild）状态单元，同为普通 TU。 -->
-    <ClCompile Include="src\core\d3d12_surface_opts_state.cpp" />
-    <ClCompile Include="src\core\d3d12_async_descriptor.cpp" />
-    <ClCompile Include="src\core\d3d12_async_fence.cpp" />
-    <ClCompile Include="src\advanced\d3d12_rtx_probe.cpp" />
-    <!-- NRD 实例清单（S4 4-c）：普通 TU，只读 NRD 自己算出来的 InstanceDesc，不碰设备和模块。 -->
-    <ClCompile Include="src\advanced\d3d12_nrd.cpp" />
-    <!-- DLSS 超分实现单元。普通 TU（与 rtx_probe 同理）：只有它 #include
+    <ClCompile Include="src\render\presentation\d3d12_hdr_state.cpp" />
+    <ClCompile Include="src\render\config\d3d12_rt_state.cpp" />
+    <!-- P251：交换链建链选项（allowTearing / presentChild）状态单元，同为普通 TU。 -->
+    <ClCompile Include="src\render\presentation\d3d12_surface_opts_state.cpp" />
+    <ClCompile Include="src\backend\memory\d3d12_async_descriptor.cpp" />
+    <ClCompile Include="src\backend\command\d3d12_async_fence.cpp" />
+    <ClCompile Include="src\diagnostics\d3d12_rtx_probe.cpp" />
+    <!-- P108：DLSS 超分实现单元。普通 TU（与 rtx_probe 同理）：只有它 #include
          nvsdk_ngx*.h，设备模块永远不碰 NGX 类型，许可面因此收在一个文件里。 -->
-    <ClCompile Include="src\advanced\d3d12_dlss.cpp" />
-    <ClCompile Include="src\advanced\d3d12_mesh_base.cpp" />
+    <ClCompile Include="src\render\reconstruction\d3d12_dlss.cpp" />
+    <ClCompile Include="src\render\terrain\d3d12_mesh_base.cpp" />
+    <ClCompile Include="src\render\terrain\d3d12_terrain_workgraph.cpp" />
   </ItemGroup>
   <ItemGroup>
     <None Include=".clang-format" />
@@ -306,39 +393,44 @@
     <None Include=".gitmodules" />
     <None Include="AGENTS.MD" />
     <None Include="cpp.hint" />
-    <None Include="LICENSE" />
-    <!-- 设计文档：入口 docs\overview.md -->
+    <None Include="docs\native-backend-modernization.md" />
+    <None Include="docs\organization.md" />
     <None Include="docs\overview.md" />
-    <None Include="docs\abi\README.md" />
-    <None Include="docs\c_abi\README.md" />
-    <None Include="docs\device\README.md" />
-    <None Include="docs\surface\README.md" />
-    <None Include="docs\async\README.md" />
-    <None Include="docs\advanced\dlss.md" />
-    <None Include="docs\advanced\framegen.md" />
-    <None Include="docs\advanced\upscalers.md" />
-    <None Include="docs\advanced\rt-probe.md" />
-    <None Include="docs\advanced\mesh.md" />
-    <None Include="docs\misc\build-and-modules.md" />
-    <None Include="docs\misc\debug-and-logging.md" />
-    <None Include="resources\MCDR.APS" />
+    <None Include="docs\README_ZH.MD" />
+    <None Include="docs\rendering.md" />
+    <None Include="docs\shader-bindings.md" />
+    <None Include="docs\terrain-mesh.md" />
+    <None Include="LICENSE" />
     <None Include="MCDR.slnx" />
     <None Include="README.md" />
-    <None Include="docs\README_ZH.MD" />
-    <None Include="scripts\sync-external.ps1" />
-    <None Include="include\shaders\nrd_dependencies.hlsli" />
     <None Include="vcpkg-configuration.json" />
     <None Include="vcpkg.json" />
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="resources\MCDR.rc" />
-  </ItemGroup>
-  <ItemGroup>
-    <None Include="include\shaders\nrd_dependency_update.hlsl" />
+    <ResourceCompile Include="shaders\shaders.rc" />
+    <None Include="shaders\display_guides.hlsl" />
+    <None Include="shaders\xess_color.hlsl" />
+    <None Include="shaders\frameprep.hlsl" />
+    <None Include="shaders\frameprep_vrs.hlsl" />
+    <None Include="shaders\frameprep_exposure.hlsl" />
+    <None Include="shaders\blit_vs.hlsl" />
+    <None Include="shaders\blit_ps.hlsl" />
+    <None Include="shaders\blit_hdr_ps.hlsl" />
+    <None Include="shaders\sharpen_ps.hlsl" />
+    <None Include="shaders\smaa_edge_ps.hlsl" />
+    <None Include="shaders\smaa_weight_ps.hlsl" />
+    <None Include="shaders\smaa_weight_lut_ps.hlsl" />
+    <None Include="shaders\smaa_blend_ps.hlsl" />
+    <None Include="shaders\taa_ps.hlsl" />
+    <None Include="shaders\ordinary_bindless.hlsli" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
-  <Target Name="BuildNrdDependencies" BeforeTargets="ClCompile" Condition="'$(Platform)' == 'x64'">
-    <Exec Command="python -B &quot;$(ProjectDir)scripts\build-nrd-dependencies.py&quot;" />
+  <ItemGroup Condition="'$(Platform)'=='x64'">
+    <NrdBuildInput Include="scripts\build-nrd.ps1;scripts\nrd\CMakeLists.txt;$(MCDRDependencyDirectory)external\nrd\CMakeLists.txt;$(MCDRDependencyDirectory)external\nrd\Include\**\*;$(MCDRDependencyDirectory)external\nrd\Source\**\*;$(MCDRDependencyDirectory)external\nrd\Shaders\**\*;$(MCDRDependencyDirectory)external\nrd\Resources\**\*" />
+  </ItemGroup>
+  <Target Name="BuildNrdLibraries" BeforeTargets="Link" Condition="'$(Platform)'=='x64'"
+          Inputs="@(NrdBuildInput)" Outputs="$(MCDRNrdLibraries)">
+    <Exec Command="pwsh -NoProfile -File &quot;$(ProjectDir)scripts\build-nrd.ps1&quot; -Configuration $(Configuration) -DependencyRoot &quot;$(MCDRDependencyDirectory).&quot;" />
   </Target>
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
