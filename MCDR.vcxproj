@@ -215,6 +215,8 @@
       <IntrinsicFunctions>true</IntrinsicFunctions>
     </ClCompile>
     <Link>
+      <!-- Incremental LTCG may retain old CommandContext offsets in inlined module consumers. -->
+      <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
     </Link>
@@ -416,6 +418,7 @@
     <None Include="shaders\blit_vs.hlsl" />
     <None Include="shaders\blit_ps.hlsl" />
     <None Include="shaders\blit_hdr_ps.hlsl" />
+    <None Include="shaders\generate_texture_mips.hlsl" />
     <None Include="shaders\sharpen_ps.hlsl" />
     <None Include="shaders\smaa_edge_ps.hlsl" />
     <None Include="shaders\smaa_weight_ps.hlsl" />

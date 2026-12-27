@@ -1,4 +1,5 @@
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 #include <algorithm>
 #include <limits>
 #include <span>
@@ -529,6 +530,7 @@ mcdr::Result<void> dispatchMesh(void* ctxHandle, int x, int y, int z) {
         return mcdr::err("dispatchMesh", "ID3D12GraphicsCommandList6 unavailable hr=" + hrHex(hr));
     }
 
+    d3d12_mc::frame_calls::record(d3d12_mc::FrameCall::Dispatches);
     list6->DispatchMesh(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     recordDepthAttachmentDraw(ctx);
     ctx->colorTargetsWritten = true;

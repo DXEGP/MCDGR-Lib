@@ -1,7 +1,9 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 #include "mcdr_abi.h"
+#include <span>
 
 module mcdr.abi.common;
 
@@ -35,6 +37,24 @@ int reportVanillaPostResult(const char* operation, int result) {
                                 detail.empty() ? std::string("selected post adapter failed") : detail);
     }
     return result;
+}
+
+void recordBufferTransfer(const Dx12Object& source, const Dx12Object& destination, uint64_t bytes) noexcept {
+    if (destination.heapType == D3D12_HEAP_TYPE_READBACK) {
+        frame_calls::recordEnabledCall(FrameCall::CopyReadbackBufferRegions, 1);
+        frame_calls::recordEnabledCall(FrameCall::CopyReadbackBufferBytes, bytes);
+    } else if (isUploadHeap(source.heapType)) {
+        frame_calls::recordEnabledCall(FrameCall::CopyUploadBufferRegions, 1);
+        frame_calls::recordEnabledCall(FrameCall::CopyUploadBufferBytes, bytes);
+    } else {
+        frame_calls::recordEnabledCall(FrameCall::CopyDeviceBufferRegions, 1);
+        frame_calls::recordEnabledCall(FrameCall::CopyDeviceBufferBytes, bytes);
+    }
+}
+
+void recordTextureUpload(const Dx12Object& source) noexcept {
+    frame_calls::record(isUploadHeap(source.heapType) ? FrameCall::CopyFromUploadBufferToTexture
+                                                    : FrameCall::CopyFromDeviceBufferToTexture);
 }
 
 }
@@ -141,17 +161,22 @@ extern "C" int32_t MCDR_CALL mcdr_dx12VanillaBeginDeclaredPass(
     mcdr_command_ctx* context, uint32_t pass, const mcdr_vanilla_resource_use* uses,
     uint32_t useCount, uint32_t graphicsEffects, void** token) {
     if (context == nullptr || uses == nullptr || token == nullptr || useCount == 0) return -1;
-    std::vector<vanilla::PassResourceUse> declarations;
-    declarations.reserve(useCount);
+    std::array<vanilla::PassResourceUse, 8> inlineDeclarations{};
+    std::vector<vanilla::PassResourceUse> largeDeclarations;
+    auto* declarations = inlineDeclarations.data();
+    if (useCount > inlineDeclarations.size()) {
+        largeDeclarations.resize(useCount);
+        declarations = largeDeclarations.data();
+    }
     for (uint32_t index = 0; index < useCount; ++index) {
         const auto& use = uses[index];
-        declarations.push_back({use.object, use.version, use.firstSubresource, use.subresourceCount,
-                                static_cast<vanilla::ResourceAccess>(use.access), use.requiredState,
-                                use.finalState,
-                                static_cast<vanilla::ExternalResourceState>(use.externalState)});
+        declarations[index] = {use.object, use.version, use.firstSubresource, use.subresourceCount,
+                               static_cast<vanilla::ResourceAccess>(use.access), use.requiredState,
+                               use.finalState,
+                               static_cast<vanilla::ExternalResourceState>(use.externalState)};
     }
     vanilla::DeclaredPassToken* opaque = nullptr;
-    const auto result = vanilla::beginDeclaredPass(context, pass, declarations.data(),
+    const auto result = vanilla::beginDeclaredPass(context, pass, declarations,
                                                    useCount, graphicsEffects, &opaque);
     *token = opaque;
     if (result != 1) mcdr::abi::setLastError("mcdr_dx12VanillaBeginDeclaredPass", vanilla::lastFailureText());
@@ -196,12 +221,14 @@ int32_t MCDR_CALL mcdr_dx12DestroyCommandEncoderCheckedV1(mcdr_command_ctx* ctx)
 }
 
 void MCDR_CALL mcdr_dx12BeginCommandList(mcdr_command_ctx* ctx) {
+    const frame_calls::Duration timing(FrameCall::BeginCommandListNanos);
     if (const auto r = d3d12_mc::beginCommandList(ctx); !r) {
         mcdr::abi::failVoid("mcdr_dx12BeginCommandList", r.error().message);
     }
 }
 
 void MCDR_CALL mcdr_dx12BeginCommandListWithWait(mcdr_command_ctx* ctx, uint64_t waitForValue) {
+    const frame_calls::Duration timing(FrameCall::BeginCommandListNanos);
     if (const auto r = d3d12_mc::beginCommandListWithWait(ctx, waitForValue); !r) {
         mcdr::abi::failVoid("mcdr_dx12BeginCommandListWithWait", r.error().message);
     }
@@ -269,6 +296,8 @@ void MCDR_CALL mcdr_dx12CopyBuffer(mcdr_command_ctx* ctx, mcdr_object* src, int6
                   (long long)srcOffset, static_cast<void*>(dst), (long long)dstOffset, (long long)size);
     if (const auto r = d3d12_mc::copyBufferToBuffer(ctx, src, srcOffset, dst, dstOffset, size); !r) {
         mcdr::abi::failVoid("mcdr_dx12CopyBuffer", r.error().message);
+    } else if (size > 0 && frame_calls::enabled.load(std::memory_order_relaxed)) {
+        recordBufferTransfer(*src, *dst, static_cast<uint64_t>(size));
     }
 }
 
@@ -280,6 +309,9 @@ int32_t MCDR_CALL mcdr_dx12CopyBufferChecked(mcdr_command_ctx* ctx, mcdr_object*
         mcdr::abi::failVoid("mcdr_dx12CopyBufferChecked", result.error().message);
         return 0;
     }
+    if (size > 0 && frame_calls::enabled.load(std::memory_order_relaxed)) {
+        recordBufferTransfer(*src, *dst, static_cast<uint64_t>(size));
+    }
     return 1;
 }
 
@@ -287,6 +319,14 @@ int32_t MCDR_CALL mcdr_dx12CopyBufferBatchChecked(mcdr_command_ctx* ctx,
                                                  const mcdr_buffer_copy_region* regions, int32_t count) {
     const auto result = d3d12_mc::copyBufferBatch(ctx, regions, count);
     if (!result) return mcdr::abi::failWith("mcdr_dx12CopyBufferBatchChecked", result.error().message);
+    if (count > 0 && frame_calls::enabled.load(std::memory_order_relaxed)) {
+        for (const auto& region : std::span(regions, static_cast<size_t>(count))) {
+            if (region.size == 0) continue;
+            recordBufferTransfer(*reinterpret_cast<const Dx12Object*>(region.srcHandle),
+                                 *reinterpret_cast<const Dx12Object*>(region.dstHandle),
+                                 static_cast<uint64_t>(region.size));
+        }
+    }
     return 1;
 }
 
@@ -299,6 +339,8 @@ void MCDR_CALL mcdr_dx12WriteToTexture(mcdr_command_ctx* ctx, mcdr_object* stagi
                                                      mip, layer, dstX, dstY, width, height);
         !r) {
         mcdr::abi::failVoid("mcdr_dx12WriteToTexture", r.error().message);
+    } else {
+        recordTextureUpload(*stagingBuffer);
     }
 }
 
@@ -309,6 +351,7 @@ int32_t MCDR_CALL mcdr_dx12WriteToTextureChecked(mcdr_command_ctx* ctx, mcdr_obj
     const auto result = d3d12_mc::copyBufferToTexture(ctx, stagingBuffer, stagingOffset, width, height,
                                                       dstTexture, mip, layer, dstX, dstY, width, height);
     if (!result) return mcdr::abi::failWith("mcdr_dx12WriteToTextureChecked", result.error().message);
+    recordTextureUpload(*stagingBuffer);
     return 1;
 }
 
@@ -322,6 +365,8 @@ void MCDR_CALL mcdr_dx12CopyBufferToTexture(mcdr_command_ctx* ctx, mcdr_object* 
                                           dstX, dstY, width, height);
         !r) {
         mcdr::abi::failVoid("mcdr_dx12CopyBufferToTexture", r.error().message);
+    } else {
+        recordTextureUpload(*srcBuffer);
     }
 }
 
@@ -333,6 +378,7 @@ int32_t MCDR_CALL mcdr_dx12CopyBufferToTextureChecked(mcdr_command_ctx* ctx, mcd
     const auto result = d3d12_mc::copyBufferToTexture(ctx, srcBuffer, srcOffset, srcWidth, srcHeight,
                                                       dstTexture, mip, layer, dstX, dstY, width, height);
     if (!result) return mcdr::abi::failWith("mcdr_dx12CopyBufferToTextureChecked", result.error().message);
+    recordTextureUpload(*srcBuffer);
     return 1;
 }
 
@@ -343,6 +389,9 @@ void MCDR_CALL mcdr_dx12CopyTextureToBuffer(mcdr_command_ctx* ctx, mcdr_object* 
                                                      dstBuffer, dstOffset);
         !r) {
         mcdr::abi::failVoid("mcdr_dx12CopyTextureToBuffer", r.error().message);
+    } else {
+        frame_calls::record(dstBuffer->heapType == D3D12_HEAP_TYPE_READBACK ? FrameCall::CopyTextureToReadback
+                                                                         : FrameCall::CopyTextureToDeviceBuffer);
     }
 }
 
@@ -355,6 +404,8 @@ void MCDR_CALL mcdr_dx12CopyTextureToTexture(mcdr_command_ctx* ctx, mcdr_object*
                                                       dstY, width, height);
         !r) {
         mcdr::abi::failVoid("mcdr_dx12CopyTextureToTexture", r.error().message);
+    } else {
+        frame_calls::record(FrameCall::CopyTextureToTexture);
     }
 }
 
@@ -365,6 +416,7 @@ int32_t MCDR_CALL mcdr_dx12CopyTextureToTextureChecked(mcdr_command_ctx* ctx, mc
     const auto result = d3d12_mc::copyTextureToTexture(ctx, srcTexture, dstTexture, mip, layer,
                                                        srcX, srcY, dstX, dstY, width, height);
     if (!result) return mcdr::abi::failWith("mcdr_dx12CopyTextureToTextureChecked", result.error().message);
+    frame_calls::record(FrameCall::CopyTextureToTexture);
     return 1;
 }
 
@@ -381,6 +433,15 @@ int32_t MCDR_CALL mcdr_dx12BlitTextureToTexture(mcdr_command_ctx* ctx, mcdr_obje
     const auto r = d3d12_mc::blitTextureToTexture(ctx, src, dst);
     if (!r) {
         mcdr::abi::failVoid("mcdr_dx12BlitTextureToTexture", r.error().message);
+        return 0;
+    }
+    return 1;
+}
+
+int32_t MCDR_CALL mcdr_dx12GenerateTextureMips(mcdr_command_ctx* context, mcdr_object* texture) {
+    const auto result = generateTextureMips(context, texture);
+    if (!result) {
+        mcdr::abi::setLastError("mcdr_dx12GenerateTextureMips", result.error().message);
         return 0;
     }
     return 1;
@@ -447,6 +508,7 @@ void MCDR_CALL mcdr_dx12BeginRenderPass(mcdr_command_ctx* ctx, mcdr_object* cons
                                         mcdr_object* depthTexture, int32_t depthMip, int32_t depthClearFlag,
                                         double depthClearValue, int32_t x, int32_t y, int32_t width,
                                         int32_t height) {
+    const frame_calls::Duration timing(FrameCall::BeginRenderPassNanos);
     if (const auto r = d3d12_mc::beginRenderPass(ctx, colorTextures, colorCount, colorMips, colorClearFlags,
                                                  clearColors, depthTexture, depthMip, depthClearFlag,
                                                  depthClearValue, x, y, width, height);

@@ -10,7 +10,9 @@ module;
 
 #include "mcdr_dlss_impl.h"
 #include "mcdr_abi.h"
+#include <bit>
 #include <charconv>
+#include <ranges>
 #include <condition_variable>
 #include <cstdio>
 #include <cwchar>
@@ -74,6 +76,7 @@ void invalidateGraphicsBindingReadCache(CommandContext* context) {
     if (!context) return;
     context->graphicsBindingReadCache.clear();
     context->graphicsBindingReadCacheValid = false;
+    context->registeredRangesApplied = false;
 }
 
 DeviceContext* makeDeviceContext() {
@@ -88,16 +91,19 @@ std::unordered_map<void*, CommandContext*> gRecordingContexts;
 std::mutex gLiveBuffersMutex;
 std::unordered_set<Dx12Object*> gLiveBuffers;
 std::atomic<uint64_t> gNextObjectGeneration{1};
+std::atomic<uint64_t> gNextCommandContextGeneration{1};
 std::atomic<uint64_t> gTerrainDescriptorWrites{0};
 constexpr uint32_t kGpuTimingBegin = 0;
 constexpr uint32_t kGpuTimingEnd = 7;
-constexpr uint32_t kGpuTimingQueries = kGpuTimingEnd + 1;
+constexpr uint32_t kGpuTimingQueries = kGpuTimingTerrainCopyEnd + 1;
 std::atomic<uint64_t> gGpuTimingGeneration{0};
 std::mutex gGpuTimingMutex;
 uint64_t gNextGpuTimingSequence = 0;
 uint64_t gLatestGpuTimingSequence = 0;
 std::array<uint64_t, kGpuTimingEnd> gLatestGpuTimings{};
+void publishCompletedGpuListTimings(CommandContext& context, UINT64 completed);
 constexpr int kTerrainRawSrvUsage = 0x10000;
+constexpr int kPackGeometryUsage = 0x20000;
 constexpr int kCopySrcUsage = 16;
 constexpr int kMapWriteUsage = 2;
 constexpr int kTerrainInputUsage = kTerrainRawSrvUsage | kMapWriteUsage | kCopySrcUsage;
@@ -119,9 +125,39 @@ std::mutex gPostprocessSrvMutex;
 std::mutex gPostprocessSamplerMutex;
 std::mutex gBufferSrvMutex;
 std::mutex gDeviceInitMutex;
+std::condition_variable gPipelineCreationsDrained;
+uint32_t gActivePipelineCreations = 0;
 std::atomic<int> gOpenListCount{0};
 std::atomic<bool> gDeviceClosing{false};
 std::atomic<bool> gDeviceReady{false};
+
+class PipelineCreationLease {
+public:
+    PipelineCreationLease() {
+        const std::lock_guard lock(gDeviceInitMutex);
+        if (gDeviceClosing.load(std::memory_order_acquire) || !gDeviceReady.load(std::memory_order_acquire)) return;
+        ++gActivePipelineCreations;
+        acquired_ = true;
+    }
+
+    PipelineCreationLease(const PipelineCreationLease&) = delete;
+    PipelineCreationLease& operator=(const PipelineCreationLease&) = delete;
+
+    ~PipelineCreationLease() {
+        if (!acquired_) return;
+        bool drained = false;
+        {
+            const std::lock_guard lock(gDeviceInitMutex);
+            drained = --gActivePipelineCreations == 0;
+        }
+        if (drained) gPipelineCreationsDrained.notify_all();
+    }
+
+    explicit operator bool() const { return acquired_; }
+
+private:
+    bool acquired_ = false;
+};
 
 // Only successful queue signals publish retirement progress. A list may be closed but not submitted yet.
 std::atomic<UINT64> gRetirementFence{0};
@@ -171,7 +207,6 @@ struct DeviceRetirement {
     std::condition_variable drained;
     std::vector<PendingDelete> pending;
     ReleaseBatch ready;
-    TerrainPageReserve vertices{D3D12_HEAP_TYPE_CUSTOM, 0, kVertexPageBytes, 2};
     TerrainPageReserve compact{D3D12_HEAP_TYPE_DEFAULT, kCompactVertexUsage, kVertexPageBytes, 1};
     TerrainPageReserve inputs{D3D12_HEAP_TYPE_UPLOAD, kTerrainInputUsage, kTerrainInputPageBytes, 2};
     HANDLE thread = nullptr;
@@ -181,7 +216,7 @@ struct DeviceRetirement {
     std::atomic<Dx12Object*> releasing{nullptr};
 
     TerrainPageReserve* nextRefill() {
-        for (auto* reserve : {&vertices, &compact, &inputs}) {
+        for (auto* reserve : {&compact, &inputs}) {
             if (reserve->refill) return reserve;
         }
         return nullptr;
@@ -205,8 +240,14 @@ using BufferPoolKey = std::pair<D3D12_HEAP_TYPE, UINT64>;
 std::multimap<BufferPoolKey, Dx12Object*> gFreeBuffers;
 size_t gFreeBufferBytes = 0;
 std::mutex gFreeBufferMutex;
+uint64_t gFreeBufferFrame = 1;
 constexpr size_t kMaxFreeBufferBytes = 96ull * 1024 * 1024;
 constexpr int kBufferUavUsage = 1024;
+
+constexpr UINT64 committedBufferBytes(UINT64 capacity) {
+    constexpr UINT64 alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    return (capacity + alignment - 1) & ~(alignment - 1);
+}
 
 struct BufferTraffic {
     uint64_t count = 0;
@@ -284,8 +325,11 @@ Dx12Object* takePooledBuffer(D3D12_HEAP_TYPE heapType, UINT64 capacity) {
     const std::lock_guard lock(gFreeBufferMutex);
     const auto best = gFreeBuffers.lower_bound(BufferPoolKey{heapType, capacity});
     if (best == gFreeBuffers.end() || best->first.first != heapType) return nullptr;
+    // Small draws must not pin entire terrain pages while the next upload allocates replacements.
+    const auto requestedBytes = committedBufferBytes(capacity);
+    if (committedBufferBytes(best->first.second) > requestedBytes + requestedBytes / 4) return nullptr;
     Dx12Object* obj = best->second;
-    gFreeBufferBytes -= best->first.second;
+    gFreeBufferBytes -= committedBufferBytes(best->first.second);
     gFreeBuffers.erase(best);
     return obj;
 }
@@ -318,9 +362,9 @@ constexpr UINT kOrdinarySrvIndices = kOrdinaryExtraCbvs + 1;
 constexpr UINT kOrdinaryMaterialIndex = kOrdinarySrvIndices + 1;
 constexpr UINT kOrdinaryPushConstants = kOrdinaryMaterialIndex + 1;
 constexpr UINT kOrdinaryPushDwords = 32;
-constexpr UINT kGraphicsIndexPageBlocks = 256;
-constexpr UINT kGraphicsMaterialRecordsPerPage = 120;
-constexpr UINT kGraphicsMaterialPageBytes = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT * 256;
+constexpr UINT kGraphicsMaterialPageBytes = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+constexpr UINT kGraphicsMaterialRecordsPerPage = 120; // MCDRMaterials in ordinary_bindless.hlsli
+static_assert(kGraphicsMaterialRecordsPerPage * sizeof(GpuMaterialRecord) <= kGraphicsMaterialPageBytes);
 static_assert(kOrdinaryBindings * sizeof(UINT) == D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
 UINT syncRingCapacity() { return gCtx.syncRingReserve > 0 ? gCtx.syncRingReserve : kDrawHeapPerFrame; }
@@ -331,11 +375,15 @@ std::atomic<uint64_t> gStatPsoCreate{0};
 std::atomic<long long> gLiveTex{0};
 std::atomic<long long> gLiveBuf{0};
 std::atomic<long long> gLiveUploadBytes{0};
+std::atomic<long long> gLiveGpuUploadBytes{0};
+std::atomic<long long> gLiveCustomBytes{0};
 std::atomic<long long> gLiveDefaultBytes{0};
 std::atomic<long long> gLiveReadbackBytes{0};
 
 void accountLiveBuffer(D3D12_HEAP_TYPE heapType, long long bytes) {
-    if (isUploadHeap(heapType) || heapType == D3D12_HEAP_TYPE_CUSTOM) gLiveUploadBytes += bytes;
+    if (heapType == D3D12_HEAP_TYPE_UPLOAD) gLiveUploadBytes += bytes;
+    else if (heapType == D3D12_HEAP_TYPE_GPU_UPLOAD) gLiveGpuUploadBytes += bytes;
+    else if (heapType == D3D12_HEAP_TYPE_CUSTOM) gLiveCustomBytes += bytes;
     else if (heapType == D3D12_HEAP_TYPE_READBACK) gLiveReadbackBytes += bytes;
     else gLiveDefaultBytes += bytes;
 }
@@ -353,20 +401,22 @@ void releaseDeviceObjects(ReleaseBatch batch) {
         const auto capacity = object->bufferCapacity;
         const bool terrain = object->terrainRawSrv.lease != nullptr;
         if (object->kind == Dx12Object::Kind::Buffer) {
+            const auto committedBytes = committedBufferBytes(capacity);
             if (object->mappedPtr) unmapBuffer(object.get());
-            if (!terrain && !gDeviceClosing.load(std::memory_order_acquire) &&
+            if (!terrain && !object->pooledFrame && !gDeviceClosing.load(std::memory_order_acquire) &&
                 object->heapType != D3D12_HEAP_TYPE_READBACK &&
                 !(object->usage & kBufferUavUsage)) {
                 const std::lock_guard lock(gFreeBufferMutex);
-                if (capacity <= kMaxFreeBufferBytes - gFreeBufferBytes) {
+                if (committedBytes <= kMaxFreeBufferBytes - gFreeBufferBytes) {
+                    object->pooledFrame = gFreeBufferFrame;
                     gFreeBuffers.emplace(BufferPoolKey{object->heapType, capacity}, object.get());
-                    gFreeBufferBytes += capacity;
+                    gFreeBufferBytes += committedBytes;
                     object.release();
                     continue;
                 }
             }
             --gLiveBuf;
-            accountLiveBuffer(object->heapType, -static_cast<long long>(capacity));
+            accountLiveBuffer(object->heapType, -static_cast<long long>(committedBytes));
         } else if (object->kind == Dx12Object::Kind::Texture) {
             --gLiveTex;
         }
@@ -446,7 +496,7 @@ Dx12Object* prepareTerrainPage(const TerrainPageReserve& reserve) {
         }
     }
     ++gLiveBuf;
-    accountLiveBuffer(page->heapType, page->size);
+    accountLiveBuffer(page->heapType, static_cast<long long>(committedBufferBytes(page->bufferCapacity)));
     return page.release();
 }
 
@@ -480,7 +530,7 @@ bool startDeferredReleaseThread() {
     std::unique_lock lock(gRetirement.mutex);
     if (gRetirement.thread) return !gRetirement.stopping;
     gRetirement.stopping = false;
-    gRetirement.inputs.heap = gCtx.caps.terrainUploadHeap();
+    gRetirement.inputs.heap = gCtx.caps.writeOnlyUploadHeap();
     gRetirement.thread = reinterpret_cast<HANDLE>(
         _beginthreadex(nullptr, 0, deferredReleaseThreadFunc, nullptr, 0, nullptr));
     if (!gRetirement.thread) return false;
@@ -685,7 +735,7 @@ void collectRetiredObjects() {
 bool drainDeviceRetirement() {
     std::unique_lock lock(gRetirement.mutex);
     if (!gRetirement.thread) return gRetirement.pending.empty();
-    const std::array reserves{&gRetirement.vertices, &gRetirement.compact, &gRetirement.inputs};
+    const std::array reserves{&gRetirement.compact, &gRetirement.inputs};
     for (auto* reserve : reserves) reserve->refill = false;
     for (;;) {
         if (gRetirement.ready.first) gRetirement.work.notify_one();
@@ -734,6 +784,23 @@ void retirePresentedFrame() {
     const std::lock_guard lock(gRetirement.mutex);
     if (!gRetirement.thread || gRetirement.stopping) return;
     gTerrainPages.expire(gRetirement.ready);
+    constexpr uint64_t sweepInterval = 60;
+    if (gTerrainPages.frame % sweepInterval == 0) {
+        const std::lock_guard poolLock(gFreeBufferMutex);
+        gFreeBufferFrame += sweepInterval;
+        size_t remaining = 32;
+        for (auto it = gFreeBuffers.begin(); it != gFreeBuffers.end() && remaining;) {
+            auto* buffer = it->second;
+            if (gFreeBufferFrame - buffer->pooledFrame < TerrainPagePool::idleFrames) {
+                ++it;
+                continue;
+            }
+            gFreeBufferBytes -= committedBufferBytes(buffer->bufferCapacity);
+            gRetirement.ready.append(buffer);
+            it = gFreeBuffers.erase(it);
+            --remaining;
+        }
+    }
     if (!gRetirement.pending.empty()) collectRetiredObjects();
     if (gRetirement.ready.first) gRetirement.work.notify_one();
 }
@@ -1523,6 +1590,7 @@ mcdr::Result<void> ensureDevice() {
     if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&gCtx.queue)))) {
         return mcdr::err("ensureDevice", "CreateCommandQueue failed");
     }
+    gCtx.queueTraceId = allocateGpuQueueTraceId();
     gCtx.queue->GetTimestampFrequency(&gCtx.timestampFrequency);
 
     if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gCtx.queueFence)))) {
@@ -1566,7 +1634,7 @@ mcdr::Result<void> ensureDevice() {
         defaultSampler.MaxAnisotropy = 1;
         defaultSampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
         defaultSampler.MaxLOD = D3D12_FLOAT32_MAX;
-        gCtx.device->CreateSampler(&defaultSampler, gCtx.samplerHeap->GetCPUDescriptorHandleForHeapStart());
+        frame_calls::createSampler(gCtx.device, &defaultSampler, gCtx.samplerHeap->GetCPUDescriptorHandleForHeapStart());
     }
     if (terrainBindless) {
         gCtx.terrainDescriptors = std::make_shared<TerrainDescriptorPool>();
@@ -1609,8 +1677,9 @@ void destroyDevice() {
 
 mcdr::Result<void> destroyDeviceChecked() {
     {
-        const std::lock_guard lock(gDeviceInitMutex);
+        std::unique_lock lock(gDeviceInitMutex);
         if (gDeviceClosing.exchange(true)) return mcdr::err("destroyDevice", "Device is closing");
+        gPipelineCreationsDrained.wait(lock, [] { return gActivePipelineCreations == 0; });
     }
     struct ClosingGuard {
         ~ClosingGuard() { gDeviceClosing.store(false, std::memory_order_release); }
@@ -1772,8 +1841,8 @@ bool hasDepthAspect(int fmt) { return fmt == 51 || fmt == 52 || fmt == 53 || fmt
 D3D12_HEAP_TYPE pickBufferHeapType(int usage) {
     constexpr int mapRead = 1;
     if (usage & kMapWriteUsage) {
-        if (usage == kTerrainInputUsage && gCtx.terrainDescriptors)
-            return gCtx.caps.terrainUploadHeap();
+        if ((usage & kPackGeometryUsage) || (usage == kTerrainInputUsage && gCtx.terrainDescriptors))
+            return gCtx.caps.writeOnlyUploadHeap();
         return D3D12_HEAP_TYPE_UPLOAD;
     }
     if (usage & mapRead) return D3D12_HEAP_TYPE_READBACK;
@@ -1817,24 +1886,38 @@ mcdr::Result<TextureLayout> describeTexture(const D3D12_RESOURCE_DESC& desc) {
                          desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.SampleDesc.Count == 1};
 }
 
-static mcdr::Result<void> createTextureUav(Dx12Object& texture) {
+static mcdr::Result<void> createStorageUav(Dx12Object& storage) {
     const auto slot = allocSrvSlot();
     if (!slot) return std::unexpected(slot.error());
-    texture.descSlot = *slot;
+    storage.descSlot = *slot;
     const auto offset = static_cast<UINT>(*slot) * gCtx.srvInc;
     auto cpu = gCtx.srvHeap->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += offset;
-    texture.gpuHandle = gCtx.srvHeap->GetGPUDescriptorHandleForHeapStart();
-    texture.gpuHandle.ptr += offset;
+    storage.gpuHandle = gCtx.srvHeap->GetGPUDescriptorHandleForHeapStart();
+    storage.gpuHandle.ptr += offset;
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-    uav.Format = texture.dxgiFormat;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    gCtx.device->CreateUnorderedAccessView(texture.resource.Get(), nullptr, &uav, cpu);
+    uav.Format = storage.dxgiFormat;
+    const auto desc = storage.resource->GetDesc();
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        uav.Format = DXGI_FORMAT_R32_TYPELESS;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer.NumElements = static_cast<UINT>(storage.size / 4);
+        uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    } else if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        uav.Texture3D.WSize = desc.DepthOrArraySize;
+    } else {
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    }
+    storage.cpuHandle = gCtx.srvCpuHeap->GetCPUDescriptorHandleForHeapStart();
+    storage.cpuHandle.ptr += offset;
+    frame_calls::createUnorderedAccessView(gCtx.device, storage.resource.Get(), nullptr, &uav, storage.cpuHandle);
+    frame_calls::createUnorderedAccessView(gCtx.device, storage.resource.Get(), nullptr, &uav, cpu);
     return {};
 }
 
 mcdr::Result<void*> createTexture(int usage, int format, int width, int height, int depthOrLayers,
-                                  int mipLevels) {
+                                  int mipLevels, D3D12_RESOURCE_DIMENSION dimension) {
     if (auto d = ensureDevice(); !d) return mcdr::err("createTexture", errorMessage(d.error()));
 
     DXGI_FORMAT dxgi = toDxgiFormat(format);
@@ -1843,8 +1926,17 @@ mcdr::Result<void*> createTexture(int usage, int format, int width, int height, 
                          "createTexture: unsupported format ordinal " + std::to_string(format));
     }
 
+    const bool volume = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if (volume) {
+        const auto extent = [](int value) { return value > 0 && value <= D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION; };
+        if (!extent(width) || !extent(height) || !extent(depthOrLayers) || mipLevels != 1 || usage != (32 | 4))
+            return mcdr::err("createTexture", "Invalid storage volume extent, mip count or usage");
+        if (dxgi != DXGI_FORMAT_R8_UINT && dxgi != DXGI_FORMAT_R16_UINT && dxgi != DXGI_FORMAT_R32_UINT &&
+            dxgi != DXGI_FORMAT_R8G8B8A8_UNORM && dxgi != DXGI_FORMAT_R16G16B16A16_FLOAT)
+            return mcdr::err("createTexture", "Unsupported storage volume format");
+    }
     D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Dimension = dimension;
     desc.Width = std::max(1u, static_cast<UINT>(width));
     desc.Height = std::max(1u, static_cast<UINT>(height));
     desc.DepthOrArraySize = static_cast<UINT16>(std::max(1u, static_cast<UINT>(depthOrLayers)));
@@ -1852,13 +1944,22 @@ mcdr::Result<void*> createTexture(int usage, int format, int width, int height, 
     desc.Format = typelessDepthFormat(dxgi);
     desc.SampleDesc.Count = 1;
     desc.Flags = textureFlags(usage, format);
+    if (volume && gCtx.adapter) {
+        // NVIDIA clears and dispatches sparse volume UAVs faster with the render-target layout.
+        DXGI_ADAPTER_DESC adapter{};
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{dxgi};
+        if (SUCCEEDED(gCtx.adapter->GetDesc(&adapter)) && adapter.VendorId == 0x10de &&
+            SUCCEEDED(gCtx.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) &&
+            (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET)) {
+            desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        }
+    }
 
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 
     auto obj = std::make_unique<Dx12Object>();
     obj->kind = Dx12Object::Kind::Texture;
-    ++gLiveTex;
     obj->usage = usage;
     obj->size = static_cast<long long>(desc.Width) * desc.Height;
     obj->dxgiFormat = dxgi;
@@ -1877,9 +1978,10 @@ mcdr::Result<void*> createTexture(int usage, int format, int width, int height, 
     const auto layout = describeTexture(obj->resource->GetDesc());
     if (!layout) return std::unexpected(layout.error());
     obj->textureLayout = *layout;
-    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && desc.DepthOrArraySize == 1) {
-        if (auto result = createTextureUav(*obj); !result) return std::unexpected(result.error());
+    if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && (volume || desc.DepthOrArraySize == 1)) {
+        if (auto result = createStorageUav(*obj); !result) return std::unexpected(result.error());
     }
+    ++gLiveTex;
     if (usage & 8) {
         dbgLogInfo("createTexture: RTA handle=%p w=%d h=%d layers=%d mips=%d fmt=%d usage=0x%x",
                    reinterpret_cast<void*>(obj.get()), width, height, depthOrLayers, mipLevels, format,
@@ -1904,6 +2006,9 @@ mcdr::Result<void*> createBuffer(int usage, long long size, BufferPlacement plac
                               : pickBufferHeapType(usage);
 
     const bool uavBuffer = (usage & kBufferUavUsage) != 0;
+    if (uavBuffer && (heapType != D3D12_HEAP_TYPE_DEFAULT || size % 4 != 0 || size > INT32_MAX ||
+                      (usage & kTerrainRawSrvUsage)))
+        return mcdr::err("createBuffer", "Invalid storage buffer size or usage");
     const bool terrainRawSrv = gCtx.terrainDescriptors && (usage & kTerrainRawSrvUsage) != 0;
 
     const UINT64 alignedSize = (static_cast<UINT64>(size) + 255ULL) & ~255ULL;
@@ -1923,10 +2028,6 @@ mcdr::Result<void*> createBuffer(int usage, long long size, BufferPlacement plac
             }
         } else {
             reused = takePooledBuffer(heapType, alignedSize);
-            if (!reused && heapType == D3D12_HEAP_TYPE_CUSTOM && alignedSize <= kVertexPageBytes) {
-                const std::lock_guard lock(gRetirement.mutex);
-                reused = gRetirement.requestPage(gRetirement.vertices, alignedSize);
-            }
         }
         if (reused) {
             std::unique_ptr<Dx12Object> prior(reused);
@@ -1967,8 +2068,11 @@ mcdr::Result<void*> createBuffer(int usage, long long size, BufferPlacement plac
         if (!descriptor) return std::unexpected(descriptor.error());
         obj->terrainRawSrv = std::move(*descriptor);
     }
+    if (uavBuffer) {
+        if (auto result = createStorageUav(*obj); !result) return std::unexpected(result.error());
+    }
     ++gLiveBuf;
-    accountLiveBuffer(heapType, static_cast<long long>(alignedSize));
+    accountLiveBuffer(heapType, static_cast<long long>(committedBufferBytes(alignedSize)));
     const std::scoped_lock lock(gLiveBuffersMutex);
     gLiveBuffers.insert(obj.get());
     return obj.release();
@@ -2019,14 +2123,14 @@ mcdr::Result<TerrainDescriptor> acquireTerrainRawDescriptor(void* rawResource, u
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Buffer.NumElements = static_cast<UINT>(bytes / 4);
         srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-        gCtx.device->CreateShaderResourceView(resource, &srv, cpu);
+        frame_calls::createShaderResourceView(gCtx.device, resource, &srv, cpu);
     } else {
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         uav.Format = DXGI_FORMAT_R32_TYPELESS;
         uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
         uav.Buffer.NumElements = static_cast<UINT>(bytes / 4);
         uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-        gCtx.device->CreateUnorderedAccessView(resource, nullptr, &uav, cpu);
+        frame_calls::createUnorderedAccessView(gCtx.device, resource, nullptr, &uav, cpu);
     }
     gTerrainDescriptorWrites.fetch_add(1, std::memory_order_relaxed);
     return TerrainDescriptor{owner->index, std::move(owner), generation};
@@ -2038,7 +2142,7 @@ mcdr::Result<void> bindTerrainDescriptorHeap(void* rawContext) {
         return mcdr::err("terrain.heap", "Terrain heap requires an open recording");
     ID3D12DescriptorHeap* heap = gCtx.terrainDescriptors->heap.Get();
     if (context->terrainDescriptorHeapBound) return {};
-    context->commandList->SetDescriptorHeaps(1, &heap);
+    frame_calls::setDescriptorHeaps(context->commandList, 1, &heap);
     context->terrainDescriptorHeapBound = true;
     context->samplerDescriptorHeapBound = false;
     invalidateGraphicsInputBindings(context, false);
@@ -2053,11 +2157,36 @@ mcdr::Result<void> bindOrdinaryDescriptorHeaps(CommandContext* context) {
         gCtx.srvHeap.Get(),
         gCtx.samplerHeap.Get(),
     };
-    context->commandList->SetDescriptorHeaps(2, heaps);
+    frame_calls::setDescriptorHeaps(context->commandList, 2, heaps);
     context->terrainDescriptorHeapBound = false;
     context->samplerDescriptorHeapBound = true;
     invalidateGraphicsInputBindings(context, false);
     return {};
+}
+
+namespace {
+
+void bindDrawDescriptorHeap(CommandContext* context) {
+    ID3D12DescriptorHeap* heap = context->resourceDrawHeap
+        ? context->resourceDrawHeap.Get() : gCtx.drawHeap.Get();
+    frame_calls::setDescriptorHeaps(context->commandList, 1, &heap);
+    context->terrainDescriptorHeapBound = false;
+    context->samplerDescriptorHeapBound = false;
+}
+
+mcdr::Result<void> bindGraphicsPipelineHeaps(CommandContext* context, const Dx12Pipeline& pipeline) {
+    if (pipeline.registeredGraphics || pipeline.ordinaryBindless) {
+        return bindOrdinaryDescriptorHeaps(context);
+    }
+    if (pipeline.terrainLayerSignature) {
+        return bindTerrainDescriptorHeap(context);
+    }
+    if (context->terrainDescriptorHeapBound || context->samplerDescriptorHeapBound) {
+        restoreDrawHeap(context);
+    }
+    return {};
+}
+
 }
 
 mcdr::Result<UINT> persistentPostprocessSrv(
@@ -2085,8 +2214,8 @@ mcdr::Result<UINT> persistentPostprocessSrv(
     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     const auto desc = resource->GetDesc();
     srv.Texture2D.MipLevels = desc.MipLevels == 0 ? 1 : desc.MipLevels;
-    gCtx.device->CreateShaderResourceView(resource, &srv, cpu);
-    gCtx.device->CreateShaderResourceView(resource, &srv, gpuCpu);
+    frame_calls::createShaderResourceView(gCtx.device, resource, &srv, cpu);
+    frame_calls::createShaderResourceView(gCtx.device, resource, &srv, gpuCpu);
     gPostprocessSrvSlots.emplace(resource, static_cast<UINT>(*slot));
     return static_cast<UINT>(*slot);
 }
@@ -2122,7 +2251,7 @@ mcdr::Result<UINT> persistentPostprocessSampler() {
     sampler.MaxLOD = D3D12_FLOAT32_MAX;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu = gCtx.samplerHeap->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += static_cast<SIZE_T>(*slot) * gCtx.samplerInc;
-    gCtx.device->CreateSampler(&sampler, cpu);
+    frame_calls::createSampler(gCtx.device, &sampler, cpu);
     gCtx.postprocessSamplerIndex = static_cast<UINT>(*slot);
     return gCtx.postprocessSamplerIndex;
 }
@@ -2137,20 +2266,27 @@ mcdr::Result<void*> createSampler(int addressU, int addressV, int minFilter, int
 }
 
 mcdr::Result<void*> createSamplerWithMipBias(int addressU, int addressV, int minFilter, int magFilter,
-                                             int maxAnisotropy, float maxLod, float mipLodBias) {
+                                             int maxAnisotropy, float maxLod, float mipLodBias,
+                                             int comparison) {
     if (auto d = ensureDevice(); !d) return mcdr::err("createSampler", errorMessage(d.error()));
 
     D3D12_SAMPLER_DESC desc{};
     desc.AddressU = (addressU == 0) ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     desc.AddressV = (addressV == 0) ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    desc.ComparisonFunc = comparison == 0 ? D3D12_COMPARISON_FUNC_NEVER :
+                          static_cast<D3D12_COMPARISON_FUNC>(comparison);
     float bias = mipLodBias;
     if (!(bias >= -16.0f && bias <= 15.99f)) bias = 0.0f;
     desc.MipLODBias = bias;
     desc.MinLOD = 0.0f;
     desc.MaxLOD = maxLod > 0.0f ? maxLod : 16.0f;
-    if (maxAnisotropy > 1) {
+    if (comparison != 0) {
+        const auto min = minFilter == 1 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+        const auto mag = magFilter == 1 ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+        desc.Filter = D3D12_ENCODE_BASIC_FILTER(
+            min, mag, D3D12_FILTER_TYPE_POINT, D3D12_FILTER_REDUCTION_TYPE_COMPARISON);
+    } else if (maxAnisotropy > 1) {
         desc.Filter = D3D12_FILTER_ANISOTROPIC;
         desc.MaxAnisotropy = static_cast<UINT>(maxAnisotropy);
     } else {
@@ -2166,7 +2302,7 @@ mcdr::Result<void*> createSamplerWithMipBias(int addressU, int addressV, int min
     D3D12_GPU_DESCRIPTOR_HANDLE gpu = gCtx.samplerHeap->GetGPUDescriptorHandleForHeapStart();
     gpu.ptr += static_cast<SIZE_T>(slot) * gCtx.samplerInc;
 
-    gCtx.device->CreateSampler(&desc, cpu);
+    frame_calls::createSampler(gCtx.device, &desc, cpu);
 
     auto obj = std::make_unique<Dx12Object>();
     obj->kind = Dx12Object::Kind::Sampler;
@@ -2184,7 +2320,8 @@ mcdr::Result<void*> createTextureView(Dx12Object* texture, int baseMipLevel, int
     const auto textureDesc = texture->resource->GetDesc();
     const auto firstMip = static_cast<UINT>(std::max(0, baseMipLevel));
     const auto mipCount = static_cast<UINT>(std::max(1, mipLevels));
-    if (textureDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || textureDesc.SampleDesc.Count != 1 ||
+    const bool volume = textureDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    if ((!volume && textureDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) || textureDesc.SampleDesc.Count != 1 ||
         firstMip >= textureDesc.MipLevels || mipCount > textureDesc.MipLevels - firstMip ||
         ((texture->usage & 16) != 0 && textureDesc.DepthOrArraySize < 6)) {
         return mcdr::err("createTextureView", "texture SRV range or dimension is invalid");
@@ -2219,7 +2356,11 @@ mcdr::Result<void*> createTextureView(Dx12Object* texture, int baseMipLevel, int
     }
     srv.Format = viewFormat;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    if (texture->usage & 16) {
+    if (volume) {
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        srv.Texture3D.MostDetailedMip = firstMip;
+        srv.Texture3D.MipLevels = mipCount;
+    } else if (texture->usage & 16) {
         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
         srv.TextureCube.MipLevels = static_cast<UINT>(std::max(1, mipLevels));
         srv.TextureCube.MostDetailedMip = static_cast<UINT>(std::max(0, baseMipLevel));
@@ -2232,8 +2373,8 @@ mcdr::Result<void*> createTextureView(Dx12Object* texture, int baseMipLevel, int
         srv.Texture2D.MipLevels = static_cast<UINT>(std::max(1, mipLevels));
         srv.Texture2D.MostDetailedMip = static_cast<UINT>(std::max(0, baseMipLevel));
     }
-    gCtx.device->CreateShaderResourceView(texture->resource.Get(), &srv, cpu);
-    gCtx.device->CreateShaderResourceView(texture->resource.Get(), &srv, gpuCpu);
+    frame_calls::createShaderResourceView(gCtx.device, texture->resource.Get(), &srv, cpu);
+    frame_calls::createShaderResourceView(gCtx.device, texture->resource.Get(), &srv, gpuCpu);
 
     auto obj = std::make_unique<Dx12Object>();
     obj->kind = Dx12Object::Kind::TextureView;
@@ -2307,6 +2448,7 @@ void releaseRecordingReferences(CommandContext* context, UINT index) {
     }
     objects.occupied.clear();
     auto& pipelines = context->retainedGraphicsPipelines[index];
+    frame_calls::record(FrameCall::PipelineReleases, pipelines.occupied.size());
     for (const auto slot : pipelines.occupied) {
         destroyPipeline(std::exchange(pipelines.slots[slot], nullptr));
     }
@@ -2610,6 +2752,7 @@ constexpr auto possibleDepthReplacement = D3D12_RESOURCE_STATE_COPY_DEST | D3D12
 void TransitionBatch::append(ID3D12Resource* resource, UINT subresource, D3D12_RESOURCE_STATES before,
                              D3D12_RESOURCE_STATES after) {
     if (before == after) return;
+    context.registeredRangesApplied = false;
     auto& barrier = barriers[count++];
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
@@ -2692,6 +2835,8 @@ mcdr::Result<void> TransitionBatch::apply(CommandContext* context, ResourceTrans
         return mcdr::err("resourceRange", "subresource range is out of bounds");
     const auto initial = static_cast<D3D12_RESOURCE_STATES>(initialState);
     const auto target = static_cast<D3D12_RESOURCE_STATES>(targetState);
+    // A caller adopting external states does not record a transition through append().
+    if (!recording) context->registeredRangesApplied = false;
     if ((target & possibleDepthReplacement) != 0) invalidateTerrainOcclusion(context, resource);
     auto& uniform = context->resourceState;
     if (first == 0 && length == total) {
@@ -2845,6 +2990,7 @@ mcdr::Result<void*> createCommandEncoder() {
     if (auto d = ensureDevice(); !d) return mcdr::err("createCommandEncoder", errorMessage(d.error()));
     DBG_LOG_DEBUG("createCommandEncoder: enter");
     auto ctx = std::make_unique<CommandContext>();
+    ctx->deviceGeneration = gNextCommandContextGeneration.fetch_add(1, std::memory_order_relaxed);
     for (int i = 0; i < 3; ++i) {
         ++gStatEncoderCreate;
         if (FAILED(gCtx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -2909,6 +3055,7 @@ int destroyCommandEncoderChecked(CommandContext* ctx) {
                        ? MCDR_COMMAND_DESTROY_OWNERSHIP_PENDING
                        : MCDR_COMMAND_DESTROY_SUBMISSION_UNKNOWN;
         }
+        publishCompletedGpuListTimings(*ctx, *w);
     }
     if (ctx->listOpen) {
         ctx->listOpen = 0;
@@ -2964,14 +3111,8 @@ mcdr::Result<void> beginCommandList(CommandContext* ctx) {
     return beginCommandListWithWait(ctx, 0);
 }
 
-namespace {
-
-void beginGpuListTiming(CommandContext& context) {
-    const auto generation = gGpuTimingGeneration.load(std::memory_order_relaxed);
-    auto& timing = context.gpuTiming;
-    auto& sample = timing.slots[context.currentListSlot];
-    sample = {};
-    if ((generation & 1) == 0 || timing.unavailable || gCtx.timestampFrequency == 0) return;
+bool ensureGpuTimingQueries(GpuListTiming& timing) noexcept {
+    if (timing.unavailable) return false;
     if (!timing.mapped) {
         const auto count = static_cast<UINT>(timing.slots.size()) * kGpuTimingQueries;
         const D3D12_QUERY_HEAP_DESC queries{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, count, 0};
@@ -2994,11 +3135,23 @@ void beginGpuListTiming(CommandContext& context) {
             timing.heap.Reset();
             timing.readback.Reset();
             dbgLogDebug("GPU timing: query or readback allocation failed");
-            return;
+            return false;
         }
         timing.mapped = static_cast<const uint64_t*>(mapped);
     }
+    return true;
+}
+
+namespace {
+
+void beginGpuListTiming(CommandContext& context) {
+    const auto generation = gGpuTimingGeneration.load(std::memory_order_relaxed);
+    auto& timing = context.gpuTiming;
+    auto& sample = timing.slots[context.currentListSlot];
+    sample = {};
+    if ((generation & 1) == 0 || gCtx.timestampFrequency == 0 || !ensureGpuTimingQueries(timing)) return;
     sample.generation = generation;
+    sample.traceRequested = gCtx.queueTraceId && gpuQueueTraceEnabled();
     const auto first = context.currentListSlot * kGpuTimingQueries;
     context.commandList->EndQuery(timing.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + kGpuTimingBegin);
     sample.recorded = 1u << kGpuTimingBegin;
@@ -3007,7 +3160,8 @@ void beginGpuListTiming(CommandContext& context) {
 void finishGpuListTiming(CommandContext& context) {
     const auto& timing = context.gpuTiming;
     auto& sample = context.gpuTiming.slots[context.currentListSlot];
-    if (!sample.display || sample.generation != gGpuTimingGeneration.load(std::memory_order_relaxed)) {
+    if ((!sample.display && !sample.traceRequested) ||
+        sample.generation != gGpuTimingGeneration.load(std::memory_order_relaxed)) {
         sample = {};
         return;
     }
@@ -3024,23 +3178,48 @@ void finishGpuListTiming(CommandContext& context) {
 void publishGpuListTiming(CommandContext& context, UINT slot) {
     auto& timing = context.gpuTiming;
     const auto sample = std::exchange(timing.slots[slot], {});
-    if (!sample.sequence || sample.generation != gGpuTimingGeneration.load(std::memory_order_relaxed)) return;
+    if (!sample.tracedQueueFence && !sample.sequence) return;
     const auto* ticks = timing.mapped + slot * kGpuTimingQueries;
+    if (sample.tracedQueueFence && gpuQueueTraceEnabled()) {
+        GpuDirectMarkers recorded{};
+        for (uint32_t query = 0; query < kGpuTimingQueries; ++query) {
+            if ((sample.recorded & (1u << query)) != 0) recorded[query] = ticks[query];
+        }
+        traceGpuDirectTiming(gCtx.queueTraceId, sample.tracedQueueFence, gCtx.timestampFrequency,
+            sample.recorded, recorded, sample.terrainCopyBatches, calibrateGpuQueue(gCtx.queue.Get()));
+    }
+    if (!sample.sequence || sample.generation != gGpuTimingGeneration.load(std::memory_order_relaxed)) return;
     const auto toNanos = [&](uint32_t begin, uint32_t end) -> uint64_t {
         const auto required = (1u << begin) | (1u << end);
-        if ((sample.recorded & required) != required || ticks[end] < ticks[begin]) return 0;
-        return static_cast<uint64_t>(static_cast<double>(ticks[end] - ticks[begin]) * 1.0e9 /
-            static_cast<double>(gCtx.timestampFrequency));
+        if ((sample.recorded & required) != required) return 0;
+        const auto elapsed = ticks[end] - ticks[begin];
+        if (elapsed > UINT64_MAX / 2) return 0;
+        const auto nanos = static_cast<double>(elapsed) * 1.0e9 / static_cast<double>(gCtx.timestampFrequency);
+        return nanos < static_cast<double>(UINT64_MAX) ? static_cast<uint64_t>(nanos) : 0;
     };
     const std::scoped_lock lock(gGpuTimingMutex);
-    if (sample.sequence <= gLatestGpuTimingSequence ||
-        sample.generation != gGpuTimingGeneration.load(std::memory_order_relaxed)) return;
+    if (sample.generation != gGpuTimingGeneration.load(std::memory_order_relaxed)) return;
+    if (gLatestGpuTimingSequence &&
+        (sample.sequence == gLatestGpuTimingSequence || sample.sequence - gLatestGpuTimingSequence > UINT64_MAX / 2)) return;
     gLatestGpuTimingSequence = sample.sequence;
     gLatestGpuTimings[0] = toNanos(kGpuTimingBegin, kGpuTimingEnd);
     for (uint32_t stage = 2; stage < kGpuTimingEnd; ++stage)
         gLatestGpuTimings[stage] = toNanos(stage - 1, stage);
 }
 
+void publishCompletedGpuListTimings(CommandContext& context, UINT64 completed) {
+    if (completed == UINT64_MAX) return;
+    for (UINT slot = 0; slot < std::size(context.slotFence); ++slot) {
+        if (context.slotFence[slot] && context.slotFence[slot] <= completed)
+            publishGpuListTiming(context, slot);
+    }
+}
+
+}
+
+bool gpuListTimingTraceEnabled() noexcept {
+    return gCtx.queueTraceId && (gGpuTimingGeneration.load(std::memory_order_relaxed) & 1) != 0 &&
+           gpuQueueTraceEnabled();
 }
 
 void setGpuTimingEnabled(bool enabled) {
@@ -3268,9 +3447,9 @@ mcdr::Result<void> beginCommandListWithWait(CommandContext* ctx, UINT64 waitForV
                          "beginCommandListWithWait: list Reset " + formatBackendResult(hr));
     }
     if (ctx->recordingDiscarded) ctx->recordingDiscarded->store(true, std::memory_order_release);
+    publishCompletedGpuListTimings(*ctx, *completed);
     for (UINT leaseSlot = 0; leaseSlot < std::size(ctx->recordingLeases); ++leaseSlot) {
         if (ctx->slotFence[leaseSlot] <= *completed) {
-            publishGpuListTiming(*ctx, leaseSlot);
             ctx->recordingLeases[leaseSlot].clear();
             releaseRecordingReferences(ctx, leaseSlot);
         }
@@ -3305,8 +3484,20 @@ mcdr::Result<void> beginCommandListWithWait(CommandContext* ctx, UINT64 waitForV
     ctx->drawHeapSlotBase = static_cast<UINT>(ctx->fenceValue % kDrawHeapSections) * kDrawHeapPerFrame;
     ctx->nextDrawSlot = 0;
     ctx->nextTerrainDrawSlot = 0;
-    ctx->nextGraphicsIndexBlock = 0;
-    ctx->nextGraphicsMaterialEntry = kGraphicsMaterialRecordsPerPage;
+    auto& materialPages = ctx->graphicsMaterialPages[slot];
+    const auto recording = ++ctx->materialRecording[slot];
+    constexpr uint64_t idleRecordings = 120;
+    if (!materialPages.empty() && recording - materialPages.back().lastRecording > idleRecordings)
+        materialPages.pop_back();
+    ctx->nextGraphicsMaterialEntry = 0;
+    ctx->orderedIndexedBatchRecorded = false;
+    for (UINT index = 0; index < ctx->orderedIndexedArguments.size(); ++index) {
+        auto& arguments = ctx->orderedIndexedArguments[index];
+        if (arguments && arguments.use_count() == 1 && ctx->fenceValue - arguments->lastUse > idleRecordings) {
+            arguments.reset();
+            if (index == ctx->lastOrderedIndexedArguments) ctx->lastOrderedIndexedArguments = UINT_MAX;
+        }
+    }
     ctx->graphicsMaterialTable = 0;
     ctx->graphicsMaterialIndex = 0;
     ctx->graphicsMaterialValid = false;
@@ -3327,11 +3518,7 @@ mcdr::Result<void> beginCommandListWithWait(CommandContext* ctx, UINT64 waitForV
     ctx->recordedShadingCombiners[1] = D3D12_SHADING_RATE_COMBINER_PASSTHROUGH;
     ctx->shadingRateImageBound = nullptr;
     ctx->activeAttachmentRanges.clear();
-    ID3D12DescriptorHeap* drawHeaps[] = {
-        ctx->resourceDrawHeap ? ctx->resourceDrawHeap.Get() : gCtx.drawHeap.Get()};
-    ctx->commandList->SetDescriptorHeaps(1, drawHeaps);
-    ctx->terrainDescriptorHeapBound = false;
-    ctx->samplerDescriptorHeapBound = false;
+    bindDrawDescriptorHeap(ctx);
     beginGpuListTiming(*ctx);
     return {};
 }
@@ -3340,10 +3527,7 @@ void restoreDrawHeap(CommandContext* ctx) {
     if (ctx == nullptr || ctx->commandList == nullptr || (!ctx->resourceDrawHeap && !gCtx.drawHeap)) {
         return;
     }
-    ID3D12DescriptorHeap* drawHeaps[] = {
-        ctx->resourceDrawHeap ? ctx->resourceDrawHeap.Get() : gCtx.drawHeap.Get()};
-    ctx->commandList->SetDescriptorHeaps(1, drawHeaps);
-    ctx->terrainDescriptorHeapBound = false;
+    bindDrawDescriptorHeap(ctx);
     invalidateGraphicsInputBindings(ctx, false);
 }
 
@@ -3385,67 +3569,82 @@ mcdr::Result<void> endCommandList(CommandContext* ctx) {
     return {};
 }
 
-static void logMemoryClass(uint64_t frame) {
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof(pmc);
-    if (!GetProcessMemoryInfo(GetCurrentProcess(),
-                              reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
-        return;
+mcdr::Result<MemoryBudget> readMemoryBudget() {
+    MEMORYSTATUSEX system{};
+    system.dwLength = sizeof(system);
+    PROCESS_MEMORY_COUNTERS_EX process{};
+    process.cb = sizeof(process);
+    if (!GlobalMemoryStatusEx(&system) || !GetProcessMemoryInfo(GetCurrentProcess(),
+        reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process), sizeof(process))) {
+        return mcdr::err("readMemoryBudget", "Process memory query failed");
     }
-    const unsigned long long privMB = pmc.PrivateUsage >> 20;
-    const unsigned long long wsMB = pmc.WorkingSetSize >> 20;
-    DXGI_QUERY_VIDEO_MEMORY_INFO localInfo{};
-    DXGI_QUERY_VIDEO_MEMORY_INFO nonLocalInfo{};
-    bool haveVid = false;
-    if (gCtx.adapter) {
-        ComPtr<IDXGIAdapter3> adapter3;
-        if (SUCCEEDED(gCtx.adapter.As(&adapter3)) && adapter3) {
-            haveVid =
-                SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &localInfo)) &&
-                SUCCEEDED(
-                    adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonLocalInfo));
+    MemoryBudget sample{};
+    sample.physicalAvailable = system.ullAvailPhys;
+    sample.commitAvailable = system.ullAvailPageFile;
+    sample.privateBytes = process.PrivateUsage;
+    sample.workingSet = process.WorkingSetSize;
+    ComPtr<IDXGIAdapter3> adapter;
+    if (!gCtx.adapter || FAILED(gCtx.adapter.As(&adapter)) || !adapter ||
+        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &sample.local)) ||
+        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &sample.nonLocal))) {
+        return mcdr::err("readMemoryBudget", "Video memory query failed");
+    }
+    {
+        const std::scoped_lock lock(gRetirement.mutex, gTerrainStatsMutex);
+        sample.terrainDefaultIdle = gRetirement.compact.bytes * gRetirement.compact.count;
+        sample.terrainUploadIdle = gRetirement.inputs.bytes * gRetirement.inputs.count;
+        for (const auto& slot : gTerrainPages.slots) {
+            if (!slot.buffer) continue;
+            auto& idle = slot.buffer->heapType == D3D12_HEAP_TYPE_UPLOAD
+                             ? sample.terrainUploadIdle : sample.terrainDefaultIdle;
+            idle += slot.buffer->bufferCapacity;
         }
     }
+    sample.gpuUpload = static_cast<uint64_t>(gLiveGpuUploadBytes.load(std::memory_order_relaxed));
+    sample.descriptorWrites = terrainDescriptorWriteCount();
+    return sample;
+}
+
+static void logMemoryClass(uint64_t frame) {
+    const auto sample = readMemoryBudget();
+    if (!sample) {
+        dbgLogWarn("Memory counters unavailable at frame %llu", static_cast<unsigned long long>(frame));
+        return;
+    }
     TerrainPagePool stats;
-    TerrainPageReserve vertices{};
     TerrainPageReserve compact{};
     TerrainPageReserve inputs{};
     {
         const std::scoped_lock lock(gRetirement.mutex, gTerrainStatsMutex);
         stats = gTerrainPages;
-        vertices = gRetirement.vertices;
         compact = gRetirement.compact;
         inputs = gRetirement.inputs;
     }
-    dbgLogInfo("vertex page reserve: hits=%llu misses=%llu ready=%zu", vertices.hits, vertices.misses, vertices.count);
+    dbgLogInfo("buffers: GPU_UPLOAD=%lld MiB CUSTOM=%lld MiB",
+               gLiveGpuUploadBytes.load() >> 20, gLiveCustomBytes.load() >> 20);
     dbgLogInfo("compact page reserve: hits=%llu misses=%llu ready=%zu", compact.hits, compact.misses, compact.count);
     dbgLogInfo("input page reserve: hits=%llu misses=%llu ready=%zu", inputs.hits, inputs.misses, inputs.count);
     dbgLogInfo("terrain pool: hits=%llu requests=%llu idleBytes=%llu", stats.hits, stats.requests, stats.bytes);
     dbgLogInfo("terrain pool: pooled=%llu bytes=%llu", stats.pooled.count, stats.pooled.bytes);
     dbgLogInfo("terrain pool: queued=%llu bytes=%llu", stats.queued.count, stats.queued.bytes);
     dbgLogInfo("terrain pool: released=%llu bytes=%llu", stats.released.count, stats.released.bytes);
-    if (haveVid) {
-        dbgLogInfo(
-            "frame=%llu private=%lluMB ws=%lluMB local=%lluMB/%lluMB nonLocal=%lluMB/%lluMB liveTex=%lld liveBuf=%lld bufTotal=%llu upMB=%lld defMB=%lld rbMB=%lld pd=%lld",
-            static_cast<unsigned long long>(frame), privMB, wsMB,
-            static_cast<unsigned long long>(localInfo.CurrentUsage >> 20),
-            static_cast<unsigned long long>(localInfo.Budget >> 20),
-            static_cast<unsigned long long>(nonLocalInfo.CurrentUsage >> 20),
-            static_cast<unsigned long long>(nonLocalInfo.Budget >> 20),
-            static_cast<long long>(gLiveTex.load()), static_cast<long long>(gLiveBuf.load()),
-            static_cast<unsigned long long>(gStatBufCreate.load()),
-            static_cast<long long>(gLiveUploadBytes.load() >> 20),
-            static_cast<long long>(gLiveDefaultBytes.load() >> 20),
-            static_cast<long long>(gLiveReadbackBytes.load() >> 20),
-            static_cast<long long>(pendingDeletesCount()));
-    } else {
-        dbgLogInfo("frame=%llu private=%lluMB ws=%lluMB (video memory query unavailable)",
-                   static_cast<unsigned long long>(frame), privMB, wsMB);
-    }
+    dbgLogInfo("frame=%llu private=%llu MiB ws=%llu MiB", frame, sample->privateBytes >> 20,
+               sample->workingSet >> 20);
+    dbgLogInfo("memory: local=%llu/%llu MiB nonLocal=%llu/%llu MiB",
+               sample->local.CurrentUsage >> 20, sample->local.Budget >> 20,
+               sample->nonLocal.CurrentUsage >> 20, sample->nonLocal.Budget >> 20);
+    dbgLogInfo("resources: textures=%lld buffers=%lld created=%llu pending=%lld",
+               static_cast<long long>(gLiveTex.load()), static_cast<long long>(gLiveBuf.load()),
+               static_cast<unsigned long long>(gStatBufCreate.load()), static_cast<long long>(pendingDeletesCount()));
+    dbgLogInfo("memory: upload=%lld MiB default=%lld MiB readback=%lld MiB",
+               static_cast<long long>(gLiveUploadBytes.load() >> 20),
+               static_cast<long long>(gLiveDefaultBytes.load() >> 20),
+               static_cast<long long>(gLiveReadbackBytes.load() >> 20));
 }
 
 namespace {
-mcdr::Result<UINT64> submitRecordedCommandList(CommandContext* ctx) {
+mcdr::Result<UINT64> submitRecordedCommandList(CommandContext* ctx, GpuDirectSubmitKind kind) {
+    const frame_calls::Duration submissionDuration(FrameCall::SubmitNanos);
     if (!ctx) {
         return mcdr::err("submitCommandList", "submitCommandList: null ctx");
     }
@@ -3483,11 +3682,17 @@ mcdr::Result<UINT64> submitRecordedCommandList(CommandContext* ctx) {
     ID3D12CommandList* lists[] = {ctx->commandList};
     ctx->submissionFailed = true;
     ctx->recordingDiscarded.reset();
+    auto& timing = ctx->gpuTiming.slots[ctx->currentListSlot];
+    const bool trace = gpuListTimingTraceEnabled();
+    const bool traceTiming = trace && timing.traceRequested && (timing.recorded & (1u << kGpuTimingEnd)) != 0;
+    const auto calibration = traceTiming ? calibrateGpuQueue(gCtx.queue.Get()) : GpuQueueCalibration{};
     frame_calls::executeCommandLists(gCtx.queue, 1, lists);
     value = ++ctx->fenceValue;
     ctx->slotFence[ctx->currentListSlot] = value;
     DBG_LOG_DEBUG("submit: executed, Signal v=%llu", (unsigned long long)value);
     if (FAILED(gCtx.queue->Signal(ctx->fence.Get(), value))) {
+        if (trace) traceGpuDirectSubmit({gCtx.queueTraceId, 0, value, ctx->currentListSlot,
+            GpuDirectSubmitStatus::ContextSignalFailed, kind, timing.display}, {});
         invalidatePreparedReconstructionHistory();
         fgAbortDisplayFrame(ctx);
         return mcdr::err("submitCommandList", "submitCommandList: Signal failed");
@@ -3495,9 +3700,16 @@ mcdr::Result<UINT64> submitRecordedCommandList(CommandContext* ctx) {
     {
         UINT64 qv = ++gCtx.queueFenceValue;
         if (FAILED(gCtx.queue->Signal(gCtx.queueFence.Get(), qv))) {
+            if (trace) traceGpuDirectSubmit({gCtx.queueTraceId, qv, value, ctx->currentListSlot,
+                GpuDirectSubmitStatus::QueueSignalFailed, kind, timing.display}, {});
             invalidatePreparedReconstructionHistory();
             fgAbortDisplayFrame(ctx);
             return mcdr::err("submitCommandList", "submitCommandList: Signal(queue) failed");
+        }
+        if (trace && qv && qv != UINT64_MAX) {
+            if (traceTiming) timing.tracedQueueFence = qv;
+            traceGpuDirectSubmit({gCtx.queueTraceId, qv, value, ctx->currentListSlot,
+                GpuDirectSubmitStatus::Signalled, kind, timing.display, traceTiming}, calibration);
         }
         publishRetirementFence(qv);
         ctx->lastSubmitQueueFence = qv;
@@ -3510,17 +3722,21 @@ mcdr::Result<UINT64> submitRecordedCommandList(CommandContext* ctx) {
     DBG_LOG_DEBUG("submit: done v=%llu qf=%llu", (unsigned long long)value,
                   (unsigned long long)gCtx.queueFenceValue);
     ctx->submissionFailed = false;
-    auto& timing = ctx->gpuTiming.slots[ctx->currentListSlot];
-    if (timing.display) timing.sequence = ++gNextGpuTimingSequence;
+    if (timing.display) {
+        if (++gNextGpuTimingSequence == 0) ++gNextGpuTimingSequence;
+        timing.sequence = gNextGpuTimingSequence;
+    }
     fgNoteRecordingSubmitted(ctx, value);
     return value;
 }
 }
 
 mcdr::Result<UINT64> submitCommandList(CommandContext* ctx) {
+    frame_calls::Duration lockTiming(FrameCall::SubmitLockNanos);
     std::lock_guard<std::mutex> queueLock(gQueueSubmissionMutex);
-    if (!ctx || !ctx->listOpen) return submitRecordedCommandList(ctx);
-    const auto submitted = submitRecordedCommandList(ctx);
+    lockTiming.finish();
+    if (!ctx || !ctx->listOpen) return submitRecordedCommandList(ctx, GpuDirectSubmitKind::Regular);
+    const auto submitted = submitRecordedCommandList(ctx, GpuDirectSubmitKind::Regular);
     if (!submitted) return submitted;
     auto* surface = getActiveSurface();
     if (surface) {
@@ -3572,7 +3788,7 @@ int submitDisplayGuidesAndResume(void* opaqueContext, uint64_t* guideFence) {
     const bool colorTargetsWritten = ctx->colorTargetsWritten;
     const auto submitted = [&] {
         std::lock_guard<std::mutex> queueLock(gQueueSubmissionMutex);
-        return submitRecordedCommandList(ctx);
+        return submitRecordedCommandList(ctx, GpuDirectSubmitKind::DisplayGuides);
     }();
     if (!submitted) return -1;
     *guideFence = *submitted;
@@ -3641,7 +3857,9 @@ mcdr::Result<void> waitForQueueFenceValue(ID3D12Fence* fence, UINT64 value, UINT
         }
         const ULONGLONG elapsed = GetTickCount64() - waitStarted;
         DWORD remaining = elapsed >= ms ? 0 : ms - static_cast<DWORD>(elapsed);
+        frame_calls::Duration timing(FrameCall::QueueFenceWaitNanos);
         DWORD wr = WaitForSingleObject(t_queueFenceEvent, remaining);
+        timing.finish();
         cv = fence->GetCompletedValue();
         if (cv == UINT64_MAX) {
             return mcdr::err("waitForQueueFenceValue", "waitForQueueFenceValue: device removed");
@@ -3690,6 +3908,7 @@ mcdr::Result<UINT64> waitForContextFenceValue(CommandContext* ctx, UINT64 value,
         }
         const ULONGLONG elapsed = GetTickCount64() - waitStarted;
         DWORD remaining = elapsed >= ms ? 0 : ms - static_cast<DWORD>(elapsed);
+        frame_calls::Duration timing(FrameCall::ContextFenceWaitNanos);
         DWORD wr = WaitForSingleObject(t_ctxFenceEvent, remaining);
         if (wr == WAIT_FAILED) {
             const HRESULT waitError = HRESULT_FROM_WIN32(GetLastError());
@@ -3697,6 +3916,7 @@ mcdr::Result<UINT64> waitForContextFenceValue(CommandContext* ctx, UINT64 value,
                              "waitForContextFenceValue: WaitForSingleObject " +
                              formatBackendResult(waitError));
         }
+        timing.finish();
         cv = ctx->fence->GetCompletedValue();
         if (cv == UINT64_MAX) {
             return mcdr::err("waitForContextFenceValue", "waitForContextFenceValue: device removed");
@@ -3861,6 +4081,7 @@ mcdr::Result<void> copyBufferBatch(void* context, const void* regions, int32_t c
     }
     const auto copies = std::span(static_cast<const mcdr_buffer_copy_region*>(regions),
                                   static_cast<size_t>(count));
+    bool hasCopies = false;
     {
         const std::scoped_lock lock(gLiveBuffersMutex);
         for (const auto& region : copies) {
@@ -3880,14 +4101,26 @@ mcdr::Result<void> copyBufferBatch(void* context, const void* regions, int32_t c
         }
         for (const auto& region : copies) {
             if (region.size == 0) continue;
+            hasCopies = true;
             retainObjectForRecording(ctx, reinterpret_cast<Dx12Object*>(region.srcHandle));
             retainObjectForRecording(ctx, reinterpret_cast<Dx12Object*>(region.dstHandle));
         }
+    }
+    auto& timing = ctx->gpuTiming;
+    auto& sample = timing.slots[ctx->currentListSlot];
+    const bool timeTerrainCopy = hasCopies && sample.traceRequested && ++sample.terrainCopyBatches == 1;
+    const auto first = ctx->currentListSlot * kGpuTimingQueries;
+    if (timeTerrainCopy) {
+        ctx->commandList->EndQuery(timing.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + kGpuTimingTerrainCopyBegin);
     }
     for (const auto& region : copies) {
         if (region.size == 0) continue;
         recordBufferCopy(ctx, reinterpret_cast<Dx12Object*>(region.srcHandle),
                          reinterpret_cast<Dx12Object*>(region.dstHandle), region);
+    }
+    if (timeTerrainCopy) {
+        ctx->commandList->EndQuery(timing.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + kGpuTimingTerrainCopyEnd);
+        sample.recorded |= (1u << kGpuTimingTerrainCopyBegin) | (1u << kGpuTimingTerrainCopyEnd);
     }
     return {};
 }
@@ -4150,7 +4383,8 @@ mcdr::Result<void> copyBufferToTexture(CommandContext* ctx, Dx12Object* srcBuf, 
     constexpr UINT kPitchAlign = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
     const UINT rowBytes = static_cast<UINT>(rowBytes64);
     const UINT srcRowBytes = static_cast<UINT>(srcRowBytes64);
-    bool aligned = (srcRowBytes % kPitchAlign) == 0 && srcWidth == w && (srcOffset % 512) == 0;
+    const bool aligned = srcRowBytes % kPitchAlign == 0
+        && srcOffset % D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT == 0;
 
     UINT subresource = static_cast<UINT>(mip + layer * dstTex->resource->GetDesc().MipLevels);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT copyFootprint{};
@@ -4180,8 +4414,7 @@ mcdr::Result<void> copyBufferToTexture(CommandContext* ctx, Dx12Object* srcBuf, 
         src.PlacedFootprint.Footprint.Width = static_cast<UINT>(w);
         src.PlacedFootprint.Footprint.Height = static_cast<UINT>(h);
         src.PlacedFootprint.Footprint.Depth = 1;
-        src.PlacedFootprint.Footprint.RowPitch =
-            (w == static_cast<int>(mipWidth)) ? copyFootprint.Footprint.RowPitch : alignedPitch(rowBytes);
+        src.PlacedFootprint.Footprint.RowPitch = srcRowBytes;
         D3D12_TEXTURE_COPY_LOCATION dst{};
         dst.pResource = dstTex->resource.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -4724,6 +4957,7 @@ mcdr::Result<void> beginRenderPass(CommandContext* ctx, Dx12Object* const* color
     ctx->graphicsDrawState.viewportValid = true;
     ctx->graphicsDrawState.scissorValid = true;
     ctx->inRenderPass = 1;
+    frame_calls::record(FrameCall::RenderPasses);
     DBG_LOG_DEBUG("beginRenderPass: ctx=%p colorCount=%d area=%d,%d %dx%d depth=%s", (void*)ctx, colorCount,
                   x, y, w, h, depthView ? "yes" : "no");
     for (int i = 0; i < colorCount; ++i) {
@@ -4747,6 +4981,7 @@ mcdr::Result<void> endRenderPass(CommandContext* ctx) {
         return mcdr::err("endRenderPass", "endRenderPass: null ctx");
     }
     if (!ctx->inRenderPass) return {};
+    if (std::exchange(ctx->storageWritesPending, false)) TransitionBatch(*ctx).orderUav(nullptr);
     DBG_LOG_DEBUG("endRenderPass: ctx=%p", (void*)ctx);
     if (ctx->attachmentExit == AttachmentExit::Common) {
         if (const auto result = transitionAttachmentRanges(ctx, nullptr, true); !result) return result;
@@ -5067,18 +5302,18 @@ int dispatchCompute(CommandContext* ctx, Dx12Object* pipeline, Dx12Object* uavTe
     uavDesc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     uavDesc.Texture2D.MipSlice = 0;
     uavDesc.Texture2D.PlaneSlice = 0;
-    gCtx.device->CreateUnorderedAccessView(uavTexture->resource.Get(), nullptr, &uavDesc, uavCpu);
+    frame_calls::createUnorderedAccessView(gCtx.device, uavTexture->resource.Get(), nullptr, &uavDesc, uavCpu);
 
     transitionTextureTo(ctx, uavTexture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    list->SetPipelineState(pipeline->computePipelineState.Get());
+    frame_calls::setPipelineState(list, pipeline->computePipelineState.Get());
     list->SetComputeRootSignature(pipeline->computeRootSignature.Get());
     ID3D12DescriptorHeap* heaps[1] = {ctx->resourceComputeHeap.Get()};
-    list->SetDescriptorHeaps(1, heaps);
-    list->SetComputeRootDescriptorTable(0, uavGpu);
+    frame_calls::setDescriptorHeaps(list, 1, heaps);
+    frame_calls::setComputeRootDescriptorTable(list, 0, uavGpu);
     if (constantCount > 0) {
         list->SetComputeRoot32BitConstants(1, static_cast<UINT>(constantCount), constants, 0);
     }
-    list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
+    frame_calls::dispatch(list, static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     transitionTextureTo(ctx, uavTexture, D3D12_RESOURCE_STATE_COMMON);
     restoreDrawHeap(ctx);
     return 1;
@@ -5203,17 +5438,17 @@ int dispatchComputeShadingRate(CommandContext* ctx, Dx12Object* pipeline, Dx12Ob
         transitionTextureTo(ctx, view->sourceTexture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     transitionTextureTo(ctx, image, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    list->SetPipelineState(pipeline->computePipelineState.Get());
+    frame_calls::setPipelineState(list, pipeline->computePipelineState.Get());
     list->SetComputeRootSignature(pipeline->computeRootSignature.Get());
     ID3D12DescriptorHeap* heaps[]{gCtx.srvHeap.Get()};
-    list->SetDescriptorHeaps(1, heaps);
+    frame_calls::setDescriptorHeaps(list, 1, heaps);
     for (UINT index = 0; index < 3; ++index)
-        list->SetComputeRootDescriptorTable(index, views[index]->gpuHandle);
-    list->SetComputeRootDescriptorTable(3, image->gpuHandle);
+        frame_calls::setComputeRootDescriptorTable(list, index, views[index]->gpuHandle);
+    frame_calls::setComputeRootDescriptorTable(list, 3, image->gpuHandle);
     if (constantCount > 0) {
         list->SetComputeRoot32BitConstants(4, static_cast<UINT>(constantCount), constants, 0);
     }
-    list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
+    frame_calls::dispatch(list, static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     transitionTextureTo(ctx, image, D3D12_RESOURCE_STATE_COMMON);
     restoreDrawHeap(ctx);
     return 1;
@@ -5256,7 +5491,7 @@ mcdr::Result<void*> createShadingRateImage(int32_t width, int32_t height) {
     const auto layout = describeTexture(obj->resource->GetDesc());
     if (!layout) return std::unexpected(layout.error());
     obj->textureLayout = *layout;
-    if (auto result = createTextureUav(*obj); !result) return std::unexpected(result.error());
+    if (auto result = createStorageUav(*obj); !result) return std::unexpected(result.error());
     dbgLogInfo("createShadingRateImage: handle=%p %dx%d tiles (tile=%u)", static_cast<void*>(obj.get()),
                width, height, gCtx.caps.shadingRateImageTileSize);
     return obj.release();
@@ -5365,10 +5600,115 @@ mcdr::Result<ComPtr<ID3D12RootSignature>> ordinaryGraphicsRootSignature() {
     return gCtx.ordinaryGraphicsRoot;
 }
 
+constexpr UINT kRootDescriptorDwords = 2;
+constexpr UINT kTerrainConstantsDwords = 4;
+constexpr UINT kTerrainConstantsRegister = 2;
+constexpr UINT kIndexedArgumentBytes = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+constexpr UINT kTerrainIndexedArgumentBytes = kTerrainConstantsDwords * sizeof(UINT) + kIndexedArgumentBytes;
+static_assert(kIndexedArgumentBytes == 20 && kTerrainIndexedArgumentBytes == 36);
+
+struct RegisteredRootSignature {
+    ComPtr<ID3D12RootSignature> root;
+    UINT terrainConstantsParameter = UINT_MAX;
+};
+
+mcdr::Result<RegisteredRootSignature> registeredRootSignature(const PipelineDesc& desc,
+                                                             D3D12_ROOT_SIGNATURE_FLAGS flags) {
+    constexpr auto operation = "registeredRootSignature";
+    std::vector<D3D12_ROOT_PARAMETER1> parameters;
+    std::vector<D3D12_DESCRIPTOR_RANGE1> ranges;
+    parameters.reserve(desc.bindings.size() * 2);
+    ranges.reserve(desc.bindings.size() * 2);
+    std::array<bool, 256> cbvs{};
+    std::array<bool, 256> srvs{};
+    std::array<bool, 256> uavs{};
+    unsigned dwords = 0;
+    RegisteredRootSignature result;
+    const auto addTable = [&](D3D12_DESCRIPTOR_RANGE_TYPE type, UINT reg) {
+        ranges.push_back({type, 1, reg, 0, D3D12_DESCRIPTOR_RANGE_FLAG_NONE, 0});
+        auto& parameter = parameters.emplace_back();
+        parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        parameter.DescriptorTable = {1, &ranges.back()};
+        ++dwords;
+    };
+    for (const auto& binding : desc.bindings) {
+        if (binding.type == MCDR_BINDING_TERRAIN_CONSTANTS_V1) {
+            if (binding.reg != kTerrainConstantsRegister || result.terrainConstantsParameter != UINT_MAX ||
+                flags != D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT || desc.inputElements.empty())
+                return mcdr::err(operation, "Terrain constants require one indexed graphics binding at b2");
+            if (std::exchange(cbvs[binding.reg], true)) return mcdr::err(operation, "Duplicate resource register");
+            result.terrainConstantsParameter = static_cast<UINT>(parameters.size());
+            auto& parameter = parameters.emplace_back();
+            parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+            parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            parameter.Constants = {binding.reg, 0, kTerrainConstantsDwords};
+            dwords += kTerrainConstantsDwords;
+            continue;
+        }
+        if (binding.type > 5) return mcdr::err(operation, "Invalid binding type");
+        const bool storage = binding.type == 3 || binding.type == 4;
+        auto& occupied = storage ? uavs : binding.type == 0 ? cbvs : srvs;
+        if (std::exchange(occupied[binding.reg], true)) return mcdr::err(operation, "Duplicate resource register");
+        if (binding.type == 0 || binding.type == 4 || binding.type == 5) {
+            auto& parameter = parameters.emplace_back();
+            parameter.ParameterType = binding.type == 0 ? D3D12_ROOT_PARAMETER_TYPE_CBV :
+                                      storage ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_SRV;
+            parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            parameter.Descriptor = {binding.reg, 0, D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE};
+            dwords += kRootDescriptorDwords;
+            continue;
+        }
+        addTable(storage ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV, binding.reg);
+        if (binding.type == 1) addTable(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, binding.reg);
+    }
+    if (dwords > D3D12_MAX_ROOT_COST) return mcdr::err(operation, "Root signature exceeds 64 DWORDs");
+
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC description{};
+    description.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    description.Desc_1_1 = {static_cast<UINT>(parameters.size()), parameters.data(), 0, nullptr, flags};
+    ComPtr<ID3DBlob> bytes, diagnostics;
+    auto status = D3D12SerializeVersionedRootSignature(&description, &bytes, &diagnostics);
+    if (FAILED(status))
+        return mcdr::err(operation, diagnostics ? static_cast<const char*>(diagnostics->GetBufferPointer())
+                                               : formatBackendResult(status));
+    status = gCtx.device->CreateRootSignature(0, bytes->GetBufferPointer(), bytes->GetBufferSize(),
+                                             IID_PPV_ARGS(&result.root));
+    if (FAILED(status)) return mcdr::err(operation, formatBackendResult(status));
+    return result;
+}
+
+}
+
+mcdr::Result<void*> createComputePipelineDxil(const PipelineDesc& desc) {
+    constexpr auto operation = "createComputePipelineDxil";
+    if (auto device = ensureDevice(); !device) return std::unexpected(device.error());
+    PipelineCreationLease creationLease;
+    if (!creationLease) return mcdr::err(operation, "Device is closing");
+    if (desc.vsBytes.empty() || !desc.psBytes.empty() || desc.hasDepth || desc.colorCount ||
+        desc.rasterMotion || !desc.inputElements.empty() || desc.bindings.size() > kOrdinaryBindings)
+        return mcdr::err(operation, "Invalid compute descriptor");
+    auto root = registeredRootSignature(desc, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+    if (!root) return std::unexpected(root.error());
+    auto pipeline = std::make_unique<Dx12Pipeline>();
+    pipeline->rootSignature = std::move(root->root);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC state{};
+    state.pRootSignature = pipeline->rootSignature.Get();
+    state.CS = {desc.vsBytes.data(), desc.vsBytes.size()};
+    const auto hr = gCtx.device->CreateComputePipelineState(&state, IID_PPV_ARGS(&pipeline->computeState));
+    if (FAILED(hr)) return mcdr::err(operation, formatBackendResult(hr));
+    pipeline->graphicsBindingLayoutKnown = true;
+    for (const auto& binding : desc.bindings) {
+        pipeline->graphicsBindingTypes.push_back(binding.type);
+        pipeline->writesStorage |= binding.type == 3 || binding.type == 4;
+    }
+    return pipeline.release();
 }
 
 mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     if (auto d = ensureDevice(); !d) return mcdr::err("createGraphicsPipeline", errorMessage(d.error()));
+    PipelineCreationLease creationLease;
+    if (!creationLease) return mcdr::err("createGraphicsPipeline", "Device is closing");
     if (desc.colorCount < 0 || desc.colorCount > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT ||
         desc.colorTargets.size() < static_cast<size_t>(desc.colorCount)) {
         return mcdr::err("createGraphicsPipeline", "invalid color target count");
@@ -5397,40 +5737,52 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
         }
     }
 
-    const auto& vsBytes = desc.vsBytes;
-    const auto& psBytes = desc.psBytes;
-    const std::string smProfile = graphicsShaderModelProfile();
-    if (smProfile.empty())
-        return mcdr::err("createGraphicsPipeline", "Graphics shader profile is unavailable");
-    if (gCtx.caps.resourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3)
-        return mcdr::err("createGraphicsPipeline", "Bindless graphics requires resource binding tier 3");
-    std::vector<uint8_t> vsDxil, psDxil;
+    const bool registered = desc.shaderSource == PipelineShaderSource::Dxil;
     if (desc.bindings.size() > kOrdinaryBindings || desc.pushConstantBytes > kOrdinaryPushDwords * sizeof(UINT) ||
         desc.pushConstantBytes % sizeof(UINT) != 0)
         return mcdr::err("createGraphicsPipeline", "binding count or root constants are out of range");
-    const auto root = ordinaryGraphicsRootSignature();
-    if (!root) return std::unexpected(root.error());
-    const auto& rootSig = *root;
-    const auto vsSrc = bindlessGraphicsHlsl(
-        {reinterpret_cast<const char*>(vsBytes.data()), vsBytes.size()}, desc);
-    if (!vsSrc) return std::unexpected(vsSrc.error());
-    const auto psSrc = bindlessGraphicsHlsl(
-        {reinterpret_cast<const char*>(psBytes.data()), psBytes.size()}, desc);
-    if (!psSrc) return std::unexpected(psSrc.error());
-    auto vsDxc = compileHlslToDxil(*vsSrc, "main", "vs_" + smProfile, vsDxil);
-    if (!vsDxc) {
-        return mcdr::err("createGraphicsPipeline",
-                         "vs_" + smProfile + " (DXC): " + firstLine(vsDxc.error().message));
+    if (registered && (desc.pushConstantBytes != 0 || desc.rasterMotion))
+        return mcdr::err("createGraphicsPipeline", "DXIL graphics uses only declared resources");
+    if (!registered && gCtx.caps.resourceBindingTier < D3D12_RESOURCE_BINDING_TIER_3)
+        return mcdr::err("createGraphicsPipeline", "Bindless graphics requires resource binding tier 3");
+    ComPtr<ID3D12RootSignature> rootSig;
+    UINT terrainConstantsParameter = UINT_MAX;
+    if (registered) {
+        auto root = registeredRootSignature(desc, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+        if (!root) return std::unexpected(root.error());
+        rootSig = std::move(root->root);
+        terrainConstantsParameter = root->terrainConstantsParameter;
+    } else {
+        if (std::ranges::any_of(desc.bindings, [](const auto& binding) {
+                return binding.type == MCDR_BINDING_TERRAIN_CONSTANTS_V1;
+            })) return mcdr::err("createGraphicsPipeline", "Terrain constants require a registered DXIL pipeline");
+        auto root = ordinaryGraphicsRootSignature();
+        if (!root) return std::unexpected(root.error());
+        rootSig = std::move(*root);
     }
-    auto psDxc = compileHlslToDxil(*psSrc, "main", "ps_" + smProfile, psDxil);
-    if (!psDxc) {
-        return mcdr::err("createGraphicsPipeline",
-                         "ps_" + smProfile + " (DXC): " + firstLine(psDxc.error().message));
+    std::vector<uint8_t> vsDxil, psDxil;
+    if (!registered) {
+        const auto smProfile = graphicsShaderModelProfile();
+        if (smProfile.empty())
+            return mcdr::err("createGraphicsPipeline", "Graphics shader profile is unavailable");
+        const auto compile = [&](const std::vector<uint8_t>& bytes, std::string_view stage, auto& dxil)
+            -> mcdr::Result<void> {
+            const auto source = bindlessGraphicsHlsl(
+                {reinterpret_cast<const char*>(bytes.data()), bytes.size()}, desc);
+            if (!source) return std::unexpected(source.error());
+            const std::string profile = std::string(stage) + smProfile;
+            const auto result = compileHlslToDxil(*source, "main", profile, dxil);
+            if (!result) return mcdr::err("createGraphicsPipeline", profile + " (DXC): " +
+                                          firstLine(result.error().message));
+            return {};
+        };
+        if (const auto result = compile(desc.vsBytes, "vs_", vsDxil); !result)
+            return std::unexpected(result.error());
+        if (const auto result = compile(desc.psBytes, "ps_", psDxil); !result)
+            return std::unexpected(result.error());
     }
-    const void* vsCode = vsDxil.data();
-    SIZE_T vsCodeSize = vsDxil.size();
-    const void* psCode = psDxil.data();
-    SIZE_T psCodeSize = psDxil.size();
+    const auto& vsCode = registered ? desc.vsBytes : vsDxil;
+    const auto& psCode = registered ? desc.psBytes : psDxil;
 
     std::vector<D3D12_INPUT_ELEMENT_DESC> inputLayout;
     inputLayout.reserve(desc.inputElements.size());
@@ -5535,12 +5887,13 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
             default: return 4u;
         }
     };
-    UINT slotStride[16] = {};
+    std::array<UINT, kGraphicsVertexSlotCount> vertexStrides{};
     for (const PipelineDesc::InputElement& el : desc.inputElements) {
-        if (el.binding < 0 || el.binding >= 16) continue;
+        const auto slot = static_cast<UINT>(el.binding);
+        if (slot >= vertexStrides.size()) continue;
         const UINT end = static_cast<UINT>(el.offset) + ordinalByteSize(el.format);
         const UINT candidate = el.stride > 0 ? static_cast<UINT>(el.stride) : end;
-        if (candidate > slotStride[el.binding]) slotStride[el.binding] = candidate;
+        vertexStrides[slot] = std::max(vertexStrides[slot], candidate);
     }
 
     D3D12_BLEND_DESC blend{};
@@ -5579,7 +5932,21 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
 
     auto pipeline = std::make_unique<Dx12Pipeline>();
     pipeline->rootSignature = rootSig;
-    pipeline->ordinaryBindless = true;
+    if (terrainConstantsParameter != UINT_MAX) {
+        std::array<D3D12_INDIRECT_ARGUMENT_DESC, 2> arguments{};
+        arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+        arguments[0].Constant = {terrainConstantsParameter, 0, kTerrainConstantsDwords};
+        arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+        D3D12_COMMAND_SIGNATURE_DESC signature{};
+        signature.ByteStride = kTerrainIndexedArgumentBytes;
+        signature.NumArgumentDescs = static_cast<UINT>(arguments.size());
+        signature.pArgumentDescs = arguments.data();
+        const auto status = gCtx.device->CreateCommandSignature(
+            &signature, rootSig.Get(), IID_PPV_ARGS(&pipeline->terrainIndexedSignature));
+        if (FAILED(status)) return mcdr::err("createTerrainIndexedSignature", formatBackendResult(status));
+    }
+    pipeline->ordinaryBindless = !registered;
+    pipeline->registeredGraphics = registered;
     pipeline->shaderGeneration = allocateGraphicsPipelineGeneration();
     if (!pipeline->shaderGeneration)
         return mcdr::err("createGraphicsPipeline", "Graphics shader generation exhausted");
@@ -5587,6 +5954,7 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     for (const auto& binding : desc.bindings) {
         pipeline->graphicsBindingTypes.push_back(binding.type);
         pipeline->graphicsBindingRegisters.push_back(binding.reg);
+        pipeline->writesStorage |= binding.type == 3 || binding.type == 4;
     }
     pipeline->pushConstantBytes = desc.pushConstantBytes;
     pipeline->pushConstantParam = desc.pushConstantBytes ? kOrdinaryPushConstants : UINT_MAX;
@@ -5606,9 +5974,7 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
     }
     pipeline->depthTargetFormat = desc.hasDepth ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN;
 
-    for (UINT slot = 0; slot < 16; ++slot) {
-        if (slotStride[slot] != 0) pipeline->vertexStrides[static_cast<int>(slot)] = slotStride[slot];
-    }
+    pipeline->vertexStrides = vertexStrides;
 
     auto buildPso = [&](DXGI_FORMAT dsvFormat, bool depthEnable, D3D12_DEPTH_WRITE_MASK depthWrite,
                         D3D12_COMPARISON_FUNC depthFunc,
@@ -5623,10 +5989,8 @@ mcdr::Result<void*> createGraphicsPipeline(const PipelineDesc& desc) {
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
         pso.pRootSignature = rootSig.Get();
-        pso.VS.pShaderBytecode = vsCode;
-        pso.VS.BytecodeLength = vsCodeSize;
-        pso.PS.pShaderBytecode = psCode;
-        pso.PS.BytecodeLength = psCodeSize;
+        pso.VS = {vsCode.data(), vsCode.size()};
+        pso.PS = {psCode.data(), psCode.size()};
         pso.InputLayout.NumElements = static_cast<UINT>(inputLayout.size());
         pso.InputLayout.pInputElementDescs = inputLayout.empty() ? nullptr : inputLayout.data();
         pso.BlendState = blend;
@@ -5736,19 +6100,15 @@ mcdr::Result<void> setPipeline(CommandContext* ctx, Dx12Pipeline* pipeline, bool
     if (!ctx || !ctx->listOpen) {
         return mcdr::err("setPipeline", "setPipeline: no open command list");
     }
-    if (!pipeline) {
-        return mcdr::err("setPipeline", "setPipeline: null pipeline");
+    if (!pipeline || pipeline->computeState) {
+        return mcdr::err("setPipeline", "Expected a graphics pipeline");
     }
     ID3D12PipelineState* pso = hasDepth ? pipeline->withDepth.Get() : pipeline->withoutDepth.Get();
     if (!pso) pso = pipeline->withDepth.Get();
     if (!pipeline->rootSignature) {
         return mcdr::err("setPipeline", "setPipeline: null root signature");
     }
-    if (pipeline->ordinaryBindless || pipeline->terrainLayerSignature) {
-        if (const auto bound = bindTerrainDescriptorHeap(ctx); !bound) return bound;
-    } else if (ctx->terrainDescriptorHeapBound) {
-        restoreDrawHeap(ctx);
-    }
+    if (const auto bound = bindGraphicsPipelineHeaps(ctx, *pipeline); !bound) return bound;
     if (pipeline->rasterMotion && (!ctx->inRenderPass || !ctx->activeMotionTarget || !hasDepth)) {
         return mcdr::err("setPipeline", "raster motion pipeline requires its registered world pass");
     }
@@ -5783,13 +6143,16 @@ mcdr::Result<void> setPipeline(CommandContext* ctx, Dx12Pipeline* pipeline, bool
             ctx->activePassBoundColorCount = targetCount;
         }
     }
-    if (retainRecordingReference(ctx->retainedGraphicsPipelines[ctx->currentListSlot], pipeline))
-        pipeline->lifetimeReferences.fetch_add(1, std::memory_order_relaxed);
-    if (pso && pso == ctx->cachedPso && pipeline == ctx->currentPipeline && !ctx->graphicsDrawState.dirty) {
+    if (!pso) return mcdr::err("setPipeline", "graphics pipeline state is unavailable");
+    const bool samePipeline = pipeline == ctx->currentPipeline;
+    if (pso == ctx->cachedPso && samePipeline && !ctx->graphicsDrawState.dirty) {
         ctx->graphicsHasDepth = hasDepth;
         return {};
     }
-    if (!pso) return mcdr::err("setPipeline", "graphics pipeline state is unavailable");
+    if (!samePipeline && retainRecordingReference(ctx->retainedGraphicsPipelines[ctx->currentListSlot], pipeline)) {
+        pipeline->lifetimeReferences.fetch_add(1, std::memory_order_relaxed);
+        frame_calls::record(FrameCall::PipelineRetains);
+    }
     const bool rootChanged = ctx->graphicsBindingRoot != pipeline->rootSignature.Get();
     const bool layoutChanged = pipeline->ordinaryBindless && ctx->currentPipeline != pipeline &&
         (!ctx->currentPipeline ||
@@ -5819,7 +6182,7 @@ mcdr::Result<void> setPipeline(CommandContext* ctx, Dx12Pipeline* pipeline, bool
         ctx->graphicsDrawState.pushRoot = pipeline->rootSignature.Get();
         ctx->graphicsDrawState.pushConstantsValid = true;
     }
-    ctx->commandList->SetPipelineState(pso);
+    frame_calls::setPipelineState(ctx->commandList, pso);
     ctx->currentPipeline = pipeline;
     ctx->cachedPso = pso;
     ctx->graphicsHasDepth = hasDepth;
@@ -5875,16 +6238,15 @@ mcdr::Result<void> setViewport(CommandContext* ctx, int x, int y, int w, int h) 
     return {};
 }
 
-mcdr::Result<void> setVertexBuffer(CommandContext* ctx, int slot, Dx12Object* buffer, long long offset,
-                                   int stride, long long length) {
-    if (!ctx || !ctx->listOpen) {
-        return mcdr::err("setVertexBuffer", "setVertexBuffer: no open command list");
-    }
-    if (slot < 0 || slot >= 16) {
-        return mcdr::err("setVertexBuffer", "setVertexBuffer: slot out of range");
-    }
-    if (!buffer || buffer->kind != Dx12Object::Kind::Buffer || !buffer->resource ||
-        buffer->heapType == D3D12_HEAP_TYPE_READBACK) {
+namespace {
+
+bool validGraphicsInputBuffer(const Dx12Object* buffer) noexcept {
+    return buffer && buffer->kind == Dx12Object::Kind::Buffer && buffer->resource &&
+           buffer->heapType != D3D12_HEAP_TYPE_READBACK;
+}
+
+mcdr::Result<UINT> checkedVertexBufferBytes(const Dx12Object* buffer, long long offset, long long length) {
+    if (!validGraphicsInputBuffer(buffer)) {
         return mcdr::err("setVertexBuffer", "setVertexBuffer: invalid buffer handle");
     }
     if (offset < 0 || offset >= buffer->size) {
@@ -5893,31 +6255,79 @@ mcdr::Result<void> setVertexBuffer(CommandContext* ctx, int slot, Dx12Object* bu
     const auto bytes = length ? length : buffer->size - offset;
     if (bytes <= 0 || bytes > UINT_MAX || bytes > buffer->size - offset)
         return mcdr::err("setVertexBuffer", "Vertex range is out of bounds");
-    transitionBufferTo(ctx, buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-    UINT effectiveStride = static_cast<UINT>(stride);
-    if (ctx->currentPipeline) {
-        const auto declared = ctx->currentPipeline->vertexStrides.find(slot);
-        if (declared != ctx->currentPipeline->vertexStrides.end()) effectiveStride = declared->second;
-    }
-    D3D12_VERTEX_BUFFER_VIEW vb{};
-    vb.BufferLocation = buffer->bufferAddress + static_cast<UINT64>(offset);
-    vb.SizeInBytes = static_cast<UINT>(bytes);
-    vb.StrideInBytes = effectiveStride;
-    const auto& previous = ctx->graphicsVertexViews[slot];
-    if (!ctx->graphicsDrawState.dirty && buffer == ctx->graphicsVertexBuffers[slot] &&
+    return static_cast<UINT>(bytes);
+}
+
+bool recordVertexBufferView(CommandContext* ctx, UINT vertexSlot, Dx12Object* buffer,
+                            const D3D12_VERTEX_BUFFER_VIEW& vb, bool sliced) {
+    const auto& previous = ctx->graphicsVertexViews[vertexSlot];
+    const bool sameBuffer = buffer == ctx->graphicsVertexBuffers[vertexSlot];
+    ctx->graphicsVertexSlices[vertexSlot] = sliced;
+    if (!ctx->graphicsDrawState.dirty && sameBuffer &&
         vb.BufferLocation == previous.BufferLocation && vb.SizeInBytes == previous.SizeInBytes &&
-        vb.StrideInBytes == previous.StrideInBytes) {
-        ctx->graphicsVertexSlices[static_cast<size_t>(slot)] = length != 0;
-        return {};
+        vb.StrideInBytes == previous.StrideInBytes) return false;
+    ctx->commandList->IASetVertexBuffers(vertexSlot, 1, &vb);
+    ctx->graphicsVertexBuffers[vertexSlot] = buffer;
+    ctx->graphicsVertexViews[vertexSlot] = vb;
+    return true;
+}
+
+bool validIndexBuffer(const Dx12Object* buffer) noexcept {
+    return validGraphicsInputBuffer(buffer) && buffer->size > 0 && buffer->size <= UINT_MAX;
+}
+
+bool recordIndexBufferView(CommandContext* ctx, Dx12Object* buffer, DXGI_FORMAT format) {
+    const D3D12_INDEX_BUFFER_VIEW ib{buffer->bufferAddress, static_cast<UINT>(buffer->size), format};
+    const auto& previous = ctx->graphicsIndexView;
+    if (!ctx->graphicsDrawState.dirty && buffer == ctx->graphicsIndexBuffer &&
+        ib.BufferLocation == previous.BufferLocation && ib.SizeInBytes == previous.SizeInBytes &&
+        ib.Format == previous.Format)
+        return false;
+    ctx->commandList->IASetIndexBuffer(&ib);
+    ctx->graphicsIndexBuffer = buffer;
+    ctx->graphicsIndexView = ib;
+    return true;
+}
+
+uint32_t graphicsBufferReadState(uint32_t current, uint32_t requested) {
+    constexpr uint32_t reads = D3D12_RESOURCE_STATE_GENERIC_READ;
+    return ((current | requested) & ~reads) == 0 ? current | requested : requested;
+}
+
+void transitionIaBuffer(CommandContext* context, Dx12Object* buffer, D3D12_RESOURCE_STATES state) {
+    if (isUploadHeap(buffer->heapType)) return;
+    const auto current = resourceSubresourceState(context, buffer->resource.Get(), 0, D3D12_RESOURCE_STATE_COMMON);
+    const auto target = graphicsBufferReadState(current, state);
+    if (current != target) transitionBufferTo(context, buffer, static_cast<D3D12_RESOURCE_STATES>(target));
+}
+
+}
+
+mcdr::Result<void> setVertexBuffer(CommandContext* ctx, int slot, Dx12Object* buffer, long long offset,
+                                   int stride, long long length) {
+    if (!ctx || !ctx->listOpen) {
+        return mcdr::err("setVertexBuffer", "setVertexBuffer: no open command list");
     }
-    ctx->commandList->IASetVertexBuffers(static_cast<UINT>(slot), 1, &vb);
-    ctx->graphicsVertexBuffers[slot] = buffer;
-    ctx->graphicsVertexViews[slot] = vb;
-    ctx->graphicsVertexSlices[static_cast<size_t>(slot)] = length != 0;
-    retainObjectForRecording(ctx, buffer);
-    DBG_LOG_DEBUG("setVertexBuffer: slot=%d buf=%p size=%lld off=%lld javaStride=%d effStride=%d heap=%d",
-                  slot, (void*)buffer, (long long)buffer->size, (long long)offset, (int)stride,
-                  (int)effectiveStride, (int)buffer->heapType);
+    const auto vertexSlot = static_cast<UINT>(slot);
+    if (vertexSlot >= kGraphicsVertexSlotCount) {
+        return mcdr::err("setVertexBuffer", "setVertexBuffer: slot out of range");
+    }
+    const auto bytes = checkedVertexBufferBytes(buffer, offset, length);
+    if (!bytes) return std::unexpected(bytes.error());
+    if (stride < 0 || stride > D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+        return mcdr::err("setVertexBuffer", "Vertex stride is out of range");
+    const UINT declaredStride = ctx->currentPipeline ? ctx->currentPipeline->vertexStrides[vertexSlot] : 0;
+    // A ranged view may contain extra attributes after the pipeline's declared vertex prefix.
+    const UINT effectiveStride = length != 0 ? std::max(declaredStride, static_cast<UINT>(stride))
+                                              : declaredStride ? declaredStride : static_cast<UINT>(stride);
+    transitionIaBuffer(ctx, buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+    if (buffer != ctx->graphicsVertexBuffers[vertexSlot]) retainObjectForRecording(ctx, buffer);
+    if (recordVertexBufferView(ctx, vertexSlot, buffer,
+            {buffer->bufferAddress + static_cast<UINT64>(offset), *bytes, effectiveStride}, length != 0)) {
+        DBG_LOG_DEBUG("setVertexBuffer: slot=%d buf=%p size=%lld off=%lld javaStride=%d effStride=%d heap=%d",
+                      slot, (void*)buffer, (long long)buffer->size, (long long)offset, (int)stride,
+                      (int)effectiveStride, (int)buffer->heapType);
+    }
     return {};
 }
 
@@ -5925,27 +6335,15 @@ mcdr::Result<void> setIndexBuffer(CommandContext* ctx, Dx12Object* buffer, int i
     if (!ctx || !ctx->listOpen) {
         return mcdr::err("setIndexBuffer", "setIndexBuffer: no open command list");
     }
-    if (!buffer || buffer->kind != Dx12Object::Kind::Buffer || !buffer->resource ||
-        buffer->heapType == D3D12_HEAP_TYPE_READBACK || buffer->size <= 0 || buffer->size > UINT_MAX ||
-        (indexType != 0 && indexType != 1)) {
+    if (!validIndexBuffer(buffer) || (indexType != 0 && indexType != 1)) {
         return mcdr::err("setIndexBuffer", "setIndexBuffer: invalid buffer handle");
     }
-    transitionBufferTo(ctx, buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
-    D3D12_INDEX_BUFFER_VIEW ib{};
-    ib.BufferLocation = buffer->bufferAddress;
-    ib.SizeInBytes = static_cast<UINT>(buffer->size);
-    ib.Format = indexType == 1 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
-    const auto& previous = ctx->graphicsIndexView;
-    if (!ctx->graphicsDrawState.dirty && buffer == ctx->graphicsIndexBuffer &&
-        ib.BufferLocation == previous.BufferLocation && ib.SizeInBytes == previous.SizeInBytes &&
-        ib.Format == previous.Format)
-        return {};
-    ctx->commandList->IASetIndexBuffer(&ib);
-    ctx->graphicsIndexBuffer = buffer;
-    ctx->graphicsIndexView = ib;
-    retainObjectForRecording(ctx, buffer);
-    DBG_LOG_DEBUG("setIndexBuffer: buf=%p size=%lld idxWidth=%d heap=%d", (void*)buffer,
-                  (long long)buffer->size, indexType == 1 ? 4 : 2, (int)buffer->heapType);
+    transitionIaBuffer(ctx, buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+    if (buffer != ctx->graphicsIndexBuffer) retainObjectForRecording(ctx, buffer);
+    if (recordIndexBufferView(ctx, buffer, indexType == 1 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT)) {
+        DBG_LOG_DEBUG("setIndexBuffer: buf=%p size=%lld idxWidth=%d heap=%d", (void*)buffer,
+                      (long long)buffer->size, indexType == 1 ? 4 : 2, (int)buffer->heapType);
+    }
     return {};
 }
 
@@ -6022,8 +6420,7 @@ bool growDrawHeap(CommandContext* ctx, UINT required) {
     ctx->nextDrawSlot = 0;
     ++ctx->drawHeapEpoch;
     ctx->graphicsDrawState.rootsDirty = true;
-    ID3D12DescriptorHeap* heaps[] = {ctx->resourceDrawHeap.Get()};
-    ctx->commandList->SetDescriptorHeaps(1, heaps);
+    bindDrawDescriptorHeap(ctx);
     return true;
 }
 
@@ -6044,7 +6441,172 @@ mcdr::Result<DrawDescriptorRange> allocateDrawDescriptors(CommandContext* contex
     range.cpu.ptr += byteOffset;
     range.gpu.ptr += byteOffset;
     context->nextDrawSlot += count;
+    frame_calls::record(FrameCall::TransientDescriptorSlots, count);
     return range;
+}
+
+namespace {
+
+std::mutex textureMipPipelineMutex;
+
+mcdr::Result<TextureMipPipeline> textureMipPipeline(DXGI_FORMAT format) {
+    const std::scoped_lock lock(textureMipPipelineMutex);
+    if (auto cached = gCtx.textureMipPipelines.find(format); cached != gCtx.textureMipPipelines.end()) {
+        return cached->second;
+    }
+
+    constexpr unsigned required = D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+                                  D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE;
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format, {}, {}};
+    if (FAILED(gCtx.device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))) ||
+        (support.Support1 & required) != required) {
+        return mcdr::err("textureMips", "Color format cannot generate mips: " + std::to_string(format));
+    }
+    const auto profile = graphicsShaderModelProfile();
+    if (profile.empty()) return mcdr::err("textureMips", sm69RequirementText());
+    std::vector<uint8_t> vertex, pixel;
+    if (const auto result = compileHlslResource(L"GENERATE_TEXTURE_MIPS", "vertexMain", "vs_" + profile, vertex);
+        !result) return std::unexpected(result.error());
+    if (const auto result = compileHlslResource(L"GENERATE_TEXTURE_MIPS", "pixelMain", "ps_" + profile, pixel);
+        !result) return std::unexpected(result.error());
+
+    const D3D12_DESCRIPTOR_RANGE source{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
+    D3D12_ROOT_PARAMETER table{};
+    table.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    table.DescriptorTable = {1, &source};
+    table.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxAnisotropy = 1;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    const D3D12_ROOT_SIGNATURE_DESC rootDesc{1, &table, 1, &sampler, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> signature, errors;
+    if (const HRESULT result = D3D12SerializeRootSignature(
+            &rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &errors); FAILED(result)) {
+        return mcdr::err("textureMips", errors ? static_cast<const char*>(errors->GetBufferPointer())
+                                                : formatBackendResult(result));
+    }
+    TextureMipPipeline pipeline;
+    if (const HRESULT result = gCtx.device->CreateRootSignature(
+            0, signature->GetBufferPointer(), signature->GetBufferSize(), IID_PPV_ARGS(&pipeline.root));
+        FAILED(result)) {
+        return mcdr::err("textureMips", "Root signature failed: " + formatBackendResult(result));
+    }
+
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC description{};
+    description.pRootSignature = pipeline.root.Get();
+    description.VS = {vertex.data(), vertex.size()};
+    description.PS = {pixel.data(), pixel.size()};
+    description.BlendState.RenderTarget[0] = {
+        FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
+        D3D12_LOGIC_OP_NOOP, D3D12_COLOR_WRITE_ENABLE_ALL};
+    description.SampleMask = UINT_MAX;
+    description.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    description.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    description.RasterizerState.DepthClipEnable = TRUE;
+    description.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    description.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    description.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    description.NumRenderTargets = 1;
+    description.RTVFormats[0] = format;
+    description.SampleDesc.Count = 1;
+    recordPipelineCreation();
+    if (const HRESULT result = gCtx.device->CreateGraphicsPipelineState(&description, IID_PPV_ARGS(&pipeline.pso));
+        FAILED(result)) {
+        return mcdr::err("textureMips", "Pipeline creation failed: " + formatBackendResult(result));
+    }
+    return gCtx.textureMipPipelines.emplace(format, std::move(pipeline)).first->second;
+}
+
+}
+
+mcdr::Result<void> generateTextureMips(CommandContext* context, Dx12Object* texture) {
+    if (!context || !context->listOpen || !context->commandList || context->inRenderPass) {
+        return mcdr::err("textureMips", "An open recording outside a render pass is required");
+    }
+    if (!texture || texture->kind != Dx12Object::Kind::Texture || !texture->resource) {
+        return mcdr::err("textureMips", "Invalid texture");
+    }
+    const auto& layout = texture->textureLayout;
+    if (!layout.singleSample2D || layout.layers != 1 || layout.planes != 1 ||
+        !(layout.flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
+        (layout.flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+        return mcdr::err("textureMips", "A sampleable color texture with one layer is required");
+    }
+    if (layout.mips <= 1) return {};
+    const auto pipeline = textureMipPipeline(texture->dxgiFormat);
+    if (!pipeline) return std::unexpected(pipeline.error());
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_REQ_MIP_LEVELS> targets;
+    for (UINT level = 1; level < layout.mips; ++level) {
+        const auto target = frameRtvFor(context, texture, static_cast<int>(level));
+        if (!target) return std::unexpected(target.error());
+        targets[level] = *target;
+    }
+
+    auto descriptors = allocateDrawDescriptors(context, layout.mips - 1u);
+    if (!descriptors) return std::unexpected(descriptors.error());
+    restoreDrawHeap(context);
+    retainObjectForRecording(context, texture);
+    const auto description = texture->resource->GetDesc();
+    auto* list = context->commandList;
+    list->SetGraphicsRootSignature(pipeline->root.Get());
+    frame_calls::setPipelineState(list, pipeline->pso.Get());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    ComPtr<ID3D12GraphicsCommandList5> shadingRate;
+    if (gCtx.caps.shadingRateSupported() &&
+        (context->recordedShadingRate != D3D12_SHADING_RATE_1X1 ||
+         context->recordedShadingCombiners[0] != D3D12_SHADING_RATE_COMBINER_PASSTHROUGH ||
+         context->recordedShadingCombiners[1] != D3D12_SHADING_RATE_COMBINER_PASSTHROUGH) &&
+        SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&shadingRate)))) {
+        constexpr D3D12_SHADING_RATE_COMBINER passthrough[] = {
+            D3D12_SHADING_RATE_COMBINER_PASSTHROUGH, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH};
+        shadingRate->RSSetShadingRate(D3D12_SHADING_RATE_1X1, passthrough);
+    }
+
+    mcdr::Result<void> result;
+    for (UINT level = 1; level < layout.mips; ++level) {
+        const UINT sourceLevel = level - 1;
+        {
+            TransitionBatch barriers(*context);
+            result = barriers.transition({texture->resource.Get(), sourceLevel, 1, layout.subresources,
+                                          D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE});
+            if (!result) break;
+            result = barriers.transition({texture->resource.Get(), level, 1, layout.subresources,
+                                          D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET});
+            if (!result) break;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC source{};
+        source.Format = texture->dxgiFormat;
+        source.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        source.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        source.Texture2D.MostDetailedMip = sourceLevel;
+        source.Texture2D.MipLevels = 1;
+        frame_calls::createShaderResourceView(gCtx.device, texture->resource.Get(), &source, descriptors->cpu);
+        frame_calls::setGraphicsRootDescriptorTable(list, 0, descriptors->gpu);
+        descriptors->cpu.ptr += gCtx.drawInc;
+        descriptors->gpu.ptr += gCtx.drawInc;
+        const auto mipWidth = std::max(1u, static_cast<UINT>(description.Width) >> level);
+        const auto mipHeight = std::max(1u, description.Height >> level);
+        const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(mipWidth), static_cast<float>(mipHeight), 0, 1};
+        const D3D12_RECT scissor{0, 0, static_cast<LONG>(mipWidth), static_cast<LONG>(mipHeight)};
+        list->OMSetRenderTargets(1, &targets[level], FALSE, nullptr);
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &scissor);
+        frame_calls::record(FrameCall::Draws);
+        list->DrawInstanced(3, 1, 0, 0);
+    }
+
+    list->OMSetRenderTargets(0, nullptr, FALSE, nullptr);
+    if (shadingRate) shadingRate->RSSetShadingRate(context->recordedShadingRate, context->recordedShadingCombiners);
+    transitionTextureTo(context, texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    return result;
 }
 
 namespace {
@@ -6066,11 +6628,20 @@ mcdr::Result<void> mergeGraphicsReads(CommandContext* context,
     }
     for (const auto& range : source) {
         const auto resource = range.object->resource.Get();
+        if (range.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            if (std::ranges::any_of(destination, [resource](const auto& entry) {
+                return entry.object->resource.Get() == resource;
+            })) return mcdr::err("graphicsInputs", "Storage resource overlaps another binding");
+            destination.push_back(range);
+            continue;
+        }
         if (range.object->kind == Dx12Object::Kind::Buffer) {
             const auto found = std::ranges::find_if(destination, [&](const auto& existing) {
                 return existing.object->resource.Get() == resource;
             });
             if (found == destination.end()) destination.push_back(range);
+            else if (found->state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                return mcdr::err("graphicsInputs", "Storage buffer overlaps another binding");
             else found->state |= range.state;
             continue;
         }
@@ -6084,6 +6655,8 @@ mcdr::Result<void> mergeGraphicsReads(CommandContext* context,
                 ++it;
                 continue;
             }
+            if (it->state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                return mcdr::err("graphicsInputs", "Storage texture overlaps an SRV");
             if (it->firstSubresource <= first && existingEnd >= end) break;
             first = std::min(first, it->firstSubresource);
             end = std::max(end, existingEnd);
@@ -6112,11 +6685,25 @@ mcdr::Result<void> addBufferRead(std::vector<GraphicsResourceRange>& ranges,
     return {};
 }
 
-mcdr::Result<void> bindingReadRanges(CommandContext* context, const mcdr_binding_slot* bindings,
-                                     uint32_t count, std::vector<GraphicsResourceRange>& ranges,
-                                     bool complete) {
-    const auto* pipeline = context->currentPipeline;
-    if (complete && pipeline && pipeline->graphicsBindingLayoutKnown) {
+static bool validConstantRange(const mcdr_binding_slot& binding) noexcept {
+    return binding.offset >= 0 && binding.offset < binding.buffer->size && binding.length >= 0 &&
+           binding.length <= binding.buffer->size - binding.offset &&
+           (binding.buffer->bufferAddress + static_cast<UINT64>(binding.offset)) % 256 == 0;
+}
+
+mcdr::Result<void> validateRegisteredTexture(const mcdr_binding_slot& binding) {
+    if (!binding.view->gpuHandle.ptr)
+        return mcdr::err("graphicsInputs", "Texture has no persistent descriptor");
+    if (binding.sampler &&
+        (binding.sampler->kind != Dx12Object::Kind::Sampler || !binding.sampler->gpuHandle.ptr))
+        return mcdr::err("graphicsInputs", "Invalid texture sampler");
+    return {};
+}
+
+mcdr::Result<void> bindingRanges(CommandContext* context, const mcdr_binding_slot* bindings,
+                                 uint32_t count, std::vector<GraphicsResourceRange>& ranges,
+                                 const Dx12Pipeline* pipeline) {
+    if (pipeline && pipeline->graphicsBindingLayoutKnown) {
         if (count != pipeline->graphicsBindingTypes.size()) {
             return mcdr::err("graphicsInputs",
                              "graphics binding packet does not match the current root layout");
@@ -6132,6 +6719,33 @@ mcdr::Result<void> bindingReadRanges(CommandContext* context, const mcdr_binding
     pending.clear();
     for (uint32_t index = 0; index < count; ++index) {
         const auto& binding = bindings[index];
+        if (binding.type == MCDR_BINDING_TERRAIN_CONSTANTS_V1) {
+            if (!pipeline || !pipeline->terrainIndexedSignature || binding.buffer || binding.view || binding.sampler ||
+                binding.offset != 0 || binding.length != 0 || binding.texelFormat != 0)
+                return mcdr::err("bindingRanges", "Terrain constants require an empty terrain binding");
+            continue;
+        }
+        if (binding.type >= 3 && (!pipeline || (!pipeline->registeredGraphics && !pipeline->computeState)))
+            return mcdr::err("bindingRanges", "Storage requires a declared DXIL pipeline");
+        if (binding.type == 3) {
+            auto* texture = binding.view;
+            if (!texture || texture->kind != Dx12Object::Kind::Texture || !texture->resource ||
+                !(texture->usage & 32) || !texture->gpuHandle.ptr)
+                return mcdr::err("bindingRanges", "Invalid storage texture");
+            pending.push_back({texture, 0, 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4});
+            continue;
+        }
+        if (binding.type == 4 || binding.type == 5) {
+            auto* buffer = binding.buffer;
+            if (!buffer || buffer->kind != Dx12Object::Kind::Buffer || !buffer->resource ||
+                !(buffer->usage & kBufferUavUsage) || !buffer->bufferAddress || binding.offset != 0 ||
+                binding.length != buffer->size || binding.length % 4 != 0)
+                return mcdr::err("bindingRanges", "Invalid storage buffer or byte range");
+            if (binding.type == 4) pending.push_back({buffer, 0, 1, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, 4});
+            else pending.push_back({buffer, 0, 1, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE});
+            continue;
+        }
         if (binding.type == 0 || binding.type == 2) {
             const auto state = binding.type == 0
                                    ? D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
@@ -6139,10 +6753,7 @@ mcdr::Result<void> bindingReadRanges(CommandContext* context, const mcdr_binding
                                      D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             if (const auto result = addBufferRead(pending, binding.buffer, state); !result) return result;
             if (binding.type == 0) {
-                if (binding.offset < 0 || binding.offset >= binding.buffer->size || binding.length < 0 ||
-                    binding.length > binding.buffer->size - binding.offset ||
-                    (binding.buffer->bufferAddress + static_cast<UINT64>(binding.offset)) %
-                    256 != 0) {
+                if (!validConstantRange(binding)) {
                     return mcdr::err("graphicsInputs", "graphics CBV offset, length or alignment is invalid");
                 }
             } else if (const auto description = bufferSrvDescription(binding.buffer, binding.offset,
@@ -6155,6 +6766,9 @@ mcdr::Result<void> bindingReadRanges(CommandContext* context, const mcdr_binding
                 !view->cpuHandle.ptr || !view->sourceTexture) {
                 return mcdr::err("graphicsInputs", "graphics texture view has no valid SRV metadata");
             }
+            if (pipeline && pipeline->registeredGraphics) {
+                if (const auto checked = validateRegisteredTexture(binding); !checked) return checked;
+            }
             const auto& description = view->srvDesc;
             mcdr::Result<void> result;
             constexpr uint32_t state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
@@ -6164,6 +6778,11 @@ mcdr::Result<void> bindingReadRanges(CommandContext* context, const mcdr_binding
                                                   description.Texture2D.MostDetailedMip,
                                                   description.Texture2D.MipLevels,
                                                   0, 1, description.Texture2D.PlaneSlice, TexturePlanes::Single, state);
+            } else if (description.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D) {
+                result = textureSubresourceRanges(pending, view->sourceTexture,
+                                                  description.Texture3D.MostDetailedMip,
+                                                  description.Texture3D.MipLevels,
+                                                  0, 1, 0, TexturePlanes::Single, state);
             } else if (description.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE) {
                 result = textureSubresourceRanges(pending, view->sourceTexture,
                                                   description.TextureCube.MostDetailedMip,
@@ -6183,9 +6802,13 @@ mcdr::Result<void> applyGraphicsRanges(CommandContext* context,
         if (!range.owner) retainObjectForRecording(context, range.object);
         if (isUploadHeap(range.object->heapType)) continue;
         auto* resource = range.object->resource.Get();
+        auto target = range.state;
         if (range.subresourceCount == 1) {
-            if (resourceSubresourceState(context, resource, range.firstSubresource,
-                                         D3D12_RESOURCE_STATE_COMMON) == range.state) continue;
+            const auto current = resourceSubresourceState(context, resource, range.firstSubresource,
+                                                          D3D12_RESOURCE_STATE_COMMON);
+            if (range.object->kind == Dx12Object::Kind::Buffer)
+                target = graphicsBufferReadState(current, target);
+            if (current == target) continue;
         } else if (!context->subresourceState.contains(resource)) {
             const auto uniform = context->resourceState.find(resource);
             const auto state = uniform == context->resourceState.end()
@@ -6194,7 +6817,7 @@ mcdr::Result<void> applyGraphicsRanges(CommandContext* context,
         }
         const auto total = range.object->kind == Dx12Object::Kind::Buffer ? 1u : range.object->textureLayout.subresources;
         if (auto result = batch.transition({resource, range.firstSubresource,
-                range.subresourceCount, total, D3D12_RESOURCE_STATE_COMMON, range.state}); !result) return result;
+                range.subresourceCount, total, D3D12_RESOURCE_STATE_COMMON, target}); !result) return result;
     }
     return {};
 }
@@ -6230,7 +6853,7 @@ void invalidateGraphicsInputBindings(void* rawContext, bool invalidateIa) {
 void restoreGraphicsInputAssembly(void* rawContext) {
     auto* context = static_cast<CommandContext*>(rawContext);
     if (!context || !context->listOpen || !context->commandList) return;
-    for (UINT slot = 0; slot < 16; ++slot) {
+    for (UINT slot = 0; slot < kGraphicsVertexSlotCount; ++slot) {
         if (context->graphicsVertexBuffers[slot]) {
             context->commandList->IASetVertexBuffers(slot, 1, &context->graphicsVertexViews[slot]);
         }
@@ -6276,23 +6899,25 @@ mcdr::Result<void> collectGraphicsInputs(void* rawContext, bool indexed, void* i
         pending.clear();
     } else {
         pending.clear();
-        if (const auto result = bindingReadRanges(context, context->graphicsBindings.data(),
+        if (const auto result = bindingRanges(context, context->graphicsBindings.data(),
                                                   static_cast<uint32_t>(context->graphicsBindings.size()),
-                                                  pending, true); !result)
+                                                  pending, pipeline); !result)
             return result;
     }
     if (!pipeline->isMesh) {
-        for (const auto& input : pipeline->vertexStrides) {
-            const int slot = input.first;
-            if (slot < 0 || slot >= 16 || !context->graphicsVertexBuffers[slot]) {
+        for (UINT slot = 0; slot < pipeline->vertexStrides.size(); ++slot) {
+            if (pipeline->vertexStrides[slot] == 0) continue;
+            auto* vertexBuffer = context->graphicsVertexBuffers[slot];
+            if (!vertexBuffer) {
                 return mcdr::err("graphicsInputs", "effective graphics vertex input is missing");
             }
-            if (const auto result = addBufferRead(pending, context->graphicsVertexBuffers[slot],
+            if (const auto result = addBufferRead(pending, vertexBuffer,
                                                   D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER); !result)
                 return result;
         }
         if (indexed) {
-            if (const auto result = addBufferRead(pending, context->graphicsIndexBuffer,
+            auto* indexBuffer = context->graphicsIndexBuffer;
+            if (const auto result = addBufferRead(pending, indexBuffer,
                                                   D3D12_RESOURCE_STATE_INDEX_BUFFER); !result)
                 return result;
         }
@@ -6320,8 +6945,8 @@ mcdr::Result<void> appendGraphicsInputBindings(void* rawContext, const void* raw
     if (!context || !context->listOpen || !context->commandList || (count != 0 && !rawBindings)) {
         return mcdr::err("graphicsInputs", "additional graphics binding input is invalid");
     }
-    return bindingReadRanges(context, static_cast<const mcdr_binding_slot*>(rawBindings), count,
-                             context->graphicsInputRanges, false);
+    return bindingRanges(context, static_cast<const mcdr_binding_slot*>(rawBindings), count,
+                         context->graphicsInputRanges, nullptr);
 }
 
 mcdr::Result<void> applyGraphicsInputReads(void* rawContext) {
@@ -6339,8 +6964,15 @@ namespace {
 bool sameBinding(const mcdr_binding_slot& left, const mcdr_binding_slot& right) {
     if (left.type != right.type) return false;
     if (left.type == 1) return left.view == right.view && left.sampler == right.sampler;
+    if (left.type == 3) return left.view == right.view;
+    if (left.type == MCDR_BINDING_TERRAIN_CONSTANTS_V1 &&
+        (left.view != right.view || left.sampler != right.sampler)) return false;
     return left.buffer == right.buffer && left.offset == right.offset && left.length == right.length &&
            (left.type == 0 || left.texelFormat == right.texelFormat);
+}
+
+UINT registeredBindingParameterCount(int32_t type) noexcept {
+    return type == 1 ? 2u : 1u;
 }
 
 mcdr::Result<DrawDescriptorRange> allocateSharedGraphicsDescriptors(CommandContext* context, UINT count) {
@@ -6380,80 +7012,10 @@ mcdr::Result<UINT> persistentBufferSrv(const mcdr_binding_slot& binding) {
     if (slot < 0) return mcdr::err("pushDescriptors", "Persistent SRV heap is exhausted");
     auto cpu = gCtx.srvHeap->GetCPUDescriptorHandleForHeapStart();
     cpu.ptr += static_cast<SIZE_T>(slot) * gCtx.srvInc;
-    gCtx.device->CreateShaderResourceView(buffer->resource.Get(), &*description, cpu);
+    frame_calls::createShaderResourceView(gCtx.device, buffer->resource.Get(), &*description, cpu);
     const auto index = static_cast<UINT>(slot);
     buffer->bufferSrvs.push_back({binding.offset, binding.length, binding.texelFormat, index});
     return index;
-}
-
-mcdr::Result<D3D12_GPU_VIRTUAL_ADDRESS> uploadGraphicsSrvIndices(
-    CommandContext* context, const std::array<UINT, kOrdinaryBindings>& indices) {
-    constexpr UINT blockSize = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
-    const UINT index = context->nextGraphicsIndexBlock;
-    const UINT pageIndex = index / kGraphicsIndexPageBlocks;
-    auto& pages = context->graphicsIndexPages[context->currentListSlot];
-    if (pageIndex == pages.size()) {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC description{};
-        description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        description.Width = blockSize * kGraphicsIndexPageBlocks;
-        description.Height = 1;
-        description.DepthOrArraySize = 1;
-        description.MipLevels = 1;
-        description.SampleDesc.Count = 1;
-        description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        CommandContext::GraphicsIndexPage page;
-        const HRESULT status = frame_calls::createCommittedResource(
-            gCtx.device, &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_GENERIC_READ,
-            nullptr, IID_PPV_ARGS(&page.resource));
-        if (FAILED(status)) return mcdr::err("uploadGraphicsSrvIndices", formatBackendResult(status));
-        constexpr D3D12_RANGE readRange{};
-        void* mapped = nullptr;
-        const HRESULT mapStatus = page.resource->Map(0, &readRange, &mapped);
-        if (FAILED(mapStatus)) return mcdr::err("uploadGraphicsSrvIndices", formatBackendResult(mapStatus));
-        page.mapped = static_cast<std::byte*>(mapped);
-        pages.push_back(std::move(page));
-    }
-    const auto& page = pages[pageIndex];
-    const UINT offset = (index % kGraphicsIndexPageBlocks) * blockSize;
-    memcpy(page.mapped + offset, indices.data(), blockSize);
-    ++context->nextGraphicsIndexBlock;
-    return page.resource->GetGPUVirtualAddress() + offset;
-}
-
-mcdr::Result<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, UINT>> uploadGraphicsMaterial(
-    CommandContext* context, const GpuMaterialRecord& material) {
-    auto& pages = context->graphicsMaterialPages[context->currentListSlot];
-    if (context->nextGraphicsMaterialEntry >= kGraphicsMaterialRecordsPerPage || pages.empty()) {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC description{};
-        description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        description.Width = kGraphicsMaterialPageBytes;
-        description.Height = 1;
-        description.DepthOrArraySize = 1;
-        description.MipLevels = 1;
-        description.SampleDesc.Count = 1;
-        description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        CommandContext::GraphicsMaterialPage page;
-        const HRESULT status = frame_calls::createCommittedResource(
-            gCtx.device, &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_GENERIC_READ,
-            nullptr, IID_PPV_ARGS(&page.resource));
-        if (FAILED(status)) return mcdr::err("uploadGraphicsMaterial", formatBackendResult(status));
-        constexpr D3D12_RANGE readRange{};
-        void* mapped = nullptr;
-        const HRESULT mapStatus = page.resource->Map(0, &readRange, &mapped);
-        if (FAILED(mapStatus)) return mcdr::err("uploadGraphicsMaterial", formatBackendResult(mapStatus));
-        page.mapped = static_cast<std::byte*>(mapped);
-        pages.push_back(std::move(page));
-        context->nextGraphicsMaterialEntry = 0;
-    }
-    auto& page = pages.back();
-    const UINT index = context->nextGraphicsMaterialEntry++;
-    memcpy(page.mapped + static_cast<size_t>(index) * sizeof(GpuMaterialRecord), &material,
-           sizeof(GpuMaterialRecord));
-    return std::pair{page.resource->GetGPUVirtualAddress(), index};
 }
 
 mcdr::Result<D3D12_GPU_DESCRIPTOR_HANDLE> writeOrdinaryExtraCbvs(
@@ -6472,6 +7034,7 @@ mcdr::Result<D3D12_GPU_DESCRIPTOR_HANDLE> writeOrdinaryExtraCbvs(
     const UINT slot = kOrdinaryCbvTableBase + pages.back() * kOrdinaryCbvsPerPage +
                       context->nextGraphicsCbvOffset;
     context->nextGraphicsCbvOffset += needed;
+    frame_calls::record(FrameCall::TransientDescriptorSlots, needed);
     const auto bytes = static_cast<SIZE_T>(slot) * gCtx.srvInc;
     auto cpu = gCtx.srvHeap->GetCPUDescriptorHandleForHeapStart();
     auto gpu = gCtx.srvHeap->GetGPUDescriptorHandleForHeapStart();
@@ -6487,7 +7050,7 @@ mcdr::Result<D3D12_GPU_DESCRIPTOR_HANDLE> writeOrdinaryExtraCbvs(
         const D3D12_CONSTANT_BUFFER_VIEW_DESC description{
             binding.buffer->bufferAddress + static_cast<UINT64>(binding.offset),
             static_cast<UINT>((size + alignment - 1) & ~(UINT64{alignment} - 1))};
-        gCtx.device->CreateConstantBufferView(&description, cpu);
+        frame_calls::createConstantBufferView(gCtx.device, &description, cpu);
         cpu.ptr += gCtx.srvInc;
     }
     return gpu;
@@ -6545,10 +7108,11 @@ mcdr::Result<D3D12_GPU_DESCRIPTOR_HANDLE> drawSrvTable(CommandContext* context,
     for (const auto& binding : bindings) {
         if (binding.type == 0) continue;
         if (binding.type == 1) {
-            if (!binding.view || !binding.view->hasSrvDesc || !binding.view->sourceTexture)
+            if (!binding.view || !binding.view->hasSrvDesc || !binding.view->sourceTexture ||
+                !binding.view->cpuHandle.ptr)
                 return mcdr::err("pushDescriptors", "missing texture view for SRV");
-            gCtx.device->CreateShaderResourceView(binding.view->sourceTexture->resource.Get(),
-                                                  &binding.view->srvDesc, descriptor);
+            frame_calls::copyDescriptorsSimple(gCtx.device, 1, descriptor, binding.view->cpuHandle,
+                                               D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         } else {
             if (binding.type != 2 || !binding.buffer || binding.buffer->kind != Dx12Object::Kind::Buffer ||
                 !binding.buffer->resource)
@@ -6556,7 +7120,7 @@ mcdr::Result<D3D12_GPU_DESCRIPTOR_HANDLE> drawSrvTable(CommandContext* context,
             const auto description = bufferSrvDescription(binding.buffer, binding.offset, binding.length,
                                                           binding.texelFormat);
             if (!description) return std::unexpected(description.error());
-            gCtx.device->CreateShaderResourceView(binding.buffer->resource.Get(), &*description, descriptor);
+            frame_calls::createShaderResourceView(gCtx.device, binding.buffer->resource.Get(), &*description, descriptor);
         }
         descriptor.ptr += gCtx.drawInc;
     }
@@ -6573,19 +7137,89 @@ mcdr::Result<D3D12_GPU_DESCRIPTOR_HANDLE> drawSrvTable(CommandContext* context,
     return allocated->gpu;
 }
 
+mcdr::Result<void> bindRegisteredDescriptors(CommandContext* context, std::span<const mcdr_binding_slot> bindings,
+                                             DescriptorBindPoint point) {
+    UINT parameter = 0;
+    auto* list = context->commandList;
+    const bool compute = point == DescriptorBindPoint::Compute;
+    const auto table = [&](D3D12_GPU_DESCRIPTOR_HANDLE slot) {
+        if (compute) frame_calls::setComputeRootDescriptorTable(list, parameter++, slot);
+        else frame_calls::setGraphicsRootDescriptorTable(list, parameter++, slot);
+    };
+    for (const auto& binding : bindings) {
+        if (binding.type == MCDR_BINDING_TERRAIN_CONSTANTS_V1) {
+            if (compute) return mcdr::err("bindRegisteredDescriptors", "Terrain constants require graphics");
+            constexpr std::array<UINT, kTerrainConstantsDwords> zeros{};
+            frame_calls::record(FrameCall::ResourceBinds);
+            list->SetGraphicsRoot32BitConstants(parameter++, kTerrainConstantsDwords, zeros.data(), 0);
+            continue;
+        }
+        if (binding.type == 3) {
+            table(binding.view->gpuHandle);
+            continue;
+        }
+        if (binding.type == 4) {
+            frame_calls::record(FrameCall::ResourceBinds);
+            if (compute) list->SetComputeRootUnorderedAccessView(parameter++, binding.buffer->bufferAddress);
+            else list->SetGraphicsRootUnorderedAccessView(parameter++, binding.buffer->bufferAddress);
+            continue;
+        }
+        if (binding.type == 5) {
+            frame_calls::record(FrameCall::ResourceBinds);
+            if (compute) list->SetComputeRootShaderResourceView(parameter++, binding.buffer->bufferAddress);
+            else list->SetGraphicsRootShaderResourceView(parameter++, binding.buffer->bufferAddress);
+            continue;
+        }
+        if (binding.type == 0) {
+            const auto address = binding.buffer->bufferAddress + static_cast<UINT64>(binding.offset);
+            if (compute) frame_calls::setComputeRootConstantBufferView(list, parameter++, address);
+            else frame_calls::setGraphicsRootConstantBufferView(list, parameter++, address);
+            continue;
+        }
+        if (binding.type == 1) {
+            if (const auto checked = validateRegisteredTexture(binding); !checked) return checked;
+            const auto sampler = binding.sampler ? binding.sampler->gpuHandle :
+                gCtx.samplerHeap->GetGPUDescriptorHandleForHeapStart();
+            table(binding.view->gpuHandle);
+            table(sampler);
+            retainObjectForRecording(context, binding.view);
+            retainObjectForRecording(context, binding.sampler);
+            continue;
+        }
+        const auto slot = persistentBufferSrv(binding);
+        if (!slot) return std::unexpected(slot.error());
+        auto descriptor = gCtx.srvHeap->GetGPUDescriptorHandleForHeapStart();
+        descriptor.ptr += static_cast<UINT64>(*slot) * gCtx.srvInc;
+        table(descriptor);
+    }
+    return {};
+}
+
+mcdr::Result<void> bindRegisteredGraphics(CommandContext* context, std::span<const mcdr_binding_slot> bindings,
+                                           std::vector<GraphicsResourceRange>& reads) {
+    if (const auto bound = bindRegisteredDescriptors(context, bindings, DescriptorBindPoint::Graphics); !bound) {
+        // Earlier root parameters may already refer to the rejected packet.
+        context->graphicsDrawState.rootsDirty = true;
+        context->registeredRangesApplied = false;
+        return bound;
+    }
+    context->graphicsBindings.assign(bindings.begin(), bindings.end());
+    if (&reads != &context->graphicsBindingReadCache) context->graphicsBindingReadCache.swap(reads);
+    context->graphicsBindingReadCacheValid = true;
+    context->registeredRangesApplied = true;
+    context->graphicsBindingsValid = true;
+    context->graphicsDrawState.rootsDirty = false;
+    return {};
+}
+
 mcdr::Result<bool> restoreGraphicsState(CommandContext* context, DescriptorBindPoint point) {
     if (!context || !context->listOpen || !context->commandList || !context->currentPipeline)
         return mcdr::err("ensureGraphicsState",
                          "graphics state requires a bound pipeline and open recording");
     const bool ordinary = context->currentPipeline->ordinaryBindless;
-    const bool terrain = context->currentPipeline->terrainLayerSignature != nullptr;
-    if (ordinary && !context->samplerDescriptorHeapBound) {
-        if (const auto bound = bindOrdinaryDescriptorHeaps(context); !bound) return std::unexpected(bound.error());
-    } else if (terrain && !context->terrainDescriptorHeapBound) {
-        if (const auto bound = bindTerrainDescriptorHeap(context); !bound) return std::unexpected(bound.error());
-    } else if (!ordinary && !terrain && (context->terrainDescriptorHeapBound || context->samplerDescriptorHeapBound)) {
-        restoreDrawHeap(context);
-    }
+    const bool registered = context->currentPipeline->registeredGraphics;
+    if (const auto bound = bindGraphicsPipelineHeaps(context, *context->currentPipeline); !bound)
+        return std::unexpected(bound.error());
     auto& state = context->graphicsDrawState;
     const bool dirty = state.dirty || !context->cachedPso;
     if (!dirty && !state.rootsDirty) return false;
@@ -6599,7 +7233,10 @@ mcdr::Result<bool> restoreGraphicsState(CommandContext* context, DescriptorBindP
         state.dirty = false;
         state.rootsDirty = true;
     }
-    if (point == DescriptorBindPoint::Graphics && context->graphicsBindingsValid) {
+    if (point == DescriptorBindPoint::Graphics && context->graphicsBindingsValid && registered) {
+        const auto rebound = bindRegisteredDescriptors(context, context->graphicsBindings, point);
+        if (!rebound) return std::unexpected(rebound.error());
+    } else if (point == DescriptorBindPoint::Graphics && context->graphicsBindingsValid) {
         if (!ordinary && context->graphicsBindingTable.ptr && context->graphicsBindingTableEpoch != context->
             drawHeapEpoch) {
             const auto table = drawSrvTable(context, context->graphicsBindings,
@@ -6613,12 +7250,12 @@ mcdr::Result<bool> restoreGraphicsState(CommandContext* context, DescriptorBindP
         const UINT cbvCount = ordinary ? std::min(context->graphicsCbvCount, kOrdinaryRootCbvs)
                                        : context->graphicsCbvCount;
         for (UINT index = 0; index < cbvCount; ++index)
-            context->commandList->SetGraphicsRootConstantBufferView(index, context->graphicsCbvs[index]);
+            frame_calls::setGraphicsRootConstantBufferView(context->commandList, index, context->graphicsCbvs[index]);
         if (context->graphicsBindingTable.ptr)
-            context->commandList->SetGraphicsRootDescriptorTable(
+            frame_calls::setGraphicsRootDescriptorTable(context->commandList,
                 ordinary ? kOrdinaryExtraCbvs : cbvCount, context->graphicsBindingTable);
         if (ordinary && context->graphicsMaterialTable) {
-            context->commandList->SetGraphicsRootConstantBufferView(kOrdinarySrvIndices,
+            frame_calls::setGraphicsRootConstantBufferView(context->commandList, kOrdinarySrvIndices,
                                                                     context->graphicsMaterialTable);
             context->commandList->SetGraphicsRoot32BitConstants(kOrdinaryMaterialIndex, 1,
                                                                  &context->graphicsMaterialIndex, 0);
@@ -6634,6 +7271,106 @@ mcdr::Result<bool> restoreGraphicsState(CommandContext* context, DescriptorBindP
     return true;
 }
 
+}
+
+mcdr::Result<void> clearStorage(CommandContext* context, Dx12Object* storage) {
+    constexpr auto operation = "clearStorage";
+    if (!context || context->inRenderPass || !context->listOpen || !context->commandList)
+        return mcdr::err(operation, "Storage clear requires an open list outside a render pass");
+    if (!storage || !storage->resource || !storage->cpuHandle.ptr || !storage->gpuHandle.ptr)
+        return mcdr::err(operation, "Missing storage descriptor");
+    const bool buffer = storage->kind == Dx12Object::Kind::Buffer && (storage->usage & kBufferUavUsage);
+    if (!buffer && (storage->kind != Dx12Object::Kind::Texture || !(storage->usage & 32)))
+        return mcdr::err(operation, "Expected a storage texture or buffer");
+    const auto format = storage->dxgiFormat;
+    const bool integer = buffer || format == DXGI_FORMAT_R32_UINT || format == DXGI_FORMAT_R16_UINT ||
+                         format == DXGI_FORMAT_R8_UINT;
+    if (!integer && format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT)
+        return mcdr::err(operation, "Unsupported storage clear format");
+    if (auto bound = bindOrdinaryDescriptorHeaps(context); !bound) return bound;
+    retainObjectForRecording(context, storage);
+    auto* resource = storage->resource.Get();
+    TransitionBatch batch(*context);
+    if (auto changed = batch.transition({resource, 0, 1, buffer ? 1u : storage->textureLayout.subresources,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS}); !changed) return changed;
+    batch.flush();
+    if (integer) {
+        constexpr UINT zeros[4]{};
+        context->commandList->ClearUnorderedAccessViewUint(storage->gpuHandle, storage->cpuHandle, resource,
+                                                           zeros, 0, nullptr);
+    } else {
+        constexpr float zeros[4]{};
+        context->commandList->ClearUnorderedAccessViewFloat(storage->gpuHandle, storage->cpuHandle, resource,
+                                                            zeros, 0, nullptr);
+    }
+    batch.orderUav(resource);
+    return {};
+}
+
+mcdr::Result<void> dispatchComputeDxil(CommandContext* context, Dx12Pipeline* pipeline, const void* bindings,
+                                       int32_t count, int32_t x, int32_t y, int32_t z) {
+    constexpr auto operation = "dispatchComputeDxil";
+    if (!context || context->inRenderPass || !context->listOpen || !context->commandList)
+        return mcdr::err(operation, "Dispatch requires an open list outside a render pass");
+    if (!pipeline || !pipeline->computeState || count < 0 || (count && !bindings))
+        return mcdr::err(operation, "Invalid compute pipeline or binding packet");
+    const auto valid = [](int32_t n) { return n > 0 && n <= D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION; };
+    if (!valid(x) || !valid(y) || !valid(z)) return mcdr::err(operation, "Invalid dispatch dimensions");
+    const auto* slots = static_cast<const mcdr_binding_slot*>(bindings);
+    auto& ranges = context->graphicsBindingReadScratch;
+    ranges.clear();
+    const auto size = static_cast<uint32_t>(count);
+    if (auto result = bindingRanges(context, slots, size, ranges, pipeline); !result) return result;
+    if (auto result = bindOrdinaryDescriptorHeaps(context); !result) return result;
+    if (auto result = applyGraphicsRanges(context, ranges); !result) return result;
+    if (retainRecordingReference(context->retainedGraphicsPipelines[context->currentListSlot], pipeline)) {
+        pipeline->lifetimeReferences.fetch_add(1, std::memory_order_relaxed);
+        frame_calls::record(FrameCall::PipelineRetains);
+    }
+    invalidateGraphicsInputBindings(context, false);
+    auto* list = context->commandList;
+    frame_calls::setPipelineState(list, pipeline->computeState.Get());
+    list->SetComputeRootSignature(pipeline->rootSignature.Get());
+    if (auto result = bindRegisteredDescriptors(context, {slots, size}, DescriptorBindPoint::Compute); !result)
+        return result;
+    frame_calls::dispatch(list, static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
+    if (pipeline->writesStorage) TransitionBatch(*context).orderUav(nullptr);
+    return {};
+}
+
+mcdr::Result<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, UINT>> uploadGraphicsMaterial(
+    CommandContext* context, const GpuMaterialRecord& material) {
+    auto& pages = context->graphicsMaterialPages[context->currentListSlot];
+    const UINT pageIndex = context->nextGraphicsMaterialEntry / kGraphicsMaterialRecordsPerPage;
+    if (pageIndex == pages.size()) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = gCtx.caps.writeOnlyUploadHeap();
+        D3D12_RESOURCE_DESC description{};
+        description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        description.Width = kGraphicsMaterialPageBytes;
+        description.Height = 1;
+        description.DepthOrArraySize = 1;
+        description.MipLevels = 1;
+        description.SampleDesc.Count = 1;
+        description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        CommandContext::GraphicsMaterialPage page;
+        const HRESULT status = frame_calls::createCommittedResource(
+            gCtx.device, &heap, D3D12_HEAP_FLAG_NONE, &description, D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr, IID_PPV_ARGS(&page.resource));
+        if (FAILED(status)) return mcdr::err("uploadGraphicsMaterial", formatBackendResult(status));
+        constexpr D3D12_RANGE readRange{};
+        void* mapped = nullptr;
+        const HRESULT mapStatus = page.resource->Map(0, &readRange, &mapped);
+        if (FAILED(mapStatus)) return mcdr::err("uploadGraphicsMaterial", formatBackendResult(mapStatus));
+        page.mapped = static_cast<std::byte*>(mapped);
+        pages.push_back(std::move(page));
+    }
+    auto& page = pages[pageIndex];
+    page.lastRecording = context->materialRecording[context->currentListSlot];
+    const UINT index = context->nextGraphicsMaterialEntry++ % kGraphicsMaterialRecordsPerPage;
+    memcpy(page.mapped + static_cast<size_t>(index) * sizeof(GpuMaterialRecord), &material,
+           sizeof(GpuMaterialRecord));
+    return std::pair{page.resource->GetGPUVirtualAddress(), index};
 }
 
 mcdr::Result<bool> ensureGraphicsState(void* rawContext) {
@@ -6653,44 +7390,82 @@ mcdr::Result<void> pushDescriptors(void* rawContext, const void* rawBindings, UI
     auto& bindingReads = context->graphicsBindingReadScratch;
     bool reuseIndices = false;
     bool reuseReads = false;
+    bool reuseRegistered = false;
+    struct RegisteredCbvChange {
+        UINT bindingIndex;
+        UINT rootParameter;
+    };
+    std::array<RegisteredCbvChange, D3D12_MAX_ROOT_COST / kRootDescriptorDwords> cbvChanges;
+    UINT cbvChangeCount = 0;
     if (tracked) {
         if (!context->currentPipeline)
             return mcdr::err("pushDescriptors", "descriptor packet requires a bound graphics pipeline");
+        context->storageWritesPending |= context->currentPipeline->writesStorage;
         if (context->graphicsBindingsValid && bindings.size() == context->graphicsBindings.size() &&
             context->graphicsBindingRoot == context->currentPipeline->rootSignature.Get()) {
             bool samePacket = true;
             reuseIndices = context->currentPipeline->ordinaryBindless;
+            reuseRegistered = context->currentPipeline->registeredGraphics;
             reuseReads = context->graphicsBindingReadCacheValid;
-            for (size_t index = 0; index < bindings.size(); ++index) {
+            UINT parameter = 0;
+            for (UINT index = 0; index < bindingCount; ++index) {
                 const auto& binding = bindings[index];
                 const auto& previous = context->graphicsBindings[index];
+                const UINT rootParameter = parameter;
+                if (reuseRegistered) parameter += registeredBindingParameterCount(binding.type);
                 if (sameBinding(binding, previous)) continue;
                 samePacket = false;
-                if (!reuseIndices || binding.type != 0 || previous.type != 0) {
+                if ((!reuseIndices && !reuseRegistered) || binding.type != 0 || previous.type != 0) {
                     reuseIndices = false;
+                    reuseRegistered = false;
                     reuseReads = false;
                     break;
                 }
-                // CBV byte offsets do not change the resource state. Validate each new range below.
-                if (binding.buffer != previous.buffer) reuseReads = false;
+                if (binding.buffer != previous.buffer) {
+                    reuseReads = false;
+                } else if (reuseRegistered) {
+                    if (!validConstantRange(binding))
+                        return mcdr::err("pushDescriptors", "Invalid registered CBV range");
+                    cbvChanges[cbvChangeCount++] = {index, rootParameter};
+                }
             }
             if (samePacket && reuseReads) {
-                if (const auto result = applyGraphicsRanges(context, context->graphicsBindingReadCache); !result)
-                    return result;
+                if (!reuseRegistered || !context->registeredRangesApplied) {
+                    if (const auto result = applyGraphicsRanges(context, context->graphicsBindingReadCache); !result)
+                        return result;
+                    context->registeredRangesApplied = reuseRegistered;
+                }
                 if (const auto result = ensureGraphicsState(context); !result) return std::unexpected(result.error());
                 return {};
             }
         }
         const auto ready = restoreGraphicsState(context, DescriptorBindPoint::GraphicsDeclared);
         if (!ready) return std::unexpected(ready.error());
+        reuseRegistered = reuseRegistered && !*ready && context->graphicsBindingsValid;
         reuseReads = reuseReads && context->graphicsBindingReadCacheValid;
         if (!reuseReads) {
             bindingReads.clear();
-            if (const auto result = bindingReadRanges(context, bindings.data(), bindingCount, bindingReads, true);
+            if (const auto result = bindingRanges(context, bindings.data(), bindingCount, bindingReads,
+                                                   context->currentPipeline);
                 !result) return result;
         }
-        const auto& reads = reuseReads ? context->graphicsBindingReadCache : bindingReads;
-        if (const auto result = applyGraphicsRanges(context, reads); !result) return result;
+        if (!reuseRegistered || !reuseReads || !context->registeredRangesApplied) {
+            const auto& reads = reuseReads ? context->graphicsBindingReadCache : bindingReads;
+            if (const auto result = applyGraphicsRanges(context, reads); !result) return result;
+        }
+    }
+    if (tracked && context->currentPipeline->registeredGraphics) {
+        if (reuseRegistered && reuseReads && !context->graphicsDrawState.rootsDirty) {
+            for (const auto& change : std::span{cbvChanges.data(), cbvChangeCount}) {
+                const auto& binding = bindings[change.bindingIndex];
+                frame_calls::setGraphicsRootConstantBufferView(context->commandList,
+                    change.rootParameter, binding.buffer->bufferAddress + static_cast<UINT64>(binding.offset));
+                context->graphicsBindings[change.bindingIndex] = binding;
+            }
+            context->registeredRangesApplied = true;
+            return {};
+        }
+        return bindRegisteredGraphics(context, bindings, reuseReads ? context->graphicsBindingReadCache : bindingReads);
     }
     UINT srvCount = 0;
     UINT cbvCount = 0;
@@ -6756,18 +7531,17 @@ mcdr::Result<void> pushDescriptors(void* rawContext, const void* rawBindings, UI
         if (!rebind && parameter < context->graphicsCbvCount &&
             addresses[parameter] == context->graphicsCbvs[parameter])
             continue;
-        if (graphics) context->commandList->
-                               SetGraphicsRootConstantBufferView(parameter, addresses[parameter]);
-        else context->commandList->SetComputeRootConstantBufferView(parameter, addresses[parameter]);
+        if (graphics) frame_calls::setGraphicsRootConstantBufferView(context->commandList, parameter, addresses[parameter]);
+        else frame_calls::setComputeRootConstantBufferView(context->commandList, parameter, addresses[parameter]);
     }
     if (table->ptr && (rebind || cbvCount != context->graphicsCbvCount ||
                        table->ptr != context->graphicsBindingTable.ptr)) {
-        if (graphics) context->commandList->SetGraphicsRootDescriptorTable(
+        if (graphics) frame_calls::setGraphicsRootDescriptorTable(context->commandList,
             ordinary ? kOrdinaryExtraCbvs : cbvCount, *table);
-        else context->commandList->SetComputeRootDescriptorTable(cbvCount, *table);
+        else frame_calls::setComputeRootDescriptorTable(context->commandList, cbvCount, *table);
     }
     if (materialAddress && (rebind || materialAddress != context->graphicsMaterialTable))
-        context->commandList->SetGraphicsRootConstantBufferView(kOrdinarySrvIndices, materialAddress);
+        frame_calls::setGraphicsRootConstantBufferView(context->commandList, kOrdinarySrvIndices, materialAddress);
     if (ordinary && materialAddress && (rebind || !context->graphicsMaterialValid ||
                                         materialIndex != context->graphicsMaterialIndex ||
                                         materialAddress != context->graphicsMaterialTable))
@@ -6794,6 +7568,200 @@ mcdr::Result<void> pushDescriptors(void* rawContext, const void* rawBindings, UI
     } else if (graphics) {
         context->graphicsDrawState.rootsDirty = true;
     }
+    return {};
+}
+
+namespace {
+
+// Buffer ranges occupy a single subresource. The descriptor ranges seed the same table as IA and CBV reads.
+class IndexedBufferReads {
+    std::vector<size_t>& slots;
+    std::vector<GraphicsResourceRange>& ranges;
+
+    size_t& locate(ID3D12Resource* resource) const {
+        const auto address = reinterpret_cast<uintptr_t>(resource);
+        const auto mask = slots.size() - 1;
+        size_t index = ((address >> 4) ^ (address >> 12)) & mask;
+        while (slots[index] && ranges[slots[index] - 1].object->resource.Get() != resource)
+            index = (index + 1) & mask;
+        return slots[index];
+    }
+
+    void rebuild() {
+        auto capacity = std::max(size_t{32}, slots.size());
+        while (ranges.size() >= capacity / 2) capacity *= 2;
+        slots.assign(capacity, 0);
+        for (size_t index = 0; index < ranges.size(); ++index) {
+            auto* object = ranges[index].object;
+            if (object->kind == Dx12Object::Kind::Buffer) locate(object->resource.Get()) = index + 1;
+        }
+    }
+
+public:
+    explicit IndexedBufferReads(CommandContext& context)
+        : slots(context.indexedBufferSlots), ranges(context.graphicsInputRanges) {
+        ranges = context.graphicsBindingReadScratch;
+        rebuild();
+    }
+
+    mcdr::Result<void> add(Dx12Object* buffer, uint32_t state) {
+        if (ranges.size() >= slots.size() / 2) rebuild();
+        auto& entry = locate(buffer->resource.Get());
+        if (entry) {
+            auto& range = ranges[entry - 1];
+            if (range.state == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                return mcdr::err("graphicsInputs", "Storage buffer overlaps another binding");
+            range.state |= state;
+            return {};
+        }
+        ranges.push_back({buffer, 0, 1, isUploadHeap(buffer->heapType)
+            ? static_cast<uint32_t>(D3D12_RESOURCE_STATE_GENERIC_READ) : state});
+        entry = ranges.size();
+        return {};
+    }
+};
+
+}
+
+mcdr::Result<void> prepareIndexedDrawBatch(CommandContext* context, IndexedDrawBatch& batch,
+                                          const void* rawBindings, UINT bindingCount) {
+    constexpr auto operation = "prepareIndexedDrawBatch";
+    if (!context || !context->listOpen || !context->inRenderPass || !context->commandList ||
+        context->recordingFailed.load(std::memory_order_acquire) || !context->currentPipeline ||
+        !context->currentPipeline->registeredGraphics || !context->currentPipeline->graphicsBindingLayoutKnown ||
+        context->currentPipeline->isMesh || context->currentPipeline->terrainIndexedSignature) {
+        return mcdr::err(operation, "Indexed batch requires an open pass and a registered IA pipeline");
+    }
+    const auto& types = context->currentPipeline->graphicsBindingTypes;
+    if (bindingCount != types.size() || bindingCount > batch.constantParameters.size())
+        return mcdr::err(operation, "Shared bindings differ from the registered layout");
+
+    auto& firstBindings = batch.firstBindings;
+    std::array<UINT, D3D12_MAX_ROOT_COST> parameters{};
+    const std::span sharedBindings{static_cast<const mcdr_binding_slot*>(rawBindings), bindingCount};
+    std::ranges::copy(sharedBindings, firstBindings.begin());
+    UINT parameter = 0;
+    for (UINT slot = 0; slot < bindingCount; ++slot) {
+        if (firstBindings[slot].type != types[slot])
+            return mcdr::err(operation, "Shared binding type differs from the registered layout");
+        parameters[slot] = parameter;
+        parameter += registeredBindingParameterCount(types[slot]);
+    }
+    for (size_t index = 0; index < batch.constantSlots.size(); ++index) {
+        const auto slot = static_cast<UINT>(batch.constantSlots[index]);
+        if (slot >= bindingCount || types[slot] != 0 || parameters[slot] == UINT_MAX)
+            return mcdr::err(operation, "Invalid or repeated constant slot");
+        batch.constantParameters[index] = parameters[slot];
+        parameters[slot] = UINT_MAX;
+        auto& binding = firstBindings[slot];
+        const auto& firstConstant = batch.constants[index];
+        binding.buffer = firstConstant.buffer;
+        binding.offset = firstConstant.offset;
+        binding.length = firstConstant.length;
+    }
+
+    auto& descriptors = context->graphicsBindingReadScratch;
+    descriptors.clear();
+    if (const auto result = bindingRanges(context, firstBindings.data(), bindingCount, descriptors,
+                                           context->currentPipeline); !result) return result;
+    IndexedBufferReads reads(*context);
+    const auto& strides = context->currentPipeline->vertexStrides;
+    for (size_t slot = 1; slot < strides.size(); ++slot) {
+        if (!strides[slot]) continue;
+        auto* vertex = context->graphicsVertexBuffers[slot];
+        if (!validGraphicsInputBuffer(vertex)) return mcdr::err(operation, "Missing vertex input");
+        if (const auto result = reads.add(vertex, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER); !result)
+            return result;
+    }
+    Dx12Object* previousVertex = nullptr;
+    Dx12Object* previousIndex = nullptr;
+    batch.sharedIndexBuffer = batch.draws.front().indexBuffer;
+    for (const auto& draw : batch.draws) {
+        if (draw.vertexBytes <= 0) return mcdr::err(operation, "Vertex range must have a positive size");
+        if (const auto bytes = checkedVertexBufferBytes(draw.vertexBuffer, draw.vertexOffset, draw.vertexBytes);
+            !bytes) return std::unexpected(bytes.error());
+        if (!validIndexBuffer(draw.indexBuffer) || draw.firstIndex < 0 || draw.indexCount < 0 ||
+            static_cast<int64_t>(draw.firstIndex) + draw.indexCount >
+                draw.indexBuffer->size / static_cast<int64_t>(sizeof(uint32_t))) {
+            return mcdr::err(operation, "Index range exceeds the bound R32_UINT buffer");
+        }
+        if (draw.indexBuffer != batch.sharedIndexBuffer) batch.sharedIndexBuffer = nullptr;
+        batch.writesDepth |= draw.indexCount != 0;
+        if (draw.vertexBuffer != previousVertex) {
+            if (const auto result = reads.add(draw.vertexBuffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+                !result) return result;
+            previousVertex = draw.vertexBuffer;
+        }
+        if (draw.indexBuffer != previousIndex) {
+            if (const auto result = reads.add(draw.indexBuffer, D3D12_RESOURCE_STATE_INDEX_BUFFER); !result)
+                return result;
+            previousIndex = draw.indexBuffer;
+        }
+    }
+    const auto columns = batch.constantSlots.size();
+    for (size_t column = 0; column < columns; ++column) {
+        auto* previous = batch.constants[column].buffer;
+        for (auto index = column + columns; index < batch.constants.size(); index += columns) {
+            const auto& constant = batch.constants[index];
+            if (constant.buffer != previous) {
+                if (!validGraphicsInputBuffer(constant.buffer)) return mcdr::err(operation, "Invalid constant buffer");
+                if (const auto result = reads.add(constant.buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+                    !result) return result;
+                previous = constant.buffer;
+            }
+            if (!validConstantRange({.buffer = constant.buffer, .offset = constant.offset, .length = constant.length}))
+                return mcdr::err(operation, "Constant range or alignment is invalid");
+        }
+    }
+    return {};
+}
+
+mcdr::Result<void> preparePersistentIndexedDrawBatch(CommandContext* context,
+    const PersistentIndexedBatch& cached, IndexedDrawBatch& batch, const void* rawBindings, UINT bindingCount) {
+    constexpr auto operation = "preparePersistentIndexedDrawBatch";
+    if (!context || !context->listOpen || !context->inRenderPass || !context->commandList ||
+        context->recordingFailed.load(std::memory_order_acquire) || !context->currentPipeline ||
+        !context->currentPipeline->registeredGraphics || !context->currentPipeline->graphicsBindingLayoutKnown ||
+        context->currentPipeline->isMesh || context->currentPipeline->terrainIndexedSignature) {
+        return mcdr::err(operation, "Indexed batch requires an open pass and a registered IA pipeline");
+    }
+    const auto& pipeline = *context->currentPipeline;
+    if (cached.pipelineGeneration != pipeline.shaderGeneration ||
+        cached.rootSignature.Get() != pipeline.rootSignature.Get())
+        return mcdr::err(operation, "Persistent batch belongs to another graphics pipeline");
+    const auto& types = pipeline.graphicsBindingTypes;
+    if (bindingCount != types.size() || bindingCount > batch.constantParameters.size() ||
+        !std::ranges::equal(batch.constantSlots, cached.constantSlots) ||
+        batch.constants.size() != cached.constants.size() ||
+        batch.draws.size() != cached.draws.size())
+        return mcdr::err(operation, "Persistent batch layout is invalid");
+    std::array<UINT, D3D12_MAX_ROOT_COST> parameters{};
+    std::ranges::copy(std::span{static_cast<const mcdr_binding_slot*>(rawBindings), bindingCount},
+                      batch.firstBindings.begin());
+    UINT parameter = 0;
+    for (UINT slot = 0; slot < bindingCount; ++slot) {
+        if (batch.firstBindings[slot].type != types[slot])
+            return mcdr::err(operation, "Shared binding type differs from the registered layout");
+        parameters[slot] = parameter;
+        parameter += registeredBindingParameterCount(types[slot]);
+    }
+    for (size_t index = 0; index < batch.constantSlots.size(); ++index) {
+        const auto slot = static_cast<UINT>(batch.constantSlots[index]);
+        if (slot >= bindingCount || types[slot] != 0 || parameters[slot] == UINT_MAX)
+            return mcdr::err(operation, "Invalid or repeated constant slot");
+        batch.constantParameters[index] = parameters[slot];
+        parameters[slot] = UINT_MAX;
+        const auto& constant = cached.constants[index];
+        auto& binding = batch.firstBindings[slot];
+        binding.buffer = constant.buffer;
+        binding.offset = constant.offset;
+        binding.length = constant.length;
+    }
+    auto& ranges = context->graphicsInputRanges;
+    ranges.clear();
+    if (const auto result = bindingRanges(context, batch.firstBindings.data(), bindingCount, ranges,
+                                          context->currentPipeline); !result) return result;
+    if (const auto result = mergeGraphicsReads(context, ranges, cached.fixedReads); !result) return result;
     return {};
 }
 
@@ -6834,7 +7802,7 @@ mcdr::Result<void> writeCBVToDrawHeap(const UINT& slot, const Dx12Object*& buf, 
     cbvSize = (cbvSize + 255) & ~255ULL;
     if (cbvSize == 0) cbvSize = 256;
     cbv.SizeInBytes = static_cast<UINT>(cbvSize);
-    gCtx.device->CreateConstantBufferView(&cbv, drawHeapCpuSlot(slot));
+    frame_calls::createConstantBufferView(gCtx.device, &cbv, drawHeapCpuSlot(slot));
     return {};
 }
 
@@ -6856,7 +7824,7 @@ mcdr::Result<void> writeBufferSRVToDrawHeap(UINT slot, Dx12Object* buf, long lon
     }
     auto description = bufferSrvDescription(buf, offset, length, texelFormat);
     if (!description) return std::unexpected(description.error());
-    gCtx.device->CreateShaderResourceView(buf->resource.Get(), &description.value(), drawHeapCpuSlot(slot));
+    frame_calls::createShaderResourceView(gCtx.device, buf->resource.Get(), &description.value(), drawHeapCpuSlot(slot));
     return {};
 }
 
@@ -6871,7 +7839,7 @@ void writeRawBufferSRV(const D3D12_CPU_DESCRIPTOR_HANDLE& dst, Dx12Object* buf, 
     srv.Buffer.FirstElement = static_cast<UINT>(static_cast<UINT64>(offset) / 4ull);
     srv.Buffer.NumElements = static_cast<UINT>(static_cast<UINT64>(length) / 4ull);
     srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-    gCtx.device->CreateShaderResourceView(buf->resource.Get(), &srv, dst);
+    frame_calls::createShaderResourceView(gCtx.device, buf->resource.Get(), &srv, dst);
 }
 
 long long remainingToEnd(const Dx12Object* buf, long long offset) {
@@ -6969,7 +7937,7 @@ mcdr::Result<void> drawMeshlets(CommandContext* ctx, Dx12Object* vertexBuffer, l
 
     D3D12_GPU_DESCRIPTOR_HANDLE gpuRoot = drawHeapFor(ctx)->GetGPUDescriptorHandleForHeapStart();
     gpuRoot.ptr += base;
-    ctx->commandList->SetGraphicsRootDescriptorTable(ctx->currentPipeline->geometryParam, gpuRoot);
+    frame_calls::setGraphicsRootDescriptorTable(ctx->commandList, ctx->currentPipeline->geometryParam, gpuRoot);
 
     const D3D12_GPU_VIRTUAL_ADDRESS globalsVA =
         globals->bufferAddress + static_cast<UINT64>(globalsOffset);
@@ -6978,7 +7946,7 @@ mcdr::Result<void> drawMeshlets(CommandContext* ctx, Dx12Object* vertexBuffer, l
             kApi, std::string("meshletDispatch: globals root CBV is not 256-byte aligned (offset=") +
                   std::to_string(globalsOffset) + ")");
     }
-    ctx->commandList->SetGraphicsRootConstantBufferView(ctx->currentPipeline->segmentParam, globalsVA);
+    frame_calls::setGraphicsRootConstantBufferView(ctx->commandList, ctx->currentPipeline->segmentParam, globalsVA);
 
     ComPtr<ID3D12GraphicsCommandList6> list6;
     if (FAILED(ctx->commandList->QueryInterface(IID_PPV_ARGS(&list6))) || !list6) {
@@ -6989,9 +7957,186 @@ mcdr::Result<void> drawMeshlets(CommandContext* ctx, Dx12Object* vertexBuffer, l
     const UINT groupCount = static_cast<UINT>(meshletCount);
     const UINT groupsX = groupCount <= 65535u ? groupCount : dispatchRowWidth;
     const UINT groupsY = groupCount <= 65535u ? 1u : (groupCount + dispatchRowWidth - 1u) / dispatchRowWidth;
+    d3d12_mc::frame_calls::record(d3d12_mc::FrameCall::Dispatches);
     list6->DispatchMesh(groupsX, groupsY, 1);
     recordDepthAttachmentDraw(ctx);
     markMeshColorTargets(ctx);
+    return {};
+}
+
+namespace {
+
+D3D12_VERTEX_BUFFER_VIEW indexedBatchVertexView(const mcdr_indexed_draw_v1& draw, UINT stride) noexcept {
+    return {draw.vertexBuffer->bufferAddress + static_cast<UINT64>(draw.vertexOffset),
+            static_cast<UINT>(draw.vertexBytes), stride};
+}
+
+CommandContext::OrderedIndexedArgument orderedIndexedArgument(const mcdr_indexed_draw_v1& draw,
+    const mcdr_constant_buffer_range_v1& constant, UINT stride) noexcept {
+    const auto view = indexedBatchVertexView(draw, stride);
+    const auto cbv = constant.buffer->bufferAddress + static_cast<UINT64>(constant.offset);
+    return {{static_cast<UINT>(view.BufferLocation), static_cast<UINT>(view.BufferLocation >> 32),
+            view.SizeInBytes, view.StrideInBytes, static_cast<UINT>(cbv), static_cast<UINT>(cbv >> 32),
+            static_cast<UINT>(draw.indexCount), 1u, static_cast<UINT>(draw.firstIndex), 0u, 0u}};
+}
+
+mcdr::Result<bool> recordOrderedIndexedBatch(CommandContext& context, const IndexedDrawBatch& batch, UINT stride) {
+    using Argument = CommandContext::OrderedIndexedArgument;
+    constexpr size_t minimumDraws = 4096;
+    constexpr size_t maximumBytes = 8 * 1024 * 1024;
+    constexpr size_t argumentBytes = sizeof(Argument);
+    static_assert(argumentBytes == sizeof(D3D12_VERTEX_BUFFER_VIEW) + sizeof(D3D12_GPU_VIRTUAL_ADDRESS) +
+                                   sizeof(D3D12_DRAW_INDEXED_ARGUMENTS));
+    const auto* pipeline = context.currentPipeline;
+    if (!gCtx.caps.gpuUploadHeap || context.orderedIndexedBatchRecorded || !pipeline->writesStorage ||
+        !pipeline->vertexStrides[0] || !batch.sharedIndexBuffer || batch.constantSlots.size() != 1 ||
+        pipeline->graphicsBindingRegisters[static_cast<UINT>(batch.constantSlots.front())] != kTerrainConstantsRegister ||
+        batch.draws.size() < minimumDraws || batch.draws.size() > maximumBytes / argumentBytes) return false;
+
+    const auto parameter = batch.constantParameters.front();
+    auto& signature = context.orderedIndexedSignatures[context.currentListSlot];
+    if (signature.root.Get() != pipeline->rootSignature.Get() || signature.parameter != parameter) {
+        std::array<D3D12_INDIRECT_ARGUMENT_DESC, 3> arguments{};
+        arguments[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+        arguments[0].VertexBuffer.Slot = 0;
+        arguments[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW;
+        arguments[1].ConstantBufferView.RootParameterIndex = parameter;
+        arguments[2].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+        const D3D12_COMMAND_SIGNATURE_DESC description{static_cast<UINT>(argumentBytes),
+            static_cast<UINT>(arguments.size()), arguments.data(), 0};
+        ComPtr<ID3D12CommandSignature> command;
+        const HRESULT status = gCtx.device->CreateCommandSignature(
+            &description, pipeline->rootSignature.Get(), IID_PPV_ARGS(&command));
+        if (status == E_OUTOFMEMORY) return false;
+        if (FAILED(status)) return mcdr::err("orderedIndexedSignature", formatBackendResult(status));
+        signature = {pipeline->rootSignature, std::move(command), parameter};
+    }
+
+    auto& cache = context.orderedIndexedArguments;
+    UINT selected = context.lastOrderedIndexedArguments;
+    auto packet = batch.persistent
+        ? std::static_pointer_cast<CommandContext::OrderedIndexedArguments>(batch.persistentArguments)
+        : (selected < cache.size() ? cache[selected] : nullptr);
+    if (batch.persistent && (!packet || packet->rows.size() != batch.draws.size())) return false;
+    // The ABI borrows mutable arrays. Compare actual arguments, including every GPU address, before reuse.
+    const bool unchanged = batch.persistent || (packet && packet->rows.size() == batch.draws.size() &&
+        std::ranges::equal(std::views::iota(size_t{0}, batch.draws.size()), packet->rows,
+            [&](size_t index, const Argument& row) {
+                return row == orderedIndexedArgument(batch.draws[index], batch.constants[index], stride);
+            }));
+    if (!unchanged) {
+        packet.reset();
+        selected = UINT_MAX;
+        const auto bytes = batch.draws.size() * argumentBytes;
+        for (UINT index = 0; index < cache.size(); ++index) {
+            const auto& candidate = cache[index];
+            if (candidate && candidate.use_count() != 1) continue;
+            selected = index;
+            if (candidate && static_cast<size_t>(candidate->buffer->size) >= bytes) break;
+        }
+        if (selected == UINT_MAX) return false;
+        packet = cache[selected];
+        if (!packet || static_cast<size_t>(packet->buffer->size) < bytes) {
+            const auto capacity = std::min(maximumBytes, std::bit_ceil(bytes));
+            const auto created = createBuffer(kMapWriteUsage | kPackGeometryUsage, static_cast<int64_t>(capacity));
+            if (!created) {
+                dbgLogDebug("Ordered arguments: allocation unavailable");
+                return false;
+            }
+            auto buffer = std::shared_ptr<Dx12Object>(static_cast<Dx12Object*>(*created), destroyObject);
+            const auto mapped = mapBuffer(buffer.get(), 0, static_cast<int64_t>(capacity), false, true);
+            if (!mapped) return std::unexpected(mapped.error());
+            packet = std::make_shared<CommandContext::OrderedIndexedArguments>();
+            packet->buffer = std::move(buffer);
+            packet->mapped = static_cast<std::byte*>(*mapped);
+            cache[selected] = packet;
+        }
+        packet->rows.resize(batch.draws.size());
+        for (size_t index = 0; index < batch.draws.size(); ++index)
+            packet->rows[index] = orderedIndexedArgument(batch.draws[index], batch.constants[index], stride);
+        std::memcpy(packet->mapped, packet->rows.data(), bytes);
+    }
+
+    packet->lastUse = context.fenceValue;
+    if (!batch.persistent) context.lastOrderedIndexedArguments = selected;
+    context.orderedIndexedBatchRecorded = true;
+    context.recordingLeases[context.currentListSlot].push_back(packet);
+    recordIndexBufferView(&context, batch.sharedIndexBuffer, DXGI_FORMAT_R32_UINT);
+    frame_calls::executeIndirect(context.commandList, signature.command.Get(), static_cast<UINT>(batch.draws.size()),
+                                 packet->buffer->resource.Get(), 0, nullptr, 0);
+
+    // ExecuteIndirect clears the arguments it binds. V1 leaves the final IA view and CBV active.
+    const auto& draw = batch.draws.back();
+    const auto& constant = batch.constants.back();
+    context.graphicsVertexBuffers[0] = nullptr;
+    recordVertexBufferView(&context, 0, draw.vertexBuffer, indexedBatchVertexView(draw, stride), true);
+    frame_calls::setGraphicsRootConstantBufferView(context.commandList, parameter,
+        constant.buffer->bufferAddress + static_cast<UINT64>(constant.offset));
+    auto& binding = context.graphicsBindings[static_cast<UINT>(batch.constantSlots.front())];
+    binding.buffer = constant.buffer;
+    binding.offset = constant.offset;
+    binding.length = constant.length;
+    frame_calls::record(FrameCall::Draws, static_cast<std::uint64_t>(batch.draws.size()));
+    return true;
+}
+
+void markIndexedDrawTargets(CommandContext* ctx) noexcept {
+    if (!ctx->currentPipeline || ctx->currentPipeline->rasterMotionWritesWorldColor) {
+        for (size_t index = 0; index < ctx->activeColorTargets.size(); ++index) {
+            if (index < ctx->activeColorTargetsTouched.size()) ctx->activeColorTargetsTouched[index] = true;
+        }
+        if (!ctx->activeColorTargets.empty()) ctx->colorTargetsWritten = true;
+    }
+}
+
+}
+
+mcdr::Result<void> recordIndexedDrawBatch(CommandContext* context, const IndexedDrawBatch& batch) {
+    if (const auto ready = restoreGraphicsState(context, DescriptorBindPoint::GraphicsDeclared); !ready)
+        return std::unexpected(ready.error());
+    frame_calls::record(FrameCall::PushDescriptors);
+    context->storageWritesPending |= context->currentPipeline->writesStorage;
+    const auto count = context->currentPipeline->graphicsBindingTypes.size();
+    if (const auto bound = bindRegisteredGraphics(context, {batch.firstBindings.data(), count},
+                                                   context->graphicsBindingReadScratch); !bound) return bound;
+
+    // The input pass already retained every VB, IB and CBV in the batch until recording retirement.
+    const UINT declaredStride = context->currentPipeline->vertexStrides[0];
+    const UINT vertexStride = declaredStride ? declaredStride : batch.vertexStride;
+    const auto constantCount = batch.constantSlots.size();
+    auto* list = context->commandList;
+    const auto indirect = recordOrderedIndexedBatch(*context, batch, vertexStride);
+    if (!indirect) return std::unexpected(indirect.error());
+    if (!*indirect) {
+        for (size_t index = 0; index < batch.draws.size(); ++index) {
+            const auto& draw = batch.draws[index];
+            recordVertexBufferView(context, 0, draw.vertexBuffer, indexedBatchVertexView(draw, vertexStride), true);
+            recordIndexBufferView(context, draw.indexBuffer, DXGI_FORMAT_R32_UINT);
+            for (size_t constantIndex = 0; constantIndex < constantCount; ++constantIndex) {
+                const auto& constant = batch.constants[index * constantCount + constantIndex];
+                auto& binding = context->graphicsBindings[static_cast<UINT>(batch.constantSlots[constantIndex])];
+                if (binding.buffer != constant.buffer || binding.offset != constant.offset) {
+                    frame_calls::setGraphicsRootConstantBufferView(list, batch.constantParameters[constantIndex],
+                        constant.buffer->bufferAddress + static_cast<UINT64>(constant.offset));
+                }
+                binding.buffer = constant.buffer;
+                binding.offset = constant.offset;
+                binding.length = constant.length;
+            }
+            frame_calls::record(FrameCall::Draws);
+            list->DrawIndexedInstanced(static_cast<UINT>(draw.indexCount), 1, static_cast<UINT>(draw.firstIndex), 0, 0);
+        }
+    }
+    for (size_t index = 0; index < constantCount; ++index) {
+        const auto& first = batch.constants[index];
+        const auto& last = batch.constants[(batch.draws.size() - 1) * constantCount + index];
+        if (first.buffer != last.buffer) {
+            invalidateGraphicsBindingReadCache(context);
+            break;
+        }
+    }
+    markIndexedDrawTargets(context);
+    if (batch.writesDepth) recordDepthAttachmentDraw(context);
     return {};
 }
 
@@ -7005,17 +8150,15 @@ mcdr::Result<void> drawIndexedInstanced(CommandContext* ctx, UINT indexCount, UI
         return mcdr::err("drawIndexedInstanced", "drawIndexed: no open render pass");
     }
     if (const auto ready = ensureGraphicsState(ctx); !ready) return std::unexpected(ready.error());
+    if (ctx->currentPipeline->terrainIndexedSignature)
+        return mcdr::err("drawIndexedInstanced", "Terrain constants require counted indexed indirect drawing");
     const auto indexBytes = ctx->graphicsIndexView.Format == DXGI_FORMAT_R32_UINT ? 4u : 2u;
     if (!ctx->graphicsIndexBuffer || startIndexLocation < 0 ||
         static_cast<UINT64>(startIndexLocation) + indexCount > ctx->graphicsIndexView.SizeInBytes /
         indexBytes)
         return mcdr::err("drawIndexedInstanced", "index range exceeds the bound buffer");
-    if (!ctx->currentPipeline || ctx->currentPipeline->rasterMotionWritesWorldColor) {
-        for (size_t index = 0; index < ctx->activeColorTargets.size(); ++index) {
-            if (index < ctx->activeColorTargetsTouched.size()) ctx->activeColorTargetsTouched[index] = true;
-        }
-        if (!ctx->activeColorTargets.empty()) ctx->colorTargetsWritten = true;
-    }
+    markIndexedDrawTargets(ctx);
+    frame_calls::record(FrameCall::Draws);
     ctx->commandList->DrawIndexedInstanced(indexCount, instanceCount, static_cast<UINT>(startIndexLocation),
                                            baseVertexLocation, startInstanceLocation);
     if (indexCount != 0 && instanceCount != 0) recordDepthAttachmentDraw(ctx);
@@ -7031,7 +8174,10 @@ mcdr::Result<void> drawInstanced(CommandContext* ctx, UINT vertexCount, UINT ins
         return mcdr::err("drawInstanced", "draw: no open render pass");
     }
     if (const auto ready = ensureGraphicsState(ctx); !ready) return std::unexpected(ready.error());
+    if (ctx->currentPipeline->terrainIndexedSignature)
+        return mcdr::err("drawInstanced", "Terrain constants require counted indexed indirect drawing");
     DBG_LOG_DEBUG("draw: vertexCount=%u instance=%u firstVertex=%u", vertexCount, instanceCount, firstVertex);
+    frame_calls::record(FrameCall::Draws);
     ctx->commandList->DrawInstanced(vertexCount, instanceCount, firstVertex, startInstanceLocation);
     if (vertexCount != 0 && instanceCount != 0) recordDepthAttachmentDraw(ctx);
     return {};
@@ -7051,12 +8197,47 @@ mcdr::Result<void> drawIndexedIndirect(CommandContext* ctx, Dx12Object* commands
         return mcdr::err("drawIndexedIndirect", "indirect command range is invalid");
     }
     if (const auto ready = ensureGraphicsState(ctx); !ready) return std::unexpected(ready.error());
+    if (ctx->currentPipeline->terrainIndexedSignature)
+        return mcdr::err("drawIndexedIndirect", "Terrain constants require counted indexed indirect drawing");
     if (!gCtx.cmdSigIndexed) {
         return mcdr::err("drawIndexedIndirect", "drawIndexedIndirect: no indexed command signature");
     }
-    ctx->commandList->ExecuteIndirect(gCtx.cmdSigIndexed.Get(), drawCount, commands->resource.Get(),
+    frame_calls::executeIndirect(ctx->commandList, gCtx.cmdSigIndexed.Get(), drawCount, commands->resource.Get(),
                                       static_cast<UINT64>(offset), nullptr, 0);
     if (drawCount != 0) recordDepthAttachmentDraw(ctx);
+    return {};
+}
+
+mcdr::Result<void> drawTerrainIndirect(CommandContext* ctx, Dx12Object* commands, int64_t offset,
+                                      int64_t countOffset, UINT maxCount) {
+    constexpr auto operation = "drawTerrainIndirect";
+    constexpr int64_t countBytes = sizeof(UINT);
+    if (!ctx || !ctx->listOpen || !ctx->inRenderPass || !ctx->currentPipeline || ctx->currentPipeline->isMesh ||
+        !ctx->graphicsIndexBuffer)
+        return mcdr::err(operation, "Terrain indirect drawing requires an indexed raster pass");
+
+    if (!commands || commands->kind != Dx12Object::Kind::Buffer || !commands->resource ||
+        commands->heapType != D3D12_HEAP_TYPE_DEFAULT || !(commands->usage & kBufferUavUsage) ||
+        offset < 0 || offset % countBytes != 0 || offset > commands->size ||
+        countOffset < 0 || countOffset % countBytes != 0 || countOffset > commands->size ||
+        commands->size - countOffset < countBytes)
+        return mcdr::err(operation, "Invalid terrain indirect buffer or offsets");
+
+    const auto& terrainSignature = ctx->currentPipeline->terrainIndexedSignature;
+    const auto stride = terrainSignature ? kTerrainIndexedArgumentBytes : kIndexedArgumentBytes;
+    const auto bytes = static_cast<int64_t>(maxCount) * static_cast<int64_t>(stride);
+    if (bytes > commands->size - offset ||
+        (countOffset < offset + bytes && offset < countOffset + countBytes))
+        return mcdr::err(operation, "Terrain indirect commands exceed the buffer or overlap the count");
+    auto* signature = terrainSignature ? terrainSignature.Get() : gCtx.cmdSigIndexed.Get();
+    if (!signature) return mcdr::err(operation, "Indexed command signature is unavailable");
+    if (const auto ready = ensureGraphicsState(ctx); !ready) return std::unexpected(ready.error());
+    auto* arguments = commands->resource.Get();
+    markIndexedDrawTargets(ctx);
+    frame_calls::executeIndirect(ctx->commandList, signature, maxCount, arguments, static_cast<UINT64>(offset),
+                                      arguments, static_cast<UINT64>(countOffset));
+    // Only the GPU knows whether the count was zero.
+    recordDepthAttachmentDraw(ctx);
     return {};
 }
 
@@ -7073,10 +8254,12 @@ mcdr::Result<void> drawIndirect(CommandContext* ctx, Dx12Object* commands, long 
         return mcdr::err("drawIndirect", "indirect command range is invalid");
     }
     if (const auto ready = ensureGraphicsState(ctx); !ready) return std::unexpected(ready.error());
+    if (ctx->currentPipeline->terrainIndexedSignature)
+        return mcdr::err("drawIndirect", "Terrain constants require counted indexed indirect drawing");
     if (!gCtx.cmdSigNonIndexed) {
         return mcdr::err("drawIndirect", "drawIndirect: no non-indexed command signature");
     }
-    ctx->commandList->ExecuteIndirect(gCtx.cmdSigNonIndexed.Get(), drawCount, commands->resource.Get(),
+    frame_calls::executeIndirect(ctx->commandList, gCtx.cmdSigNonIndexed.Get(), drawCount, commands->resource.Get(),
                                       static_cast<UINT64>(offset), nullptr, 0);
     if (drawCount != 0) recordDepthAttachmentDraw(ctx);
     return {};
@@ -7130,7 +8313,7 @@ void dbgReadbackTexturePixels(Dx12Object* tex, const char* tag) {
                    & ~static_cast<UINT64>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
     UINT64 total = pitch * h;
 
-    static ComPtr<ID3D12Resource> staging;
+    auto& [staging, alloc, cl] = gCtx.debugTextureReadback;
     if (!staging || staging->GetDesc().Width < total) {
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -7153,8 +8336,6 @@ void dbgReadbackTexturePixels(Dx12Object* tex, const char* tag) {
                 IID_PPV_ARGS(&staging))))
             return;
     }
-    static ComPtr<ID3D12CommandAllocator> alloc;
-    static ComPtr<ID3D12GraphicsCommandList> cl;
     if (!alloc
         && FAILED(gCtx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))))
         return;
@@ -7369,7 +8550,7 @@ void dbgReadbackBufferBytes(Dx12Object* buf, long long offset, int len, const ch
     } else {
         if (auto idle = deviceWaitIdle(); !idle) return;
         UINT64 total = (static_cast<UINT64>(len) + 255) & ~255ULL;
-        static ComPtr<ID3D12Resource> staging;
+        auto& [staging, alloc, cl] = gCtx.debugBufferReadback;
         if (!staging || staging->GetDesc().Width < total) {
             D3D12_RESOURCE_DESC desc{};
             desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -7392,8 +8573,6 @@ void dbgReadbackBufferBytes(Dx12Object* buf, long long offset, int len, const ch
                     IID_PPV_ARGS(&staging))))
                 return;
         }
-        static ComPtr<ID3D12CommandAllocator> alloc;
-        static ComPtr<ID3D12GraphicsCommandList> cl;
         if (!alloc
             && FAILED(
                 gCtx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))))
@@ -8252,8 +9431,11 @@ bool waitForPendingPresents(unsigned timeoutMs) {
     std::unique_lock<std::mutex> lk(gPresentMtx);
     if (gPresentedFrames >= gSubmittedFrames) return !gPresentRetirementFailed.
         load(std::memory_order_acquire);
-    if (!gPresentCv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
-                             [] { return gPresentedFrames >= gSubmittedFrames; })) {
+    frame_calls::Duration timing(FrameCall::PendingPresentWaitNanos);
+    const auto completed = gPresentCv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
+                                               [] { return gPresentedFrames >= gSubmittedFrames; });
+    timing.finish();
+    if (!completed) {
         dbgLogError("waitForPendingPresents: TIMEOUT submitted=%llu presented=%llu (render thread stalled)",
                     static_cast<unsigned long long>(gSubmittedFrames),
                     static_cast<unsigned long long>(gPresentedFrames));
@@ -8400,12 +9582,20 @@ mcdr::Result<int32_t> settleDisplayFrame(void* opaqueContext, uint64_t timeoutMs
     if (result.phase == DisplayPresentPhase::Empty || result.phase == DisplayPresentPhase::Consumed)
         return MCDR_DISPLAY_SETTLE_EMPTY;
     const auto timeout = std::chrono::milliseconds(std::min<uint64_t>(timeoutMs, 0xFFFFFFF0ULL));
-    if (result.phase != DisplayPresentPhase::Terminal &&
-        (timeoutMs == 0 || !gPresentCv.wait_for(lock, timeout, [&] {
+    if (result.phase != DisplayPresentPhase::Terminal) {
+        if (timeoutMs == 0) {
+            *output = result.receipt;
+            return MCDR_DISPLAY_SETTLE_TIMEOUT;
+        }
+        frame_calls::Duration timing(FrameCall::SettlePresentWaitNanos);
+        const auto completed = gPresentCv.wait_for(lock, timeout, [&] {
             return result.phase == DisplayPresentPhase::Terminal;
-        }))) {
-        *output = result.receipt;
-        return MCDR_DISPLAY_SETTLE_TIMEOUT;
+        });
+        timing.finish();
+        if (!completed) {
+            *output = result.receipt;
+            return MCDR_DISPLAY_SETTLE_TIMEOUT;
+        }
     }
     *output = result.receipt;
     if (output->submissionState == MCDR_SUBMISSION_UNKNOWN ||
@@ -8446,7 +9636,7 @@ mcdr::Result<void> abortDisplayFrame(void* opaqueContext) {
         return mcdr::err("abortDisplayFrame", "Command context still has an open render pass");
     const bool rejected = context->recordingFailed.load(std::memory_order_acquire);
     if (context->listOpen && !rejected) {
-        const auto submitted = submitRecordedCommandList(context);
+        const auto submitted = submitRecordedCommandList(context, GpuDirectSubmitKind::CancelDrain);
         if (!submitted) return mcdr::err("abortDisplayFrame", errorMessage(submitted.error()));
     }
     if (context->fenceValue != 0) {
@@ -8455,6 +9645,7 @@ mcdr::Result<void> abortDisplayFrame(void* opaqueContext) {
             context->submissionFailed = true;
             return mcdr::err("abortDisplayFrame", errorMessage(waited.error()));
         }
+        publishCompletedGpuListTimings(*context, *waited);
     }
     if (rejected) {
         ComPtr<ID3D12CommandAllocator> allocator;
@@ -8492,6 +9683,7 @@ mcdr::Result<void> abortDisplayFrame(void* opaqueContext) {
         }
         if (context->listOpen && gOpenListCount > 0) --gOpenListCount;
         context->listOpen = 0;
+        context->gpuTiming.slots[context->currentListSlot] = {};
         context->recordingLeases[context->currentListSlot].clear();
         releaseRecordingReferences(context, context->currentListSlot);
         if (context->recordingDiscarded) context->recordingDiscarded->store(true, std::memory_order_release);
@@ -8689,7 +9881,9 @@ int settleCommandSubmissionV1(CommandContext* ctx, uint64_t timeoutMs, uint64_t*
         return MCDR_COMMAND_OUTCOME_INVALID;
     if (!gRenderRunning || !gEvtSubmitDone) return MCDR_COMMAND_OUTCOME_SUBMISSION_UNKNOWN;
     const DWORD waitMs = timeoutMs > 0xFFFFFFF0ULL ? 0xFFFFFFF0UL : static_cast<DWORD>(timeoutMs);
+    frame_calls::Duration timing(FrameCall::SubmitWaitNanos);
     const DWORD waited = WaitForSingleObject(gEvtSubmitDone, waitMs);
+    timing.finish();
     if (waited == WAIT_TIMEOUT) return MCDR_COMMAND_OUTCOME_OWNERSHIP_PENDING;
     if (waited != WAIT_OBJECT_0 || ctx->submissionFailed.load(std::memory_order_acquire))
         return MCDR_COMMAND_OUTCOME_SUBMISSION_UNKNOWN;

@@ -52,9 +52,7 @@ int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FO
                          & ~static_cast<UINT64>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
     const UINT64 total = pitch * h;
 
-    static ComPtr<ID3D12Resource> staging;
-    static ComPtr<ID3D12CommandAllocator> alloc;
-    static ComPtr<ID3D12GraphicsCommandList> cl;
+    auto& [staging, alloc, cl] = ctx.textureReadback;
     if (!staging || staging->GetDesc().Width < total) {
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -75,15 +73,19 @@ int32_t readbackSamples36(ID3D12Resource* res, UINT w, UINT h, UINT bpp, DXGI_FO
             return 0;
         }
     }
-    if (!alloc) {
-        ctx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc));
+    if (!alloc && FAILED(ctx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)))) {
+        err = "readback allocator creation failed";
+        return 0;
     }
     if (!cl) {
-        ctx.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
-                                      IID_PPV_ARGS(&cl));
-    } else {
-        alloc->Reset();
-        cl->Reset(alloc.Get(), nullptr);
+        if (FAILED(ctx.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                                 IID_PPV_ARGS(&cl)))) {
+            err = "readback command list creation failed";
+            return 0;
+        }
+    } else if (FAILED(alloc->Reset()) || FAILED(cl->Reset(alloc.Get(), nullptr))) {
+        err = "readback command reset failed";
+        return 0;
     }
 
     D3D12_RESOURCE_BARRIER b{};

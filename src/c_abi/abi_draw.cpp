@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 #include <cstring>
 #include <limits>
 #include <span>
@@ -40,6 +41,11 @@ public:
                                              indirectCommands, extraBindings, extraBindingCount, &token);
     }
 
+    int beginPreparedBatch() {
+        return vanilla::beginRasterInputPass(context, 1, nullptr, nullptr, 0, &token,
+                                             vanilla::RasterInputSource::PreparedBatch);
+    }
+
     mcdr::Result<void> beforeDraw() {
         if (!token) return {};
         return applyGraphicsInputReads(context);
@@ -61,12 +67,26 @@ private:
     void* token = nullptr;
 };
 
+enum class RasterReads { Declared, Required };
+
 template <typename Record>
 int32_t recordRasterInputs(const char* operation, mcdr_command_ctx* context, bool indexed,
-                           mcdr_object* indirectCommands, Record&& record) {
+                           mcdr_object* indirectCommands, Record&& record,
+                           RasterReads reads = RasterReads::Declared) {
     RasterInputScope inputs(context);
-    if (inputs.begin(indexed, indirectCommands) < 0)
+    const auto began = inputs.begin(indexed, indirectCommands);
+    if (began < 0)
         return mcdr::abi::failWith(operation, vanilla::lastFailureText());
+    if (began == 0 && reads == RasterReads::Required) {
+        if (const auto collected = collectGraphicsInputs(context, indexed, indirectCommands); !collected) {
+            inputs.fail();
+            return mcdr::abi::failWith(operation, collected.error().message);
+        }
+        if (const auto applied = applyGraphicsInputReads(context); !applied) {
+            inputs.fail();
+            return mcdr::abi::failWith(operation, applied.error().message);
+        }
+    }
     if (const auto result = record(); !result) {
         inputs.fail();
         return mcdr::abi::failWith(operation, result.error().message);
@@ -166,6 +186,30 @@ int32_t replayPassCommand(mcdr_command_ctx* ctx, uint32_t opcode,
     return mcdr::abi::failWith(replayOperation, "Invalid render pass command payload");
 }
 
+int32_t replayDrawRun(mcdr_command_ctx* ctx, uint32_t opcode, uint32_t payloadBytes, uint32_t step,
+                      const std::byte*& command, uint32_t& bytes) {
+    const bool indexed = opcode == MCDR_PASS_DRAW_INDEXED_V1;
+    frame_calls::record(FrameCall::DrawRunBatches);
+    const auto operation = indexed ? "mcdr_dx12DrawIndexed" : "mcdr_dx12Draw";
+    return recordRasterInputs(operation, ctx, indexed, nullptr, [&]() -> mcdr::Result<void> {
+        do {
+            const auto* payload = command + commandAlignment;
+            const auto count = readPassValue<uint32_t>(payload);
+            const auto instances = readPassValue<uint32_t>(payload, 4);
+            const auto result = indexed
+                ? drawIndexedInstanced(ctx, count, instances, readPassValue<int32_t>(payload, 8),
+                                       readPassValue<int32_t>(payload, 12), readPassValue<uint32_t>(payload, 16))
+                : drawInstanced(ctx, count, instances, readPassValue<uint32_t>(payload, 8),
+                                readPassValue<uint32_t>(payload, 12));
+            if (!result) return result;
+            command += step;
+            bytes -= step;
+        } while (bytes >= step && readPassValue<uint32_t>(command) == opcode &&
+                 readPassValue<uint32_t>(command, 4) == payloadBytes);
+        return {};
+    });
+}
+
 int32_t replayPassCommands(mcdr_command_ctx* ctx, const void* commands, uint32_t bytes) {
     if (bytes == 0) return 1;
     if (!commands || reinterpret_cast<uintptr_t>(commands) % commandAlignment != 0 ||
@@ -179,12 +223,24 @@ int32_t replayPassCommands(mcdr_command_ctx* ctx, const void* commands, uint32_t
         const auto available = bytes - commandAlignment;
         if (payloadBytes > available)
             return mcdr::abi::failWith(replayOperation, "Truncated render pass command");
+        const auto alignedPayloadBytes = (payloadBytes + commandAlignment - 1) & ~(commandAlignment - 1);
+        const auto step = commandAlignment + alignedPayloadBytes;
+        // A draw with storage writes can require ordering against the next draw.
+        if (bytes - step >= step &&
+            ((opcode == MCDR_PASS_DRAW_V1 && payloadBytes == 16) ||
+             (opcode == MCDR_PASS_DRAW_INDEXED_V1 && payloadBytes == 20)) &&
+            ctx->currentPipeline && !ctx->currentPipeline->writesStorage &&
+            readPassValue<uint32_t>(command, step) == opcode &&
+            readPassValue<uint32_t>(command, step + 4) == payloadBytes) {
+            if (const auto result = replayDrawRun(ctx, opcode, payloadBytes, step, command, bytes); result != 1)
+                return result;
+            continue;
+        }
         const auto* payload = command + commandAlignment;
         const auto result = replayPassCommand(ctx, opcode, payload, payloadBytes);
         if (result != 1) return result;
-        const auto alignedPayloadBytes = (payloadBytes + commandAlignment - 1) & ~(commandAlignment - 1);
-        command = payload + alignedPayloadBytes;
-        bytes = available - alignedPayloadBytes;
+        command += step;
+        bytes -= step;
     }
     return 1;
 }
@@ -195,6 +251,9 @@ extern "C" {
 
 int32_t MCDR_CALL mcdr_dx12ReplayRenderPassV1(
     mcdr_command_ctx* ctx, const void* commands, uint32_t bytes, uint32_t replay, void* declaredPass) {
+    frame_calls::record(FrameCall::ReplayCalls);
+    frame_calls::record(FrameCall::ReplayBytes, bytes);
+    const frame_calls::Duration timing(FrameCall::ReplayNanos);
     if (!ctx || !ctx->listOpen || !ctx->inRenderPass)
         return mcdr::abi::failWith(replayOperation, "No render pass is open");
     if (replay > MCDR_PASS_END_V1 || (replay == MCDR_PASS_CONTINUE_V1 && declaredPass))
@@ -446,6 +505,179 @@ int32_t MCDR_CALL mcdr_dx12MultiDrawBound(
     return 1;
 }
 
+int32_t MCDR_CALL mcdr_dx12DrawIndexedBatchV1(
+    mcdr_command_ctx* ctx, const mcdr_indexed_draw_v1* draws, int32_t drawCount, int32_t vertexStride,
+    const mcdr_binding_slot* sharedBindings, int32_t bindingCount, const int32_t* constantSlots,
+    int32_t constantCount, const mcdr_constant_buffer_range_v1* constants) {
+    constexpr auto operation = "mcdr_dx12DrawIndexedBatchV1";
+    if (drawCount < 0 || vertexStride <= 0 || bindingCount < 0 || bindingCount > D3D12_MAX_ROOT_COST ||
+        constantCount < 0 || constantCount > bindingCount) {
+        return mcdr::abi::failWith(operation, "Invalid batch configuration");
+    }
+    if (drawCount == 0) return 1;
+    if (!draws || (bindingCount != 0 && !sharedBindings) ||
+        (constantCount != 0 && (!constantSlots || !constants))) {
+        return mcdr::abi::failWith(operation, "Missing batch array");
+    }
+    const auto drawSize = static_cast<size_t>(drawCount);
+    const auto constantSize = static_cast<size_t>(constantCount);
+    constexpr auto maximumBytes = std::numeric_limits<size_t>::max();
+    if (drawSize > maximumBytes / sizeof(*draws) ||
+        (constantSize && drawSize > maximumBytes / sizeof(*constants) / constantSize)) {
+        return mcdr::abi::failWith(operation, "Batch array size overflow");
+    }
+    IndexedDrawBatch batch{{draws, drawSize}, {constantSlots, constantSize},
+                           {constants, drawSize * constantSize}, static_cast<UINT>(vertexStride)};
+    if (const auto prepared = prepareIndexedDrawBatch(ctx, batch, sharedBindings,
+            static_cast<UINT>(bindingCount)); !prepared) {
+        return mcdr::abi::failWith(operation, prepared.error().message);
+    }
+    RasterInputScope inputs(ctx);
+    const auto reject = [&](const std::string& message) {
+        ctx->recordingFailed.store(true, std::memory_order_release);
+        inputs.fail();
+        return mcdr::abi::failWith(operation, message);
+    };
+    const int declaration = inputs.beginPreparedBatch();
+    if (declaration < 0) return reject(vanilla::lastFailureText());
+    if (declaration == 0) {
+        if (const auto applied = applyGraphicsInputReads(ctx); !applied) return reject(applied.error().message);
+    }
+    if (const auto recorded = recordIndexedDrawBatch(ctx, batch); !recorded)
+        return reject(recorded.error().message);
+    if (inputs.finish() != 1) return reject(vanilla::lastFailureText());
+    return 1;
+}
+
+int32_t MCDR_CALL mcdr_dx12DrawIndexedBatchV2(
+    mcdr_command_ctx* ctx, uintptr_t* batchHandle, const mcdr_indexed_draw_v1* draws, int32_t drawCount,
+    int32_t vertexStride, const mcdr_binding_slot* sharedBindings, int32_t bindingCount,
+    const int32_t* constantSlots, int32_t constantCount, const mcdr_constant_buffer_range_v1* constants) {
+    constexpr auto operation = "mcdr_dx12DrawIndexedBatchV2";
+    if (!ctx || !batchHandle || drawCount < 0 || (drawCount == 0 ? vertexStride < 0 : vertexStride <= 0) || bindingCount < 0 ||
+        bindingCount > D3D12_MAX_ROOT_COST || constantCount < 0 || constantCount > bindingCount)
+        return mcdr::abi::failWith(operation, "Invalid batch configuration");
+    PersistentIndexedBatch candidate;
+    PersistentIndexedBatch* cached = nullptr;
+    const uintptr_t requestedHandle = *batchHandle;
+    const auto contextTag = static_cast<uintptr_t>(ctx->deviceGeneration & 0xffffffffu);
+    if (requestedHandle != 0 && (requestedHandle >> 32) != contextTag)
+        return mcdr::abi::failWith(operation, "Batch handle belongs to another command context");
+    if (requestedHandle != 0) {
+        const auto found = ctx->persistentIndexedBatches.find(requestedHandle);
+        if (found == ctx->persistentIndexedBatches.end())
+            return mcdr::abi::failWith(operation, "Unknown or released batch handle");
+        cached = &found->second;
+        if (cached->deviceGeneration != ctx->deviceGeneration)
+            return mcdr::abi::failWith(operation, "Batch handle belongs to another device generation");
+        if (drawCount != 0 || constantCount != 0 || draws || constantSlots || constants)
+            return mcdr::abi::failWith(operation, "Batch cache hits cannot provide row arrays");
+        if (!cached->draws.empty() && (bindingCount != 0 && !sharedBindings))
+            return mcdr::abi::failWith(operation, "Missing shared bindings");
+    } else {
+        if (drawCount == 0 || !draws || (bindingCount != 0 && !sharedBindings) ||
+            (constantCount != 0 && (!constantSlots || !constants)))
+            return mcdr::abi::failWith(operation, "Missing batch array");
+        const auto drawSize = static_cast<size_t>(drawCount);
+        const auto constantSize = static_cast<size_t>(constantCount);
+        constexpr auto maximumBytes = std::numeric_limits<size_t>::max();
+        if (drawSize > maximumBytes / sizeof(*draws) ||
+            (constantSize && drawSize > maximumBytes / sizeof(*constants) / constantSize))
+            return mcdr::abi::failWith(operation, "Batch array size overflow");
+        candidate.deviceGeneration = ctx->deviceGeneration;
+        candidate.draws.assign(draws, draws + drawSize);
+        if (constantSize != 0) candidate.constantSlots.assign(constantSlots, constantSlots + constantSize);
+        if (constantSize != 0) candidate.constants.assign(constants, constants + drawSize * constantSize);
+        candidate.vertexStride = static_cast<UINT>(vertexStride);
+        cached = &candidate;
+    }
+    const auto currentDraws = requestedHandle == 0 ? std::span<const mcdr_indexed_draw_v1>{cached->draws}
+                                                    : std::span<const mcdr_indexed_draw_v1>{cached->draws};
+    const auto currentConstants = std::span<const mcdr_constant_buffer_range_v1>{cached->constants};
+    IndexedDrawBatch batch{currentDraws, cached->constantSlots, currentConstants, cached->vertexStride};
+    batch.sharedIndexBuffer = cached->sharedIndexBuffer;
+    batch.writesDepth = cached->writesDepth;
+    if (requestedHandle != 0 && cached->orderedArguments) {
+        batch.persistent = true;
+        batch.persistentArguments = std::static_pointer_cast<CommandContext::OrderedIndexedArguments>(
+            cached->orderedArguments);
+    }
+    if (requestedHandle == 0) {
+        if (const auto prepared = prepareIndexedDrawBatch(ctx, batch, sharedBindings,
+                static_cast<UINT>(bindingCount)); !prepared)
+            return mcdr::abi::failWith(operation, prepared.error().message);
+        candidate.pipelineGeneration = ctx->currentPipeline->shaderGeneration;
+        candidate.rootSignature = ctx->currentPipeline->rootSignature;
+        candidate.sharedIndexBuffer = batch.sharedIndexBuffer;
+        candidate.writesDepth = batch.writesDepth;
+        const auto appendFixedRead = [&](Dx12Object* object, uint32_t state) {
+            candidate.fixedReads.push_back({object, 0, 1,
+                isUploadHeap(object->heapType) ? static_cast<uint32_t>(D3D12_RESOURCE_STATE_GENERIC_READ) : state});
+        };
+        for (size_t slot = 1; slot < ctx->currentPipeline->vertexStrides.size(); ++slot) {
+            if (ctx->currentPipeline->vertexStrides[slot] != 0) {
+                appendFixedRead(ctx->graphicsVertexBuffers[slot], D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            }
+        }
+        for (const auto& draw : candidate.draws) {
+            appendFixedRead(draw.vertexBuffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+            appendFixedRead(draw.indexBuffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        }
+        for (const auto& constant : candidate.constants) {
+            appendFixedRead(constant.buffer, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        }
+        candidate.objectLeases.reserve(candidate.fixedReads.size());
+        for (const auto& range : candidate.fixedReads)
+            candidate.objectLeases.push_back(retainObjectLease(range.object));
+    } else {
+        if (const auto prepared = preparePersistentIndexedDrawBatch(ctx, *cached, batch, sharedBindings,
+                static_cast<UINT>(bindingCount)); !prepared)
+            return mcdr::abi::failWith(operation, prepared.error().message);
+        frame_calls::record(FrameCall::PersistentBatchHits);
+    }
+    RasterInputScope inputs(ctx);
+    const auto reject = [&](const std::string& message) {
+        ctx->recordingFailed.store(true, std::memory_order_release);
+        inputs.fail();
+        return mcdr::abi::failWith(operation, message);
+    };
+    const int declaration = inputs.beginPreparedBatch();
+    if (declaration < 0) return reject(vanilla::lastFailureText());
+    if (declaration == 0) {
+        if (const auto applied = applyGraphicsInputReads(ctx); !applied) return reject(applied.error().message);
+    }
+    if (const auto recorded = recordIndexedDrawBatch(ctx, batch); !recorded)
+        return reject(recorded.error().message);
+    if (inputs.finish() != 1) return reject(vanilla::lastFailureText());
+    if (requestedHandle == 0) {
+        if (ctx->orderedIndexedBatchRecorded &&
+            ctx->lastOrderedIndexedArguments < ctx->orderedIndexedArguments.size()) {
+            candidate.orderedArguments = ctx->orderedIndexedArguments[ctx->lastOrderedIndexedArguments];
+            frame_calls::record(FrameCall::PersistentBatchUploadedBytes,
+                batch.draws.size() * sizeof(CommandContext::OrderedIndexedArgument));
+        }
+        frame_calls::record(FrameCall::PersistentBatchValidatedRows, batch.draws.size());
+        uintptr_t next = (contextTag << 32) | (ctx->nextPersistentIndexedBatch++ & 0xffffffffu);
+        if ((next & 0xffffffffu) == 0 || ctx->nextPersistentIndexedBatch > 0xffffffffu ||
+            ctx->persistentIndexedBatches.contains(next))
+            return mcdr::abi::failWith(operation, "Persistent batch handle space exhausted");
+        ctx->persistentIndexedBatches.emplace(next, std::move(candidate));
+        *batchHandle = next;
+        frame_calls::record(FrameCall::PersistentBatchMisses);
+    }
+    return 1;
+}
+
+int32_t MCDR_CALL mcdr_dx12ReleaseIndexedDrawBatchV2(mcdr_command_ctx* ctx, uintptr_t batchHandle) {
+    constexpr auto operation = "mcdr_dx12ReleaseIndexedDrawBatchV2";
+    if (!ctx || batchHandle == 0) return mcdr::abi::failWith(operation, "Invalid batch handle");
+    if ((batchHandle >> 32) != static_cast<uintptr_t>(ctx->deviceGeneration & 0xffffffffu))
+        return mcdr::abi::failWith(operation, "Batch handle belongs to another command context");
+    if (ctx->persistentIndexedBatches.erase(batchHandle) != 1)
+        return mcdr::abi::failWith(operation, "Unknown or released batch handle");
+    return 1;
+}
+
 int32_t MCDR_CALL mcdr_dx12MultiDrawIndexedSeparate(mcdr_command_ctx* ctx, const int32_t* firstIndices,
                                                     const int32_t* indexCounts, const int32_t* baseVertices,
                                                     int32_t instanceCount, int32_t firstInstance,
@@ -508,6 +740,16 @@ int32_t MCDR_CALL mcdr_dx12DrawIndexedIndirect(mcdr_command_ctx* ctx, mcdr_objec
     return recordRasterInputs("mcdr_dx12DrawIndexedIndirect", ctx, true, commands, [&] {
         return drawIndexedIndirect(ctx, commands, offset, static_cast<UINT>(drawCount));
     });
+}
+
+int32_t MCDR_CALL mcdr_dx12DrawTerrainIndirectV1(mcdr_command_ctx* ctx, mcdr_object* commands, int64_t offset,
+                                                 int64_t countOffset, int32_t maxCount) {
+    constexpr auto operation = "mcdr_dx12DrawTerrainIndirectV1";
+    if (maxCount < 0) return mcdr::abi::failWith(operation, "Terrain draw count is negative");
+    if (maxCount == 0) return 1;
+    return recordRasterInputs(operation, ctx, true, commands, [&] {
+        return drawTerrainIndirect(ctx, commands, offset, countOffset, static_cast<UINT>(maxCount));
+    }, RasterReads::Required);
 }
 
 int32_t MCDR_CALL mcdr_dx12DrawIndirect(mcdr_command_ctx* ctx, mcdr_object* commands, int64_t offset,

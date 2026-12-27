@@ -402,6 +402,9 @@
     <None Include="shaders\blit_hdr_ps.hlsl">
       <Filter>着色器</Filter>
     </None>
+    <None Include="shaders\generate_texture_mips.hlsl">
+      <Filter>着色器</Filter>
+    </None>
     <None Include="shaders\sharpen_ps.hlsl">
       <Filter>着色器</Filter>
     </None>

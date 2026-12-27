@@ -33,7 +33,7 @@ constexpr uint32_t depthRootConstants = legacyDepthRootConstants + 1;
 constexpr uint32_t terrainEntriesPerGroup = 64;
 constexpr uint64_t terrainSectionBytes = 40;
 constexpr uint64_t terrainRegionBytes = 32;
-constexpr uint64_t terrainMembershipBytes = 12;
+constexpr uint64_t terrainMembershipBytes = 8;
 
 struct alignas(16) TerrainPageEntryRecord {
     uint32_t gridX, gridY, gridZ, sectionCount, meshletCapacity, pageIndex;
@@ -216,6 +216,10 @@ struct TerrainProgram {
     uint64_t depthBytes = 0;
     std::vector<std::shared_ptr<TerrainBatch>> batches;
     std::vector<IndirectSignature> signatures;
+
+    uint64_t globalsMinBytes() const noexcept {
+        return reduceDepth || candidateLayout == TerrainCandidateLayout::ResidentRegions ? 48ull : 32ull;
+    }
 
     ~TerrainProgram() { mcdr::workgraph::destroyProgram(graph); }
 };
@@ -459,6 +463,7 @@ mcdr::Result<std::shared_ptr<TerrainDepthPyramid>> recordDepthPyramid(
     dst.pResource = buffer;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst.PlacedFootprint = footprint;
+    frame_calls::record(FrameCall::CopyTextureToDeviceBuffer);
     ctx.commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     if (auto r = transition(depth->resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE); !r)
         return
@@ -473,8 +478,9 @@ mcdr::Result<std::shared_ptr<TerrainDepthPyramid>> recordDepthPyramid(
         return
             std::unexpected(r.error());
     ctx.commandList->SetComputeRootSignature(program.depthRoot.Get());
-    ctx.commandList->SetPipelineState(program.reduceDepth.Get());
+    frame_calls::setPipelineState(ctx.commandList, program.reduceDepth.Get());
     ctx.cachedPso = nullptr;
+    frame_calls::record(FrameCall::ResourceBinds);
     ctx.commandList->SetComputeRootUnorderedAccessView(1, target->address);
     const bool grouped = usesLayerRecords(program.entryRecords);
     const uint32_t maxLevels = grouped ? depthLevelsPerDispatch : 1;
@@ -493,9 +499,10 @@ mcdr::Result<std::shared_ptr<TerrainDepthPyramid>> recordDepthPyramid(
             ++levels;
         } while (levels < maxLevels && (w > 1 || h > 1));
         constants[legacyDepthRootConstants] = levels;
+        frame_calls::record(FrameCall::ResourceBinds);
         ctx.commandList->SetComputeRoot32BitConstants(
             0, grouped ? depthRootConstants : legacyDepthRootConstants, constants, 0);
-        ctx.commandList->Dispatch(dispatchWidth, dispatchHeight, 1);
+        frame_calls::dispatch(ctx.commandList, dispatchWidth, dispatchHeight, 1);
         if (w > 1 || h > 1) terrainUavBarrier(ctx, buffer);
     } while (w > 1 || h > 1);
     if (auto r = transition(buffer, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); !r)
@@ -612,7 +619,7 @@ struct TerrainPageTables {
 mcdr::Result<void> TerrainMetadataUpload::ensureCapacity(ID3D12Device* device, uint64_t bytes) {
     if (bytes <= capacityBytes) return {};
     D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = deviceContext().caps.terrainUploadHeap();
+    heap.Type = deviceContext().caps.writeOnlyUploadHeap();
     D3D12_RESOURCE_DESC description{};
     description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     description.Width = terrainAllocationBytes(bytes);
@@ -667,12 +674,12 @@ mcdr::Result<TerrainPageTables> bindTerrainPageTables(CommandContext& context, I
             auto* object = static_cast<Dx12Object*>(inputs.buffers[index]);
             srv.Buffer.FirstElement = inputs.offsets[index] / 4u;
             srv.Buffer.NumElements = static_cast<UINT>(inputs.lengths[index] / 4u);
-            device.CreateShaderResourceView(object->resource.Get(), &srv, read);
+            frame_calls::createShaderResourceView(&device, object->resource.Get(), &srv, read);
             read.ptr += increment;
         }
         const auto& batch = lease.batches[page];
         uav.Buffer.NumElements = static_cast<UINT>(batch->visibleBytes / 4u);
-        device.CreateUnorderedAccessView(batch->visible.Get(), nullptr, &uav, write);
+        frame_calls::createUnorderedAccessView(&device, batch->visible.Get(), nullptr, &uav, write);
         write.ptr += increment;
     }
     return TerrainPageTables{table->gpu.ptr, table->gpu.ptr + writeOffset};
@@ -882,7 +889,7 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
     if (inputs.sharedPrefix && (!indirectLayer || !residentRegions || inputs.sharedPrefix != candidatesIndex))
         return mcdr::err("terrain.prepare", "Invalid shared terrain binding prefix");
     const uint32_t pageStride = inputs.bindingCount - inputs.sharedPrefix;
-    const uint64_t globalsMinBytes = program.reduceDepth ? 48ull : 32ull;
+    const auto globalsMinBytes = program.globalsMinBytes();
     auto& [declarations, records, initializationBarriers, layerPages] = terrainPrepareScratch;
     layerPages.clear();
     if (indirectLayer) layerPages.reserve(inputs.batchCount);
@@ -953,10 +960,7 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
                 return mcdr::err("terrain.prepare", "Invalid resident terrain region length");
             }
             const auto membershipBytes = lengths[membershipIndex];
-            const auto membershipHeader = count * terrainMembershipBytes;
-            if (membershipBytes < membershipHeader || membershipBytes > membershipHeader + sectionCount *
-                sizeof(float) ||
-                membershipBytes % sizeof(float) != 0) {
+            if (membershipBytes != count * terrainMembershipBytes) {
                 return mcdr::err("terrain.prepare", "Invalid resident terrain membership length");
             }
             regionCount = static_cast<uint32_t>(count);
@@ -1164,13 +1168,15 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
         return mcdr::err("terrain.prepare", vanilla::lastFailureText());
     }
     const auto bindArguments = [&](const TerrainBatch& batch) {
-        context->commandList->SetComputeRootConstantBufferView(0, batch.globalsAddress);
+        frame_calls::setComputeRootConstantBufferView(context->commandList, 0, batch.globalsAddress);
+        frame_calls::record(FrameCall::ResourceBinds, 2);
         context->commandList->SetComputeRootUnorderedAccessView(1, batch.visibleAddress);
         context->commandList->SetComputeRootUnorderedAccessView(2, batch.argumentAddress);
     };
     context->cachedPso = nullptr;
     const auto bindLayerArguments = [&] {
         const uint32_t constants[]{inputs.batchCount, layerSlots};
+        frame_calls::record(FrameCall::ResourceBinds, 3);
         context->commandList->SetComputeRootShaderResourceView(0, lease->metadata.address);
         context->commandList->SetComputeRootUnorderedAccessView(1, lease->argumentAddress);
         context->commandList->SetComputeRoot32BitConstants(2, 2, constants, 0);
@@ -1180,14 +1186,14 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
             return failRecording(bound.error());
     }
     context->commandList->SetComputeRootSignature(program.root.Get());
-    context->commandList->SetPipelineState(program.initialize.Get());
+    frame_calls::setPipelineState(context->commandList, program.initialize.Get());
     if (indirectLayer) {
         bindLayerArguments();
-        context->commandList->Dispatch((inputs.batchCount + 63u) / 64u, 1, 1);
+        frame_calls::dispatch(context->commandList, (inputs.batchCount + 63u) / 64u, 1, 1);
     } else {
         for (uint32_t page = 0; page < inputs.batchCount; ++page) {
             bindArguments(*lease->batches[page]);
-            context->commandList->Dispatch(1, 1, 1);
+            frame_calls::dispatch(context->commandList, 1, 1, 1);
         }
     }
     frame_calls::resourceBarrier(context->commandList, static_cast<UINT>(initializationBarriers.size()),
@@ -1198,15 +1204,15 @@ mcdr::Result<void> prepareTerrainWorkGraph(void* opaqueContext, void* opaqueProg
     if (!dispatched) return failRecording(dispatched.error());
 
     context->commandList->SetComputeRootSignature(program.root.Get());
-    context->commandList->SetPipelineState(program.finalize.Get());
+    frame_calls::setPipelineState(context->commandList, program.finalize.Get());
     if (indirectLayer) {
         bindLayerArguments();
-        context->commandList->Dispatch((inputs.batchCount + 63u) / 64u, 1, 1);
+        frame_calls::dispatch(context->commandList, (inputs.batchCount + 63u) / 64u, 1, 1);
     } else {
         for (uint32_t page = 0; page < inputs.batchCount; ++page) {
             const auto& batch = *lease->batches[page];
             bindArguments(batch);
-            context->commandList->Dispatch((batch.slots + 63u) / 64u, 1, 1);
+            frame_calls::dispatch(context->commandList, (batch.slots + 63u) / 64u, 1, 1);
         }
     }
     TransitionBatch outputs(*context);
@@ -1350,7 +1356,7 @@ mcdr::Result<void> drawTerrainWorkGraph(void* opaqueContext, void* opaqueBatch,
                                   "Terrain graphics pipeline state is unavailable after Work Graph preparation"));
     }
     if (context->cachedPso != graphicsPso) {
-        context->commandList->SetPipelineState(graphicsPso);
+        frame_calls::setPipelineState(context->commandList, graphicsPso);
         context->cachedPso = graphicsPso;
     }
     const auto vertexAddress = vertex->bufferAddress + vertexOffset;
@@ -1360,11 +1366,12 @@ mcdr::Result<void> drawTerrainWorkGraph(void* opaqueContext, void* opaqueBatch,
         context->recordingFailed.store(true, std::memory_order_release);
         return failDraw(mcdr::err("terrain.draw", "Terrain recording failed before drawing"));
     }
-    context->commandList->SetGraphicsRootConstantBufferView(segmentParam, batch.globalsAddress);
+    frame_calls::setGraphicsRootConstantBufferView(context->commandList, segmentParam, batch.globalsAddress);
+    frame_calls::record(FrameCall::ResourceBinds, 3);
     context->commandList->SetGraphicsRootShaderResourceView(geometryParam, vertexAddress);
     context->commandList->SetGraphicsRootShaderResourceView(geometryParam + 1, batch.visibleAddress);
     context->commandList->SetGraphicsRootShaderResourceView(geometryParam + 2, batch.atlasAddress);
-    context->commandList->ExecuteIndirect(signature, batch.slots, batch.arguments.Get(), 0, nullptr, 0);
+    frame_calls::executeIndirect(context->commandList, signature, batch.slots, batch.arguments.Get(), 0, nullptr, 0);
     recordDepthAttachmentDraw(context);
     if (pipeline->rasterMotionWritesWorldColor) {
         for (size_t index = 0; index < context->activeColorTargetsTouched.size(); ++index) {
@@ -1395,8 +1402,10 @@ mcdr::Result<void*> tryReuseTerrainLayer(void* opaqueContext, void* opaqueProgra
         source.outputs->vertices.size() != inputs.pageCount || !terrainBatchOwner) return nullptr;
     const auto version = vanilla::frozenResourceVersion(opaqueContext);
     auto* globals = static_cast<Dx12Object*>(inputs.globals);
+    const auto globalsMinBytes = handle->program->globalsMinBytes();
     if (!version || !globals || globals->kind != Dx12Object::Kind::Buffer || !globals->resource ||
-        globals->heapType == D3D12_HEAP_TYPE_READBACK || globals->size < 32 || inputs.globalsBytes < 32 ||
+        globals->heapType == D3D12_HEAP_TYPE_READBACK || globals->size < 0 ||
+        inputs.globalsBytes < globalsMinBytes ||
         inputs.globalsOffset % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT ||
         inputs.globalsOffset > static_cast<uint64_t>(globals->size) ||
         inputs.globalsBytes > static_cast<uint64_t>(globals->size) - inputs.globalsOffset)
@@ -1478,9 +1487,10 @@ mcdr::Result<void> drawTerrainWorkGraphLayer(void* opaqueContext, void* opaqueBa
         return failDraw(mcdr::Error{"terrain.draw", "Terrain recording failed before drawing"});
     auto* pipeline = context->currentPipeline;
     auto* list = context->commandList;
-    list->SetGraphicsRootConstantBufferView(pipeline->segmentParam, draw.globalsAddress);
+    frame_calls::setGraphicsRootConstantBufferView(list, pipeline->segmentParam, draw.globalsAddress);
+    frame_calls::record(FrameCall::ResourceBinds);
     list->SetGraphicsRootShaderResourceView(pipeline->geometryParam, layer.metadata.address);
-    list->ExecuteIndirect(pipeline->terrainLayerSignature.Get(), layer.commandCount, layer.arguments.Get(),
+    frame_calls::executeIndirect(list, pipeline->terrainLayerSignature.Get(), layer.commandCount, layer.arguments.Get(),
                           terrainLayerCountBytes, layer.arguments.Get(), 0);
     recordDepthAttachmentDraw(context);
     if (pipeline->rasterMotionWritesWorldColor) {
@@ -1509,6 +1519,8 @@ mcdr::Result<void> copyTerrainVisibilityCounts(CommandContext* ctx, void* opaque
         return r;
     ctx->recordingLeases[ctx->currentListSlot].push_back(
         std::make_shared<ComPtr<ID3D12Resource>>(destination->resource));
+    frame_calls::record(FrameCall::CopyReadbackBufferRegions);
+    frame_calls::record(FrameCall::CopyReadbackBufferBytes, 8);
     ctx->commandList->CopyBufferRegion(destination->resource.Get(), offset, visible, 0, 8);
     return transitionResourceRange(ctx, visible, 0, 1, D3D12_RESOURCE_STATE_COMMON,
                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

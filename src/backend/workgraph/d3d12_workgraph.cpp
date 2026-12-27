@@ -378,6 +378,7 @@ static Result<void> dispatchInput(void* opaqueContext, void* opaqueProgram, cons
     if (switchHeap) {
         if (auto bound = d3d12_mc::bindTerrainDescriptorHeap(context); !bound) return bound;
     }
+    d3d12_mc::frame_calls::record(d3d12_mc::FrameCall::ResourceBinds, addressCount);
     list->SetComputeRootSignature(program.root.Get());
     for (uint32_t index = 0; index < addressCount; ++index) {
         switch (program.bindings[index].kind) {
@@ -401,6 +402,7 @@ static Result<void> dispatchInput(void* opaqueContext, void* opaqueProgram, cons
     if (instance->backing) {
         selected.WorkGraph.BackingMemory = {instance->backing->GetGPUVirtualAddress(), program.backingBytes};
     }
+    d3d12_mc::frame_calls::record(d3d12_mc::FrameCall::PipelineBinds);
     list->SetProgram(&selected);
     D3D12_DISPATCH_GRAPH_DESC invocation{};
     if (gpuInput != 0) {
@@ -412,6 +414,7 @@ static Result<void> dispatchInput(void* opaqueContext, void* opaqueProgram, cons
     }
     list->BeginEvent(0, program.name.c_str(),
                      static_cast<UINT>((program.name.size() + 1) * sizeof(wchar_t)));
+    d3d12_mc::frame_calls::record(d3d12_mc::FrameCall::Dispatches);
     list->DispatchGraph(&invocation);
     list->EndEvent();
     D3D12_RESOURCE_BARRIER completion{};

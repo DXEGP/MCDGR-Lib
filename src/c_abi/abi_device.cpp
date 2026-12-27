@@ -44,6 +44,19 @@ mcdr_object* MCDR_CALL mcdr_dx12CreateTexture(int32_t usage, int32_t format, int
     return static_cast<mcdr_object*>(*r);
 }
 
+mcdr_object* MCDR_CALL mcdr_dx12CreateTexture3DV1(int32_t usage, int32_t format, int32_t width,
+                                                   int32_t height, int32_t depth, int32_t levels) {
+    const auto texture = createTexture(usage, format, width, height, depth, levels, D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+    if (!texture) return mcdr::abi::failWithPtr<Dx12Object>("mcdr_dx12CreateTexture3DV1", texture.error().message);
+    return static_cast<mcdr_object*>(*texture);
+}
+
+int32_t MCDR_CALL mcdr_dx12ClearStorageV1(mcdr_command_ctx* ctx, mcdr_object* storage) {
+    const auto result = clearStorage(ctx, storage);
+    if (!result) return mcdr::abi::failResult("mcdr_dx12ClearStorageV1", result.error());
+    return 1;
+}
+
 mcdr_object* MCDR_CALL mcdr_dx12CreateBuffer(int32_t usage, int64_t size) {
     const auto r = createBuffer(usage, size);
     if (!r) {
@@ -80,6 +93,19 @@ mcdr_object* MCDR_CALL mcdr_dx12CreateSamplerWithMipBias(int32_t addressU, int32
                                                   r.error().message);
     }
     return static_cast<mcdr_object*>(*r);
+}
+
+mcdr_object* MCDR_CALL mcdr_dx12CreateComparisonSampler(int32_t addressU, int32_t addressV,
+                                                       int32_t minFilter, int32_t magFilter,
+                                                       float maxLod, int32_t comparison) {
+    constexpr auto entry = "mcdr_dx12CreateComparisonSampler";
+    if (comparison < D3D12_COMPARISON_FUNC_NEVER || comparison > D3D12_COMPARISON_FUNC_ALWAYS) {
+        return mcdr::abi::failWithPtr<Dx12Object>(entry, "invalid comparison function");
+    }
+    const auto sampler = createSamplerWithMipBias(addressU, addressV, minFilter, magFilter,
+                                                  1, maxLod, 0.0f, comparison);
+    if (!sampler) return mcdr::abi::failWithPtr<Dx12Object>(entry, sampler.error().message);
+    return static_cast<mcdr_object*>(*sampler);
 }
 
 mcdr_object* MCDR_CALL mcdr_dx12CreateTextureView(mcdr_object* texture, int32_t baseMipLevel,
@@ -156,6 +182,23 @@ int32_t MCDR_CALL mcdr_dx12GetAdapterInfo(char* buf, int32_t cap) {
     }
     mcdr::abi::writeString(json, buf, cap);
     return static_cast<int32_t>(json.size());
+}
+
+int32_t MCDR_CALL mcdr_dx12ReadMemoryBudgetV1(uint64_t* words, int32_t count) {
+    constexpr auto operation = "mcdr_dx12ReadMemoryBudgetV1";
+    if (!words || count != MCDR_MEMORY_BUDGET_WORDS_V1) {
+        return mcdr::abi::failWith(operation, "Invalid memory budget output");
+    }
+    const auto sample = readMemoryBudget();
+    if (!sample) return mcdr::abi::failWith(operation, sample.error().message);
+    const uint64_t values[] = {
+        sample->physicalAvailable, sample->commitAvailable, sample->local.Budget, sample->local.CurrentUsage,
+        sample->nonLocal.Budget, sample->nonLocal.CurrentUsage, sample->privateBytes, sample->workingSet,
+        sample->terrainDefaultIdle, sample->terrainUploadIdle, sample->gpuUpload, sample->descriptorWrites
+    };
+    static_assert(std::size(values) == MCDR_MEMORY_BUDGET_WORDS_V1);
+    std::ranges::copy(values, words);
+    return 1;
 }
 
 uint64_t MCDR_CALL mcdr_dx12GetQueueHandle(void) { return getQueueHandle(); }

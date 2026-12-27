@@ -394,8 +394,9 @@ int32_t MCDR_CALL mcdr_dx12AsyncBundleSetPipelineState(mcdr_bundle_pool* pool, i
     r->setRootSignature(pl->rootSignature.Get());
     r->setPipelineState(pso);
     r->setPrimitiveTopology(bundlePrimitiveTopology(pl->topology));
-    for (const auto& kv : pl->vertexStrides) {
-        r->setCorrectedStride(kv.first, kv.second);
+    for (UINT slot = 0; slot < pl->vertexStrides.size(); ++slot) {
+        const UINT stride = pl->vertexStrides[slot];
+        if (stride != 0) r->setCorrectedStride(static_cast<int>(slot), stride);
     }
     return 1;
 }

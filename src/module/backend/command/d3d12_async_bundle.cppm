@@ -1,6 +1,7 @@
 module;
 
 #include "_d3d12_module_prelude.h"
+#include "d3d12_frame_calls.h"
 
 export module mcdr.d3d12.async_bundle;
 
@@ -192,7 +193,7 @@ bool BundleRecorder::begin(UINT frameSlot, UINT64 frameValue) {
 
     if (m_heap) {
         ID3D12DescriptorHeap* heaps[] = {m_heap.Get()};
-        m_bundle->SetDescriptorHeaps(1, heaps);
+        frame_calls::setDescriptorHeaps(m_bundle.Get(), 1, heaps);
     }
 
     m_recording = true;
@@ -220,7 +221,7 @@ void BundleRecorder::setRootSignature(ID3D12RootSignature* rootSignature) {
 
 void BundleRecorder::setPipelineState(ID3D12PipelineState* pso) {
     if (!m_recording || !pso || m_pso == pso) return;
-    m_bundle->SetPipelineState(pso);
+    frame_calls::setPipelineState(m_bundle.Get(), pso);
     m_pso = pso;
     ++m_stats.commandsRecorded;
 }
@@ -229,14 +230,14 @@ void BundleRecorder::setCorrectedStride(int slot, UINT stride) { m_correctedStri
 
 void BundleRecorder::setDescriptorTable(UINT slot, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
     if (!m_recording) return;
-    m_bundle->SetGraphicsRootDescriptorTable(slot, handle);
+    frame_calls::setGraphicsRootDescriptorTable(m_bundle.Get(), slot, handle);
     ++m_stats.commandsRecorded;
     ++m_stats.descriptorUpdates;
 }
 
 void BundleRecorder::setRootConstantBufferView(UINT rootIndex, D3D12_GPU_VIRTUAL_ADDRESS address) {
     if (!m_recording) return;
-    m_bundle->SetGraphicsRootConstantBufferView(rootIndex, address);
+    frame_calls::setGraphicsRootConstantBufferView(m_bundle.Get(), rootIndex, address);
     ++m_stats.commandsRecorded;
 }
 
@@ -262,6 +263,7 @@ void BundleRecorder::setPrimitiveTopology(D3D12_PRIMITIVE_TOPOLOGY topology) {
 void BundleRecorder::drawIndexedInstanced(UINT indexCount, UINT instanceCount, UINT startIndexLocation,
                                           INT baseVertexLocation, UINT startInstanceLocation) {
     if (!m_recording || indexCount == 0) return;
+    frame_calls::record(FrameCall::Draws);
     m_bundle->DrawIndexedInstanced(indexCount, instanceCount, startIndexLocation, baseVertexLocation,
                                    startInstanceLocation);
     ++m_stats.drawCalls;
@@ -271,6 +273,7 @@ void BundleRecorder::drawIndexedInstanced(UINT indexCount, UINT instanceCount, U
 void BundleRecorder::drawInstanced(UINT vertexCount, UINT instanceCount, UINT startVertexLocation,
                                    UINT startInstanceLocation) {
     if (!m_recording || vertexCount == 0) return;
+    frame_calls::record(FrameCall::Draws);
     m_bundle->DrawInstanced(vertexCount, instanceCount, startVertexLocation, startInstanceLocation);
     ++m_stats.drawCalls;
     m_stats.vertexCount += vertexCount;
@@ -279,7 +282,7 @@ void BundleRecorder::drawInstanced(UINT vertexCount, UINT instanceCount, UINT st
 bool BundleRecorder::drawIndexedIndirect(ID3D12Resource* commands, UINT64 offset, UINT drawCount) {
     if (!m_recording || !commands || drawCount == 0) return false;
     if (!m_cmdSigIndexed) return false;
-    m_bundle->ExecuteIndirect(m_cmdSigIndexed.Get(), drawCount, commands, offset, nullptr, 0);
+    frame_calls::executeIndirect(m_bundle, m_cmdSigIndexed.Get(), drawCount, commands, offset, nullptr, 0);
     m_stats.drawCalls += drawCount;
     return true;
 }
@@ -287,7 +290,7 @@ bool BundleRecorder::drawIndexedIndirect(ID3D12Resource* commands, UINT64 offset
 bool BundleRecorder::drawIndirect(ID3D12Resource* commands, UINT64 offset, UINT drawCount) {
     if (!m_recording || !commands || drawCount == 0) return false;
     if (!m_cmdSigNonIndexed) return false;
-    m_bundle->ExecuteIndirect(m_cmdSigNonIndexed.Get(), drawCount, commands, offset, nullptr, 0);
+    frame_calls::executeIndirect(m_bundle, m_cmdSigNonIndexed.Get(), drawCount, commands, offset, nullptr, 0);
     m_stats.drawCalls += drawCount;
     return true;
 }

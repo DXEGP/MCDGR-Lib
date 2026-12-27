@@ -21,6 +21,8 @@ namespace {
      static_cast<uint64_t>(sizeof((static_cast<T*>(nullptr))->F))}
 
 static_assert(sizeof(mcdr_buffer_copy_region) == 40);
+static_assert(sizeof(mcdr_indexed_draw_v1) == 40);
+static_assert(sizeof(mcdr_constant_buffer_range_v1) == 24);
 
 const std::vector<mcdr_abi_field>& layoutTable() {
     static const std::vector<mcdr_abi_field> table = {
@@ -216,6 +218,15 @@ const std::vector<mcdr_abi_field>& layoutTable() {
         MCDR_FIELD(mcdr_binding_slot, sampler),
         MCDR_FIELD(mcdr_binding_slot, offset),
         MCDR_FIELD(mcdr_binding_slot, length),
+        MCDR_FIELD(mcdr_indexed_draw_v1, vertexBuffer),
+        MCDR_FIELD(mcdr_indexed_draw_v1, vertexOffset),
+        MCDR_FIELD(mcdr_indexed_draw_v1, vertexBytes),
+        MCDR_FIELD(mcdr_indexed_draw_v1, indexBuffer),
+        MCDR_FIELD(mcdr_indexed_draw_v1, firstIndex),
+        MCDR_FIELD(mcdr_indexed_draw_v1, indexCount),
+        MCDR_FIELD(mcdr_constant_buffer_range_v1, buffer),
+        MCDR_FIELD(mcdr_constant_buffer_range_v1, offset),
+        MCDR_FIELD(mcdr_constant_buffer_range_v1, length),
 
         MCDR_FIELD(mcdr_partition_draw, indexBuffer),
         MCDR_FIELD(mcdr_partition_draw, vertexBuffer),

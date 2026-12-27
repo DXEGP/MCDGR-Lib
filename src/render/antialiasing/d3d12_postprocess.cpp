@@ -391,6 +391,14 @@ mcdr::Result<void> initSharpenPipeline() {
 
 const SharpenPipeline* getSharpenPipeline() { return deviceContext().sharpenPipeline.get(); }
 
+mcdr::Result<void> bindPostprocessRoot(CommandContext* context, ID3D12RootSignature* root) {
+    // A directly indexed root captures the resource and sampler heaps when it is set.
+    if (auto bound = bindOrdinaryDescriptorHeaps(context); !bound) return bound;
+    invalidateGraphicsInputBindings(context, false);
+    context->commandList->SetGraphicsRootSignature(root);
+    return {};
+}
+
 namespace {
 
 struct PostprocessTextureInput {
@@ -400,43 +408,6 @@ struct PostprocessTextureInput {
 };
 
 constexpr UINT kPostprocessMaterialTextureLimit = 64;
-constexpr UINT kPostprocessMaterialRecordsPerPage = 120;
-constexpr UINT kPostprocessMaterialPageBytes = kPostprocessMaterialRecordsPerPage * sizeof(GpuMaterialRecord);
-
-mcdr::Result<std::pair<D3D12_GPU_VIRTUAL_ADDRESS, UINT>> uploadPostprocessMaterial(
-    CommandContext* context, const GpuMaterialRecord& material) {
-    auto& pages = context->graphicsMaterialPages[context->currentListSlot];
-    if (context->nextGraphicsMaterialEntry >= kPostprocessMaterialRecordsPerPage || pages.empty()) {
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC description{};
-        description.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        description.Width = kPostprocessMaterialPageBytes;
-        description.Height = 1;
-        description.DepthOrArraySize = 1;
-        description.MipLevels = 1;
-        description.SampleDesc.Count = 1;
-        description.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        CommandContext::GraphicsMaterialPage page;
-        const HRESULT status = frame_calls::createCommittedResource(
-            deviceContext().device, &heap, D3D12_HEAP_FLAG_NONE, &description,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&page.resource));
-        if (FAILED(status)) return mcdr::err("uploadPostprocessMaterial", formatBackendResult(status));
-        constexpr D3D12_RANGE readRange{};
-        void* mapped = nullptr;
-        const HRESULT mapStatus = page.resource->Map(0, &readRange, &mapped);
-        if (FAILED(mapStatus)) return mcdr::err("uploadPostprocessMaterial", formatBackendResult(mapStatus));
-        page.mapped = static_cast<std::byte*>(mapped);
-        pages.push_back(std::move(page));
-        context->nextGraphicsMaterialEntry = 0;
-    }
-    auto& page = pages.back();
-    const UINT index = context->nextGraphicsMaterialEntry++;
-    std::memcpy(page.mapped + static_cast<size_t>(index) * sizeof(GpuMaterialRecord), &material,
-                sizeof(GpuMaterialRecord));
-    return std::pair{page.resource->GetGPUVirtualAddress(), index};
-}
-
 mcdr::Result<void> bindPostprocessTextures(CommandContext* context, ID3D12GraphicsCommandList* commandList,
                                            std::initializer_list<PostprocessTextureInput> inputs,
                                            UINT materialRootParameter, UINT materialIndexRootParameter) {
@@ -444,9 +415,6 @@ mcdr::Result<void> bindPostprocessTextures(CommandContext* context, ID3D12Graphi
         if (!input.resource)
             return
                 mcdr::err("bindPostprocessTextures", "Postprocess texture is unavailable");
-    }
-    if (auto bound = bindOrdinaryDescriptorHeaps(context); !bound) {
-        return std::unexpected(bound.error());
     }
     auto sampler = persistentPostprocessSampler();
     if (!sampler) return std::unexpected(sampler.error());
@@ -463,7 +431,7 @@ mcdr::Result<void> bindPostprocessTextures(CommandContext* context, ID3D12Graphi
         if (input.owner) retainObjectForRecording(context, input.owner);
         ++index;
     }
-    auto uploaded = uploadPostprocessMaterial(context, material);
+    auto uploaded = uploadGraphicsMaterial(context, material);
     if (!uploaded) return std::unexpected(uploaded.error());
     commandList->SetGraphicsRootConstantBufferView(materialRootParameter, uploaded->first);
     commandList->SetGraphicsRoot32BitConstants(materialIndexRootParameter, 1, &uploaded->second, 0);
@@ -1044,8 +1012,9 @@ int applySmaaToTexture(CommandContext* ctx, Dx12Object* tex) {
                                1.0f};
     const D3D12_RECT srcSc{0, 0, static_cast<LONG>(srcW64), static_cast<LONG>(srcH64)};
 
-    invalidateGraphicsInputBindings(ctx, false);
-    cmd->SetGraphicsRootSignature(deviceContext().smaaRootSig.Get());
+    if (auto r = bindPostprocessRoot(ctx, deviceContext().smaaRootSig.Get()); !r) {
+        return fail("bindPostprocessRoot", r.error().message);
+    }
     cmd->IASetVertexBuffers(0, 1, &bp->vbView);
     cmd->IASetIndexBuffer(&bp->ibView);
     cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -1347,8 +1316,9 @@ int applyTaaToTexture(CommandContext* ctx, Dx12Object* scene, Dx12Object* motion
     transitionTo(ctx, deviceContext().taaHistory[writeIndex].Get(), historyPrev,
                  D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-    invalidateGraphicsInputBindings(ctx, false);
-    cmd->SetGraphicsRootSignature(deviceContext().taaRootSig.Get());
+    if (auto r = bindPostprocessRoot(ctx, deviceContext().taaRootSig.Get()); !r) {
+        return fail("bindPostprocessRoot", r.error().message);
+    }
     cmd->SetPipelineState(deviceContext().taaPso.Get());
     cmd->IASetVertexBuffers(0, 1, &bp->vbView);
     cmd->IASetIndexBuffer(&bp->ibView);

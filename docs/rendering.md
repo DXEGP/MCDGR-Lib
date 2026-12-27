@@ -54,7 +54,7 @@ SDR 最终输出与目标同为 RGBA8_UNORM、尺寸、层数、mip 与采样参
 
 `presentQueueFenceValue` 来自执行 Present 的队列。独立队列的值只保护该交换链的资源，主队列提交值决定普通资源的退休。呈现信号失败时回执标为 `UNKNOWN` 并保留资源。读回、重配、切换帧生成与销毁前排空两条队列。
 
-`DeviceRetirement` 优先处理已满足录制引用和队列 fence 条件的释放批次。CPU 初始化顶点页优先从 96 MiB 通用缓冲池取。缺页时通知释放线程在空闲时预建并映射至多两块 16 MiB 的 CUSTOM 存储。前台取用同尺寸页时接管映射，缺货时直接按原规格创建。地形 raw SRV 上传缓冲入池时保留映射，后台实际释放时解除映射。新句柄总是分配新 generation。创建和释放 COM 资源均在锁外执行。设备关闭时停止补页，等当前任务结束，将预备页和两个缓冲池交给同一线程释放并等待线程退出。
+`DeviceRetirement` 优先处理已满足录制引用和队列 fence 条件的释放批次。通用缓冲池上限 96 MiB，每 60 帧检查一次，按检查轮次回收约 1200 帧未取用的缓冲。原始顶点使用 DEFAULT 页，不预建 CUSTOM 页。地形 raw SRV 上传缓冲入池时保留映射，后台实际释放时解除映射。新句柄总是分配新 generation。创建和释放 COM 资源均在锁外执行。设备关闭时停止补页，等当前任务结束，将两个缓冲池交给同一线程释放并等待线程退出。
 命令列表选择上一次提交 fence 最小的 allocator 槽，等该槽及调用方指定的 fence 完成后重置。
 同一槽对每个录制资源和 PSO 只保留一次引用。已占用槽索引随录制维护，回收直接遍历这些索引。
 
@@ -102,6 +102,7 @@ SDK 历史只经其公开 reset/confidence/disocclusion 接口失效；无局部
 公开 ABI 采用 size/version、固定枚举/单位的 POD 描述和不透明句柄，保持 C linkage；C++ 模块私有类型不跨 ABI。
 扩展记录声明类型/大小和是否必需，未知必需扩展报错；公共场景 schema 不包含 SDK 结构、GPU 地址、descriptor 或 cluster 索引。
 JVM 调用聚合为创建/销毁、增量场景、图配置、帧执行和统计；低层 Blaze3D ABI 继续服务原版渲染抽象。
+光栅命令流在 replay 调用返回前读完，执行到 GPU 的资源继续由命令上下文按 fence 持有。空命令流可以用空指针提交结束模式，native 仍关闭已打开的 Pass 并完成它的资源声明。
 SceneDelta 在接收时取得完整所有权；异步任务不能持有已经关闭的 Java Arena。
 geometry、AS、texture、frame、SDK history 共用实际分配预算，按最后使用 fence 回收；未提交与取消分别处理。
 账本包含 AS scratch、上传、训练缓冲、重载/流送新旧副本和 SDK in-flight 资源；共享资源只计一次，另列每帧上传/构建/训练工作预算。
@@ -142,7 +143,9 @@ ABI/单位/寿命、持久格式、信号语义或支持设备集合改变时，
 升级 NRD 不要求修改 Minecraft 采集，升级 MG 不要求重写材质源数据，替换光谱网络不要求修改 Present。
 
 保留确定性采样、带版本/hash 的场景增量回放、分项光照/历史拒绝输出、关闭缓存的参考积分；不承诺跨 GPU 位级一致。
-光栅计时复用三个录制槽和提交 fence，完成后读取时间戳。通过 WPR 记录 ETW，用 DxgKrnl 事件 184 统计呈现间隔，结合 JFR 和 WinDbg 确认线程与调用位置。避免通过 PIX 或 Nsight 启动附加客户端。
+光栅 GPU 计时复用录制槽和提交 fence。开启 `[debug] profiling` 与 `frameCallCounters` 后，通过 `DXEGP.D3D12.FrameWork` 采集 ETW。保留 QPC 时钟并启用关键字 `0x2`。按 PID、`QueueId`、`QueueFence` 配对 `GpuDirectSubmit` 和 `GpuDirectTiming`，用 `GpuDirectPresent` 关联实际 DXGI 调用，`GpuDirectDependency` 记录队列依赖。若缺失时间戳、校准对或结束 fence，保留缺测状态。按 GPU tick 和同队列频率计算时间跨度，跨队列比较前检查校准误差。跨度含调度和同步空档，单独统计可确认的引擎执行与等待。
+
+主渲染与混合呈现均用 DIRECT 队列。混合呈现为每个交换链图像保留独立的计时复制列表，仅在采集时使用，等原有呈现 fence 完成后读取时间戳。普通列表保留无查询路径。`DisplayCopyBytes` 和 `HybridCopyBytes` 分别计显示目标复制和混合呈现的第二次复制，按像素与格式记录逻辑字节。对照显示间隔用 PresentMon 或 DxgKrnl 事件结合前台状态，禁止用调用次数代替显示帧数。
 
 正常完成的无超分帧仅失效超分历史。帧生成保留上次成功呈现的相机，取消或失败时一并失效。只有 SDK 接受当帧历史且 Present 成功时才计入额外输出帧。XeSS-FG 使用 HUDLess 与 UI 纹理，在标记资源后设置 Present ID。
 

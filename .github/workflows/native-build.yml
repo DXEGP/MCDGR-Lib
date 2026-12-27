@@ -1,0 +1,93 @@
+name: Build MCDR
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Full commit SHA from DXEGP/MCDGR-Lib
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    steps:
+      - name: Check requested revision
+        id: revision
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          result-encoding: string
+          script: |
+            const revision = ${{ toJSON(inputs.revision) }};
+            if (revision.length !== 40 || !/^[0-9a-f]+$/.test(revision)) {
+              throw new Error('A full MCDGR-Lib commit SHA is required');
+            }
+            return revision;
+
+      - name: Checkout MCDGR-Lib and SDKs
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: DXEGP/MCDGR-Lib
+          ref: ${{ steps.revision.outputs.result }}
+          path: source
+          submodules: recursive
+          persist-credentials: false
+          lfs: true
+
+      - name: Checkout packaging tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: ci-tools
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Locate MSBuild
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce
+        with:
+          msbuild-architecture: x64
+
+      - name: Restore vcpkg binary cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ~/AppData/Local/vcpkg/archives
+          key: mcdr-vcpkg-windows-v145-x64-${{ hashFiles('source/vcpkg*.json', 'source/vcpkg-overlay-ports/**') }}
+          restore-keys: mcdr-vcpkg-windows-v145-x64-
+
+      - name: Install vcpkg dependencies
+        working-directory: source
+        run: |
+          $installer = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio/Installer'
+          $vcpkg = & (Join-Path $installer 'vswhere.exe') -latest -products '*' -find 'VC/vcpkg/vcpkg.exe'
+          if (!$vcpkg) { throw 'Cannot locate Visual Studio vcpkg' }
+          & $vcpkg integrate install
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot enable vcpkg MSBuild integration' }
+          & $vcpkg install --triplet x64-windows --x-install-root=vcpkg_installed/x64-windows
+
+      - name: Build Release x64
+        working-directory: source
+        run: msbuild MCDR.vcxproj /m /p:Configuration=Release /p:Platform=x64 /p:VcpkgManifestInstall=false
+
+      - name: Verify ABI and stage distribution files
+        run: |
+          .\ci-tools\scripts\stage-native.ps1 -SourceRoot source -Revision '${{ steps.revision.outputs.result }}' -Destination mcdr-native
+
+      - name: Upload native package
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: mcdr-native
+          path: mcdr-native
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload debug symbols
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: mcdr-symbols
+          path: source/target/x64_Release/MCDR.pdb
+          if-no-files-found: error

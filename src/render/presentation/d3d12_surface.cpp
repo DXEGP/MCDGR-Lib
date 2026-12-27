@@ -9,6 +9,7 @@ module;
 #include <algorithm>
 #include <cwctype>
 #include <tlhelp32.h>
+#include <utility>
 
 module mcdr.d3d12.device;
 
@@ -16,12 +17,27 @@ import mcdr.error;
 
 namespace d3d12_mc {
 
+namespace {
+uint64_t presentationBytes(const D3D12_RESOURCE_DESC& desc) noexcept {
+    // Swap chains are single-sampled, one mip and one slice. Count logical payload, not bus traffic.
+    switch (desc.Format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return desc.Width * desc.Height * 4;
+        case DXGI_FORMAT_R16G16B16A16_FLOAT: return desc.Width * desc.Height * 8;
+        default: return 0;
+    }
+}
+}
+
 struct HybridPresentation {
     struct Image {
         ComPtr<ID3D12Resource> destination;
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> copy;
+        ComPtr<ID3D12GraphicsCommandList> timedCopy;
+        GpuQueueCalibration calibration;
+        uint64_t bytes = 0;
         UINT64 retired = 0;
+        bool timed = false;
     };
 
     ComPtr<ID3D12CommandQueue> queue;
@@ -29,6 +45,9 @@ struct HybridPresentation {
     HANDLE frameReady = nullptr;
     std::array<Image, kSurfaceBufferCount> images;
     UINT64 lastPresent = 0;
+    uint64_t queueTraceId = 0;
+    uint64_t timestampHz = 0;
+    GpuListTiming timestamps;
 
     HybridPresentation() = default;
     HybridPresentation(const HybridPresentation&) = delete;
@@ -44,8 +63,13 @@ struct HybridPresentation {
         desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         if (auto made = mcdr::checkHr(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)),
                                       "Create presentation queue"); !made) return made;
-        return mcdr::checkHr(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)),
-                             "Create presentation fence");
+        auto created = mcdr::checkHr(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)),
+                                     "Create presentation fence");
+        if (created) {
+            queueTraceId = allocateGpuQueueTraceId();
+            if (FAILED(queue->GetTimestampFrequency(&timestampHz))) timestampHz = 0;
+        }
+        return created;
     }
 
     mcdr::Result<void> bindLatency(IDXGISwapChain1* chain) {
@@ -62,6 +86,7 @@ struct HybridPresentation {
     static mcdr::Result<void> recordCopy(ID3D12Device* device, Image& image, ComPtr<ID3D12Resource>& target) {
         image.destination = std::move(target);
         auto desc = image.destination->GetDesc();
+        image.bytes = presentationBytes(desc);
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         D3D12_HEAP_PROPERTIES heap{};
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -76,28 +101,81 @@ struct HybridPresentation {
                 image.allocator.Get(), nullptr, IID_PPV_ARGS(&image.copy)),
                 "Create presentation list"); !status) return status;
 
-        D3D12_RESOURCE_BARRIER barriers[2]{};
-        barriers[0].Transition = {target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        barriers[1].Transition = {image.destination.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                  D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
-        frame_calls::resourceBarrier(image.copy, 2, barriers);
-        image.copy->CopyResource(image.destination.Get(), target.Get());
-        for (auto& barrier : barriers)
-            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        frame_calls::resourceBarrier(image.copy, 2, barriers);
+        encodeCopy(image.copy.Get(), image.destination.Get(), target.Get());
         return mcdr::checkHr(image.copy->Close(), "Close presentation list");
     }
 
-    mcdr::Result<void> submitCopy(UINT index, UINT64 submitted) {
+    static void encodeCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* destination, ID3D12Resource* source) {
+        D3D12_RESOURCE_BARRIER barriers[2]{};
+        barriers[0].Transition = {source, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        barriers[1].Transition = {destination, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST};
+        frame_calls::resourceBarrier(list, 2, barriers);
+        list->CopyResource(destination, source);
+        for (auto& barrier : barriers)
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        frame_calls::resourceBarrier(list, 2, barriers);
+    }
+
+    // Reuse the regular image and allocator. Only a traced presentation records timestamp queries.
+    bool prepareTimedCopy(UINT index, ID3D12Resource* source) {
+        auto& image = images[index];
+        if (!timestampHz || !queueTraceId || !ensureGpuTimingQueries(timestamps)) return false;
+        if (image.timedCopy) return true;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        const auto device = deviceContext().device.Get();
+        if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, image.allocator.Get(),
+                                             nullptr, IID_PPV_ARGS(&list)))) {
+            timestamps.unavailable = true;
+            dbgLogDebug("GPU timing: presentation list unavailable");
+            return false;
+        }
+        const auto first = 2u * index;
+        list->EndQuery(timestamps.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first);
+        encodeCopy(list.Get(), image.destination.Get(), source);
+        list->EndQuery(timestamps.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first + 1);
+        list->ResolveQueryData(timestamps.heap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, 2,
+                               timestamps.readback.Get(), first * sizeof(uint64_t));
+        if (FAILED(list->Close())) {
+            timestamps.unavailable = true;
+            dbgLogDebug("GPU timing: presentation list close failed");
+            return false;
+        }
+        image.timedCopy = std::move(list);
+        return true;
+    }
+
+    // Both image reacquisition and swap-chain teardown already wait for this image's presentation fence.
+    void publishCopyTiming(UINT index) {
+        auto& image = images[index];
+        if (!std::exchange(image.timed, false) || !image.retired || !gpuQueueTraceEnabled()) return;
+        const auto* ticks = timestamps.mapped + 2u * index;
+        GpuDirectMarkers markers{};
+        markers.front() = ticks[0];
+        markers.back() = ticks[1];
+        traceGpuDirectTiming(queueTraceId, image.retired, timestampHz, 0x81, markers, 0, calibrateGpuQueue(queue.Get()));
+    }
+
+    mcdr::Result<void> submitCopy(UINT index, UINT64 submitted, ID3D12Resource* source) {
         if (!submitted || (std::max)(lastPresent, submitted) >= UINT64_MAX - 1)
             return mcdr::err("submitCopy", "Invalid presentation fence");
         // Only an actual Present returns a latency permit. Cancelled frames must not consume one.
-        if (WaitForSingleObject(frameReady, 2000) != WAIT_OBJECT_0)
+        frame_calls::Duration throttle(FrameCall::HybridThrottleNanos);
+        const auto ready = WaitForSingleObject(frameReady, 2000);
+        throttle.finish();
+        if (ready != WAIT_OBJECT_0)
             return mcdr::err("submitCopy", "DXGI frame latency wait failed");
+        frame_calls::record(FrameCall::HybridQueueWaits);
         if (auto waited = mcdr::checkHr(queue->Wait(deviceContext().queueFence.Get(), submitted),
                                          "Wait for rendered image"); !waited) return waited;
-        ID3D12CommandList* lists[]{images[index].copy.Get()};
+        auto& image = images[index];
+        const bool trace = gpuListTimingTraceEnabled();
+        if (trace) traceGpuDirectDependency(queueTraceId, deviceContext().queueTraceId, submitted);
+        image.timed = trace && prepareTimedCopy(index, source);
+        image.calibration = image.timed ? calibrateGpuQueue(queue.Get()) : GpuQueueCalibration{};
+        frame_calls::record(FrameCall::HybridCopyBytes, image.bytes);
+        ID3D12CommandList* lists[]{image.timed ? image.timedCopy.Get() : image.copy.Get()};
         frame_calls::executeCommandLists(queue, 1, lists);
         return {};
     }
@@ -107,12 +185,18 @@ struct HybridPresentation {
         if (auto signalled = mcdr::checkHr(queue->Signal(fence.Get(), next), "Signal presentation fence");
             !signalled) {
             lastPresent = UINT64_MAX;
+            images[index].timed = false;
             result.retirementState = MCDR_PRESENT_RETIREMENT_UNKNOWN;
             dbgLogError("%s", signalled.error().message.c_str());
             return;
         }
         lastPresent = next;
-        images[index].retired = next;
+        auto& image = images[index];
+        image.retired = next;
+        if (gpuListTimingTraceEnabled()) {
+            traceGpuDirectSubmit({queueTraceId, next, 0, index, GpuDirectSubmitStatus::Signalled,
+                GpuDirectSubmitKind::PresentationCopy, true, image.timed}, image.calibration);
+        }
         result.presentQueueFenceValue = next;
         result.retirementState = MCDR_PRESENT_RETIREMENT_SIGNALLED;
     }
@@ -127,7 +211,11 @@ mcdr::Result<void> waitForPresentationIdle(Dx12Surface* s) {
     std::lock_guard lock(s->presentMutex);
     if (s->hybrid->lastPresent == UINT64_MAX)
         return mcdr::err("waitForPresentationIdle", "Presentation retirement unknown");
-    return waitForQueueFenceValue(s->hybrid->fence.Get(), s->hybrid->lastPresent, 5'000'000'000ULL);
+    auto idle = waitForQueueFenceValue(s->hybrid->fence.Get(), s->hybrid->lastPresent, 5'000'000'000ULL);
+    if (idle) {
+        for (UINT index = 0; index < kSurfaceBufferCount; ++index) s->hybrid->publishCopyTiming(index);
+    }
+    return idle;
 }
 
 namespace {
@@ -1200,6 +1288,7 @@ mcdr::Result<void> prepareDisplayPresentChain(Dx12Surface* s, void* recording) {
 }
 
 mcdr::Result<void> acquireSurface(Dx12Surface* s) {
+    const frame_calls::Duration timing(FrameCall::AcquireNanos);
     {
         static double sP98LastAcquireMs = 0.0;
         const double p98now = nowMs();
@@ -1242,11 +1331,15 @@ mcdr::Result<void> acquireSurface(Dx12Surface* s) {
     if (s->hybrid) {
         // The target and its pre-recorded direct list retire together.
         const auto& present = *s->hybrid;
-        if (auto waited = waitForQueueFenceValue(present.fence.Get(), present.images[rawIdx].retired,
-                                                 5'000'000'000ULL); !waited) {
+        frame_calls::Duration fenceTiming(FrameCall::AcquireHybridFenceNanos);
+        auto waited = waitForQueueFenceValue(present.fence.Get(), present.images[rawIdx].retired,
+                                             5'000'000'000ULL);
+        fenceTiming.finish();
+        if (!waited) {
             s->currentImageIndex = -1;
             return waited;
         }
+        s->hybrid->publishCopyTiming(rawIdx);
         s->surfaceFences[rawIdx] = 0;
     } else {
         const UINT64 needed = s->surfaceFences[rawIdx];
@@ -1260,7 +1353,9 @@ mcdr::Result<void> acquireSurface(Dx12Surface* s) {
             if (cv < needed && fgChainOwnerFast() != MCDR_FG_CHAIN_APP_NATIVE) {
                 dbgLogDebug("acquireSurface: wait fence idx=%d needed=%llu cv=%llu", s->currentImageIndex,
                        static_cast<unsigned long long>(needed), static_cast<unsigned long long>(cv));
+                frame_calls::Duration fenceTiming(FrameCall::AcquireSameAdapterFenceNanos);
                 auto fenceRes = waitForQueueFenceValue(needed, 5000000000ULL);
+                fenceTiming.finish();
                 if (!fenceRes) {
                     return mcdr::err("acquireSurface",
                                      "acquireSurface: " + fenceRes.error().message);
@@ -1342,6 +1437,7 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
     if (directCopy) {
         transitionTextureTo(ctx, srcTex, D3D12_RESOURCE_STATE_COPY_SOURCE);
         transitionTo(ctx, dst, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        frame_calls::record(FrameCall::DisplayCopyBytes, presentationBytes(bbDesc));
         cmd->CopyResource(dst, srcTex->resource.Get());
         transitionTo(ctx, dst, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
     } else {
@@ -1350,7 +1446,6 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
         cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
         D3D12_VIEWPORT blitVp{0.0f, 0.0f, static_cast<FLOAT>(bbDesc.Width),
                               static_cast<FLOAT>(bbDesc.Height), 0.0f, 1.0f};
-        invalidateGraphicsInputBindings(ctx, false);
         cmd->RSSetViewports(1, &blitVp);
         D3D12_RECT blitSc{0, 0, static_cast<LONG>(bbDesc.Width), static_cast<LONG>(bbDesc.Height)};
         cmd->RSSetScissorRects(1, &blitSc);
@@ -1365,10 +1460,10 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
             return mcdr::err("blitSurface", "blitSurface: blit pipeline unavailable after init");
         }
         {
-            cmd->SetGraphicsRootSignature(bp->rootSig.Get());
+            if (auto bound = bindPostprocessRoot(ctx, bp->rootSig.Get()); !bound) return bound;
             const bool hdr = s->hdrActive;
             ID3D12PipelineState* presentPso = (hdr && bp->psoHdr) ? bp->psoHdr.Get() : bp->pso.Get();
-            cmd->SetPipelineState(presentPso);
+            frame_calls::setPipelineState(cmd, presentPso);
             const float hdrParams[4] = {hdr ? s->hdrSdrWhiteScale : 1.0f, hdr ? 1.0f : 0.0f, 0.0f, 0.0f};
             cmd->SetGraphicsRoot32BitConstants(2, 4, hdrParams, 0);
             dbgLogDebug("blitSurface: set blit rootSig=%p pso=%p hdr=%d scale=%.3f",
@@ -1387,6 +1482,7 @@ mcdr::Result<void> blitSurface(CommandContext* ctx, Dx12Surface* s, Dx12Object* 
             cmd->IASetIndexBuffer(&bp->ibView);
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             dbgLogDebug("blitSurface: drawIndexed inst=1 firstIdx=0 firstVert=0");
+            frame_calls::record(FrameCall::Draws);
             cmd->DrawIndexedInstanced(6, 1, 0, 0, 0);
             dbgLogDebug("blitSurface: drawIndexed done");
         }
@@ -1433,7 +1529,6 @@ mcdr::Result<void> blitTextureToTexture(CommandContext* ctx, Dx12Object* src, Dx
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE dstRtv = rtv.value();
-    invalidateGraphicsInputBindings(ctx, false);
     cmd->OMSetRenderTargets(1, &dstRtv, FALSE, nullptr);
     D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<FLOAT>(dstDesc.Width), static_cast<FLOAT>(dstDesc.Height), 0.0f, 1.0f};
     cmd->RSSetViewports(1, &vp);
@@ -1441,7 +1536,7 @@ mcdr::Result<void> blitTextureToTexture(CommandContext* ctx, Dx12Object* src, Dx
     cmd->RSSetScissorRects(1, &sc);
     transitionTextureTo(ctx, dst, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-    cmd->SetGraphicsRootSignature(bp->rootSig.Get());
+    if (auto bound = bindPostprocessRoot(ctx, bp->rootSig.Get()); !bound) return bound;
     cmd->SetPipelineState(bp->pso.Get());
     const float sdrHdrParams[4] = {1.0f, 0.0f, 0.0f, 0.0f};
     cmd->SetGraphicsRoot32BitConstants(2, 4, sdrHdrParams, 0);
@@ -1494,7 +1589,6 @@ mcdr::Result<void> sharpenTextureToTexture(CommandContext* ctx, Dx12Object* src,
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE dstRtv = rtv.value();
-    invalidateGraphicsInputBindings(ctx, false);
     cmd->OMSetRenderTargets(1, &dstRtv, FALSE, nullptr);
     D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<FLOAT>(dstDesc.Width), static_cast<FLOAT>(dstDesc.Height),
                       0.0f, 1.0f};
@@ -1503,7 +1597,7 @@ mcdr::Result<void> sharpenTextureToTexture(CommandContext* ctx, Dx12Object* src,
     cmd->RSSetScissorRects(1, &sc);
     transitionTextureTo(ctx, dst, D3D12_RESOURCE_STATE_RENDER_TARGET);
 
-    cmd->SetGraphicsRootSignature(sp->rootSig.Get());
+    if (auto bound = bindPostprocessRoot(ctx, sp->rootSig.Get()); !bound) return bound;
     cmd->SetPipelineState(sp->pso.Get());
     auto bind = blitBindSourceTexture(ctx, src, cmd);
     if (!bind) {
@@ -1577,7 +1671,7 @@ SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket) {
     const UINT index = static_cast<UINT>(s->currentImageIndex);
     const UINT64 submitted = s->surfaceFences[index];
     if (s->hybrid) {
-        if (auto copied = s->hybrid->submitCopy(index, submitted); !copied) {
+        if (auto copied = s->hybrid->submitCopy(index, submitted, s->backBuffers[index].Get()); !copied) {
             dbgLogError("%s", copied.error().message.c_str());
             s->suboptimal = true;
             result.outcome = MCDR_PRESENT_FAILED;
@@ -1585,7 +1679,9 @@ SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket) {
         }
     }
     mcdr_reflex_before_present();
+    frame_calls::Duration presentTiming(s->hybrid ? FrameCall::HybridPresentNanos : FrameCall::PresentNanos);
     HRESULT hr = s->swapChain->Present(syncInterval, flags);
+    presentTiming.finish();
     if (s->hybrid) s->hybrid->signalPresent(index, submitted, result);
     result.dxgiStatus = static_cast<int32_t>(hr);
     result.flags = MCDR_PRESENT_DXGI_STATUS_VALID;
@@ -1593,6 +1689,11 @@ SurfacePresentResult presentSurface(Dx12Surface* s, FgPresentTicket ticket) {
         hr == DXGI_STATUS_OCCLUDED ? MCDR_PRESENT_OCCLUDED :
         hr == DXGI_STATUS_MODE_CHANGED ? MCDR_PRESENT_MODE_CHANGED :
         FAILED(hr) ? MCDR_PRESENT_FAILED : MCDR_PRESENT_UNKNOWN;
+    if (submitted && gpuListTimingTraceEnabled()) {
+        const auto queueId = deviceContext().queueTraceId;
+        traceGpuDirectPresent(queueId, submitted, s->hybrid ? s->hybrid->queueTraceId : queueId,
+            s->hybrid ? result.presentQueueFenceValue : submitted, result.outcome, result.dxgiStatus);
+    }
     if (s->host != nullptr && SUCCEEDED(hr) && !s->hostRevealed) {
         s->hostRevealed = true;
         mcdr_host_reveal(static_cast<MCDR_WindowHost*>(s->host));
@@ -1712,7 +1813,7 @@ mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s) {
                    & ~static_cast<UINT64>(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
     UINT64 total = pitch * h;
 
-    static ComPtr<ID3D12Resource> staging;
+    auto& [staging, alloc, cl] = ctx.surfaceReadback;
     if (!staging || staging->GetDesc().Width < total) {
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -1736,8 +1837,6 @@ mcdr::Result<void> readbackSurfacePixels(Dx12Surface* s) {
         }
     }
 
-    static ComPtr<ID3D12CommandAllocator> alloc;
-    static ComPtr<ID3D12GraphicsCommandList> cl;
     if (!alloc) {
         if (FAILED(
                 ctx.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)))) {

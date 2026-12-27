@@ -3,8 +3,11 @@ module;
 #include "_d3d12_module_prelude.h"
 #include <bcrypt.h>
 #include <algorithm>
+#include <limits>
 #include <charconv>
 #include <memory>
+#include <mutex>
+#include <nlohmann/json.hpp>
 #include <optional>
 #if __has_include(<dxcapi.h>)
 #include <dxcapi.h>
@@ -67,6 +70,25 @@ std::wstring moduleDirectory() {
     return slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
 }
 
+using DxcBinaryDigest = std::array<uint8_t, 32>;
+using DxcFingerprint = std::array<DxcBinaryDigest, 2>;
+
+bool readDxcBinaryDigest(HANDLE file, DxcBinaryDigest& digest) {
+    LARGE_INTEGER size{};
+    if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &size) ||
+        size.QuadPart <= 0 || size.QuadPart > static_cast<LONGLONG>((std::numeric_limits<ULONG>::max)())) return false;
+    const std::unique_ptr<void, decltype(&CloseHandle)> mapping(
+        CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr), CloseHandle);
+    if (!mapping) return false;
+    const std::unique_ptr<const void, decltype(&UnmapViewOfFile)> contents(
+        MapViewOfFile(mapping.get(), FILE_MAP_READ, 0, 0, 0), UnmapViewOfFile);
+    if (!contents) return false;
+
+    return BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0,
+                      static_cast<PUCHAR>(const_cast<void*>(contents.get())), static_cast<ULONG>(size.QuadPart),
+                      digest.data(), static_cast<ULONG>(digest.size())) == 0;
+}
+
 struct DxcRuntime {
     DxcRuntime() = default;
     DxcRuntime(const DxcRuntime&) = delete;
@@ -82,12 +104,13 @@ struct DxcRuntime {
     HMODULE validatorModule = nullptr;
     HMODULE compilerModule = nullptr;
     PFN_DxcCreateInstance createInstance = nullptr;
+    mutable std::mutex interfacesMutex;
     ComPtr<IDxcUtils> utils;
     ComPtr<IDxcCompiler3> compiler;
     std::wstring directory;
     std::string path;
     std::string note;
-    std::string versionTag;
+    std::optional<DxcFingerprint> fingerprint;
 };
 
 const DxcRuntime& dxcRuntime() {
@@ -101,6 +124,15 @@ const DxcRuntime& dxcRuntime() {
         const std::wstring compilerPath = result->directory + L"\\dxcompiler.dll";
         const std::wstring validatorPath = result->directory + L"\\dxil.dll";
         result->path = backendWideToUtf8(compilerPath);
+        // Hold both files through LoadLibrary so extraction cannot replace the bytes being fingerprinted.
+        const auto openBinary = [](const std::wstring& path) {
+            const auto file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            return std::unique_ptr<void, decltype(&CloseHandle)>(
+                file == INVALID_HANDLE_VALUE ? nullptr : file, CloseHandle);
+        };
+        const auto compilerFile = openBinary(compilerPath);
+        const auto validatorFile = openBinary(validatorPath);
         constexpr DWORD loadFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
         result->validatorModule = LoadLibraryExW(validatorPath.c_str(), nullptr, loadFlags);
         if (!result->validatorModule) {
@@ -125,16 +157,10 @@ const DxcRuntime& dxcRuntime() {
             result->note = "DXC compiler interfaces unavailable";
             return result;
         }
-        for (const auto& path : {compilerPath, validatorPath}) {
-            WIN32_FILE_ATTRIBUTE_DATA attributes{};
-            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attributes)) {
-                result->versionTag.clear();
-                break;
-            }
-            result->versionTag += std::to_string(attributes.nFileSizeHigh) + ":" +
-                std::to_string(attributes.nFileSizeLow) + ":" +
-                std::to_string(attributes.ftLastWriteTime.dwHighDateTime) + ":" +
-                std::to_string(attributes.ftLastWriteTime.dwLowDateTime) + ":";
+        DxcFingerprint fingerprint{};
+        if (compilerFile && validatorFile && readDxcBinaryDigest(compilerFile.get(), fingerprint[0]) &&
+            readDxcBinaryDigest(validatorFile.get(), fingerprint[1])) {
+            result->fingerprint = fingerprint;
         }
         result->note = "Bundled DXC compiler interfaces available";
         return result;
@@ -314,6 +340,12 @@ bool dxilCacheLoad(const std::wstring& path, std::vector<uint8_t>& out, std::str
     return true;
 }
 
+bool loadDxilCacheEntry(const std::wstring& dir, const std::wstring& key, std::vector<uint8_t>& out) {
+    const auto hash = readDxilReference(dir + L"\\" + key + L".ref", true);
+    return hash && !hash->empty() &&
+        dxilCacheLoad(dir + L"\\" + std::wstring(hash->begin(), hash->end()) + L".dxil", out, *hash);
+}
+
 bool publishCacheFile(const std::wstring& target, const void* bytes, DWORD size) {
     static std::atomic<uint64_t> serial{0};
     const std::wstring temporary = target + L"." + std::to_wstring(GetCurrentProcessId()) +
@@ -478,13 +510,13 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
                                       ? std::string()
                                       : (entry.empty() ? std::string("main") : entry);
     const char* cacheEnv = std::getenv("MCDR_DXIL_CACHE");
-    const bool cacheEnabled = !runtime.versionTag.empty() && !(cacheEnv != nullptr && cacheEnv[0] == '0');
+    const bool cacheEnabled = runtime.fingerprint.has_value() && !(cacheEnv != nullptr && cacheEnv[0] == '0');
     const std::wstring cacheDir = cacheEnabled ? dxilCacheDirectory(runtime.directory) : std::wstring();
     std::wstring cacheKey;
     if (cacheEnabled) {
-        constexpr char contract[] = "mcdr-dxc-cache-v3";
+        constexpr char contract[] = "mcdr-dxc-cache-v4";
         uint64_t key = fnv1a64(contract, sizeof(contract));
-        key = fnv1a64(runtime.versionTag.data(), runtime.versionTag.size(), key);
+        for (const auto& digest : *runtime.fingerprint) key = fnv1a64(digest.data(), digest.size(), key);
         const uint64_t profileLength = profile.size();
         key = fnv1a64(&profileLength, sizeof(profileLength), key);
         key = fnv1a64(profile.data(), profile.size(), key);
@@ -493,31 +525,155 @@ mcdr::Result<void> compileHlslToDxil(const std::string& source, const std::strin
         key = fnv1a64(entryName.data(), entryName.size(), key);
         key = fnv1a64(source.data(), source.size(), key);
         cacheKey = std::to_wstring(key);
-        const auto hash = readDxilReference(cacheDir + L"\\" + cacheKey + L".ref", true);
-        if (hash && !hash->empty() &&
-            dxilCacheLoad(cacheDir + L"\\" + std::wstring(hash->begin(), hash->end()) + L".dxil", outDxil, *hash)) {
-            scheduleDxilCleanup(cacheDir);
-            return {};
-        }
-        if (dxilCacheLoad(cacheDir + L"\\" + cacheKey + L".dxil", outDxil)) {
-            dxilCacheStore(cacheDir, cacheKey, outDxil);
+        if (loadDxilCacheEntry(cacheDir, cacheKey, outDxil)) {
             scheduleDxilCleanup(cacheDir);
             return {};
         }
     }
-    const double p98CompileT0 = nowMs();
     {
+        const std::lock_guard lock(runtime.interfacesMutex);
+        // A competing caller may have published this entry while we waited for DXC.
+        if (cacheEnabled && loadDxilCacheEntry(cacheDir, cacheKey, outDxil)) {
+            scheduleDxilCleanup(cacheDir);
+            return {};
+        }
+        const double compileStart = nowMs();
         auto compiled = compileWithDxc(runtime.utils.Get(), runtime.compiler.Get(), source.data(),
                                        source.size(), entryName, profile, outDxil);
         if (!compiled) return std::unexpected<mcdr::Error>(std::move(compiled.error()));
+        dbgLogInfo("dxil: %s %s (%.0f ms)", profile.c_str(), entryName.empty() ? "-" : entryName.c_str(),
+                   nowMs() - compileStart);
+        if (cacheEnabled) dxilCacheStore(cacheDir, cacheKey, outDxil);
     }
-    dbgLogInfo("dxil: %s %s (%.0f ms)", profile.c_str(), entryName.empty() ? "-" : entryName.c_str(),
-               nowMs() - p98CompileT0);
-    if (cacheEnabled) {
-        dxilCacheStore(cacheDir, cacheKey, outDxil);
-        scheduleDxilCleanup(cacheDir);
-    }
+    if (cacheEnabled) scheduleDxilCleanup(cacheDir);
     return {};
+#endif
+}
+
+mcdr::Result<std::string> reflectShaderDxil(const void* dxil, int32_t dxilSize) {
+    constexpr auto operation = "reflectShaderDxil";
+#if !MCDR_HAVE_DXCAPI
+    (void)dxil;
+    (void)dxilSize;
+    return mcdr::err(operation, "DXC headers unavailable");
+#else
+    const auto& runtime = dxcRuntime();
+    if (!runtime.utils || !runtime.createInstance) return mcdr::err(operation, runtime.note);
+    const std::lock_guard lock(runtime.interfacesMutex);
+
+    ComPtr<IDxcBlobEncoding> blob;
+    auto hr = runtime.utils->CreateBlobFromPinned(dxil, static_cast<UINT32>(dxilSize), DXC_CP_ACP, &blob);
+    if (FAILED(hr)) return mcdr::err(operation, "DXIL blob creation failed (" + hexHr(hr) + ")");
+
+    ComPtr<IDxcValidator> validator;
+    hr = runtime.createInstance(CLSID_DxcValidator, IID_PPV_ARGS(&validator));
+    if (FAILED(hr) || !validator) {
+        return mcdr::err(operation, "DXIL validator unavailable (" + hexHr(hr) + ")");
+    }
+    ComPtr<IDxcOperationResult> validation;
+    hr = validator->Validate(blob.Get(), DxcValidatorFlags_Default, &validation);
+    if (FAILED(hr) || !validation) return mcdr::err(operation, "DXIL validation failed (" + hexHr(hr) + ")");
+    HRESULT status = E_FAIL;
+    hr = validation->GetStatus(&status);
+    if (FAILED(hr) || FAILED(status)) {
+        ComPtr<IDxcBlobEncoding> errors;
+        if (SUCCEEDED(validation->GetErrorBuffer(&errors)) && errors && errors->GetBufferSize() > 0) {
+            const auto* message = static_cast<const char*>(errors->GetBufferPointer());
+            const std::string_view detail(message, errors->GetBufferSize());
+            return mcdr::err(operation, std::string(detail.substr(0, detail.find('\0'))));
+        }
+        return mcdr::err(operation, "Invalid DXIL (" + hexHr(FAILED(hr) ? hr : status) + ")");
+    }
+
+    const DxcBuffer container{dxil, static_cast<size_t>(dxilSize), DXC_CP_ACP};
+    void* part = nullptr;
+    UINT32 partSize = 0;
+    if (SUCCEEDED(runtime.utils->GetDxilContainerPart(&container, DXC_PART_ROOT_SIGNATURE, &part, &partSize))) {
+        return mcdr::err(operation, "Embedded root signatures are not supported");
+    }
+    if (FAILED(runtime.utils->GetDxilContainerPart(&container, DXC_PART_DXIL, &part, &partSize))) {
+        return mcdr::err(operation, "DXIL container has no program");
+    }
+    ComPtr<ID3D12ShaderReflection> reflection;
+    hr = runtime.utils->CreateReflection(&container, IID_PPV_ARGS(&reflection));
+    if (FAILED(hr) || !reflection) {
+        return mcdr::err(operation, "DXIL reflection unavailable (" + hexHr(hr) + ")");
+    }
+    D3D12_SHADER_DESC shader{};
+    hr = reflection->GetDesc(&shader);
+    if (FAILED(hr)) return mcdr::err(operation, "DXIL program metadata unavailable (" + hexHr(hr) + ")");
+
+    using Json = nlohmann::json;
+    Json result{
+        {"schema", 1},
+        {"stage", D3D12_SHVER_GET_TYPE(shader.Version)},
+        {"shaderModel", D3D12_SHVER_GET_MAJOR(shader.Version) * 10 + D3D12_SHVER_GET_MINOR(shader.Version)},
+        {"instructionCount", shader.InstructionCount},
+        {"textureInstructions", shader.TextureNormalInstructions + shader.TextureLoadInstructions +
+                                shader.TextureCompInstructions + shader.TextureBiasInstructions +
+                                shader.TextureGradientInstructions},
+        {"inputs", Json::array()},
+        {"outputs", Json::array()},
+        {"resources", Json::array()},
+        {"constantBuffers", Json::array()},
+    };
+    const auto signature = [&](UINT count, auto getParameter, Json& parameters) -> HRESULT {
+        for (UINT index = 0; index < count; ++index) {
+            D3D12_SIGNATURE_PARAMETER_DESC parameter{};
+            const auto outcome = (reflection.Get()->*getParameter)(index, &parameter);
+            if (FAILED(outcome)) return outcome;
+            if (!parameter.SemanticName) return E_FAIL;
+            parameters.push_back(Json{
+                {"semantic", parameter.SemanticName}, {"index", parameter.SemanticIndex},
+                {"register", parameter.Register == UINT_MAX ? -1 : static_cast<int>(parameter.Register)},
+                {"systemValue", parameter.SystemValueType}, {"componentType", parameter.ComponentType},
+                {"mask", parameter.Mask}, {"readWriteMask", parameter.ReadWriteMask},
+            });
+        }
+        return S_OK;
+    };
+    if (FAILED(signature(shader.InputParameters, &ID3D12ShaderReflection::GetInputParameterDesc, result["inputs"])) ||
+        FAILED(signature(shader.OutputParameters, &ID3D12ShaderReflection::GetOutputParameterDesc, result["outputs"]))) {
+        return mcdr::err(operation, "DXIL signature reflection failed");
+    }
+    for (UINT index = 0; index < shader.BoundResources; ++index) {
+        D3D12_SHADER_INPUT_BIND_DESC resource{};
+        if (FAILED(reflection->GetResourceBindingDesc(index, &resource)) || !resource.Name) {
+            return mcdr::err(operation, "DXIL binding reflection failed");
+        }
+        result["resources"].push_back(Json{
+            {"name", resource.Name}, {"kind", resource.Type}, {"register", resource.BindPoint},
+            {"space", resource.Space}, {"count", resource.BindCount == UINT_MAX ? 0u : resource.BindCount},
+            {"dimension", resource.Dimension}, {"returnType", resource.ReturnType},
+            {"comparison", (resource.uFlags & D3D_SIF_COMPARISON_SAMPLER) != 0},
+        });
+        if (resource.Type != D3D_SIT_CBUFFER) continue;
+        auto* bufferReflection = reflection->GetConstantBufferByName(resource.Name);
+        D3D12_SHADER_BUFFER_DESC buffer{};
+        if (!bufferReflection || FAILED(bufferReflection->GetDesc(&buffer)) || !buffer.Name) {
+            return mcdr::err(operation, "DXIL constant-buffer reflection failed");
+        }
+        Json members = Json::array();
+        for (UINT variableIndex = 0; variableIndex < buffer.Variables; ++variableIndex) {
+            auto* variable = bufferReflection->GetVariableByIndex(variableIndex);
+            D3D12_SHADER_VARIABLE_DESC member{};
+            D3D12_SHADER_TYPE_DESC type{};
+            if (!variable || FAILED(variable->GetDesc(&member)) || !member.Name ||
+                !variable->GetType() || FAILED(variable->GetType()->GetDesc(&type))) {
+                return mcdr::err(operation, "DXIL constant-member reflection failed");
+            }
+            members.push_back(Json{
+                {"name", member.Name}, {"offset", member.StartOffset}, {"size", member.Size},
+                {"rows", type.Rows}, {"columns", type.Columns}, {"elements", type.Elements},
+                {"type", type.Type}, {"typeClass", type.Class}, {"matrixRows", type.Class == D3D_SVC_MATRIX_ROWS},
+                {"used", (member.uFlags & D3D_SVF_USED) != 0},
+            });
+        }
+        result["constantBuffers"].push_back(Json{
+            {"name", buffer.Name}, {"size", buffer.Size}, {"members", std::move(members)},
+        });
+    }
+    return result.dump(-1, ' ', false, Json::error_handler_t::replace);
 #endif
 }
 

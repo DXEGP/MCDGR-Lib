@@ -46,4 +46,6 @@ SR provider 所有权独立于 JVM 创建缓存。`srCreateProvider(ctx, NONE, .
 后释放，FSR/XeSS 切换与上下文重建遵守相同约束。等待超时保留旧资源并返回失败；不得在 GPU 仍可能使用
 资源时强制销毁。无 context 的释放在 encoder 完成并销毁后调用，另检查队列 fence。
 
+设备的普通缓冲回收池最多保留 96 MiB。预算和诊断中的缓冲字节数按 D3D12 committed buffer 的默认 64 KiB 对齐计入。实际显存和共享内存占用看 DXGI 的 `local` 和 `nonLocal`，映射和绑定仍使用缓冲的有效范围。 `upMB` 只统计 UPLOAD，GPU_UPLOAD 和 CUSTOM 单独列出。内部材质页未纳入通用缓冲计数。
+
 启动只做实际 SDK 初始化、设备挂接和能力查询。Streamline 不在设备初始化阶段提交虚构显示尺寸的 DLSS 参数，也不写独立 `sl-probe.txt`；真实 viewport/尺寸/曝光参数由重建 adapter 在实际调用时设置。测试替身、故障注入和行为探针放在独立验证程序，生产模块保留正常运行需要的错误和生命周期契约。

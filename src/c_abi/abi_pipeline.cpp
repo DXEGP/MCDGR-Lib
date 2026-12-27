@@ -29,12 +29,9 @@ using PipelinePtr = Dx12Pipeline;
 
 extern "C" {
 
-PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipeline(const mcdr_pipeline_desc* desc) {
-    return mcdr_dx12CreateGraphicsPipelineWithConstants(desc, 0);
-}
-
-PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(
-    const mcdr_pipeline_desc* desc, int32_t byteSize) {
+static PipelinePtr* createPipelineFromDescriptor(
+    const mcdr_pipeline_desc* desc, int32_t byteSize, PipelineShaderSource source,
+    mcdr::Result<void*> (*create)(const PipelineDesc&)) {
     using mcdr::abi::failWithPtr;
     using mcdr::abi::setLastErrorf;
 
@@ -43,6 +40,7 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(
     }
 
     PipelineDesc d;
+    d.shaderSource = source;
     if (byteSize < 0 || byteSize > 128 || byteSize % 4 != 0) {
         return failWithPtr<PipelinePtr>(kCreate, "invalid root constant size");
     }
@@ -57,6 +55,10 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(
     }
     if (desc->psLen < 0 || (desc->psLen > 0 && desc->psData == nullptr)) {
         return failWithPtr<PipelinePtr>(kCreate, "psData/psLen mismatch");
+    }
+    if (source == PipelineShaderSource::Dxil &&
+        (desc->vsLen == 0 || desc->vsLen > 64 * 1024 * 1024 || desc->psLen > 64 * 1024 * 1024)) {
+        return failWithPtr<PipelinePtr>(kCreate, "invalid DXIL size");
     }
     if (desc->vsLen > 0) {
         const auto* first = static_cast<const uint8_t*>(desc->vsData);
@@ -136,11 +138,36 @@ PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(
         d.bindings[static_cast<size_t>(i)].reg = desc->bindings[i].reg;
     }
 
-    const auto r = createGraphicsPipeline(d);
+    const auto r = create(d);
     if (!r) {
         return failWithPtr<PipelinePtr>(kCreate, r.error().message);
     }
     return static_cast<PipelinePtr*>(*r);
+}
+
+PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipeline(const mcdr_pipeline_desc* desc) {
+    return mcdr_dx12CreateGraphicsPipelineWithConstants(desc, 0);
+}
+
+PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(
+    const mcdr_pipeline_desc* desc, int32_t byteSize) {
+    return createPipelineFromDescriptor(desc, byteSize, PipelineShaderSource::Hlsl, createGraphicsPipeline);
+}
+
+PipelinePtr* MCDR_CALL mcdr_dx12CreateGraphicsPipelineDxil(const mcdr_pipeline_desc* desc) {
+    return createPipelineFromDescriptor(desc, 0, PipelineShaderSource::Dxil, createGraphicsPipeline);
+}
+
+PipelinePtr* MCDR_CALL mcdr_dx12CreateComputePipelineDxil(const mcdr_pipeline_desc* desc) {
+    return createPipelineFromDescriptor(desc, 0, PipelineShaderSource::Dxil, createComputePipelineDxil);
+}
+
+int32_t MCDR_CALL mcdr_dx12DispatchComputeDxil(mcdr_command_ctx* ctx, PipelinePtr* pipeline,
+                                                const mcdr_binding_slot* bindings, int32_t count,
+                                                int32_t x, int32_t y, int32_t z) {
+    const auto result = dispatchComputeDxil(ctx, pipeline, bindings, count, x, y, z);
+    if (!result) return mcdr::abi::failResult("mcdr_dx12DispatchComputeDxil", result.error());
+    return 1;
 }
 
 void MCDR_CALL mcdr_dx12DestroyPipeline(PipelinePtr* pipeline) { destroyPipeline(pipeline); }

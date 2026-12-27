@@ -29,8 +29,8 @@ extern "C" {
 // Bumped whenever ANY struct layout or signature below changes; the Java side asserts equality at load
 // time and aborts backend creation on mismatch. Any new aggregate or signature must update the matching
 // Kotlin mirrors and native metadata; the loader rejects a partial update before device creation.
-// Version 40 adds shared terrain layer inputs and the layer draw opcode.
-#define MCDR_ABI_VERSION 40u
+// Version 41 adds indexed drawing batches with shared bindings and per-draw geometry and CBVs.
+#define MCDR_ABI_VERSION 43u
 
 // The same value at runtime, so a stale Java-side constant cannot be optimised away and a mismatched
 // pair fails at load time rather than at first draw.
@@ -71,15 +71,33 @@ using mcdr_fence_mgr = struct mcdr_fence_mgr;
 // Every struct below has an exact Java mirror built from MemoryLayout; offsets and sizes are asserted
 // at runtime by mcdrABILayout(), never by hand.
 
+// A graphics-only slot supplied by the terrain command signature, with no CPU resource payload.
+enum { MCDR_BINDING_TERRAIN_CONSTANTS_V1 = 6 };
+
 // One pipeline binding slot, shared by mcdr_dx12PushDescriptors and the bundle recorder.
 using mcdr_binding_slot = struct mcdr_binding_slot {
-    int32_t type; // 0 = CBV, 1 = SRV (texture view), 2 = SRV (texel buffer)
+    int32_t type; // 0 CBV, 1 texture SRV, 2 texel SRV, 3 texture UAV, 4 raw UAV, 5 raw SRV, 6 terrain constants
     int32_t texelFormat; // type 2: GpuFormat ordinal, -1 = RAW SRV (offset aligned to 4 bytes)
-    mcdr_object* buffer; // type 0/2 only
-    mcdr_object* view; // type 1 only
+    mcdr_object* buffer; // type 0/2/4/5
+    mcdr_object* view; // type 1 view or type 3 storage texture
     mcdr_object* sampler; // type 1 only; null selects the default sampler
-    int64_t offset; // type 0/2 only
-    int64_t length; // type 0/2 only
+    int64_t offset; // type 0/2/4/5
+    int64_t length; // type 0/2/4/5
+};
+
+using mcdr_indexed_draw_v1 = struct mcdr_indexed_draw_v1 {
+    mcdr_object* vertexBuffer;
+    int64_t vertexOffset;
+    int64_t vertexBytes;
+    mcdr_object* indexBuffer;
+    int32_t firstIndex;
+    int32_t indexCount;
+};
+
+using mcdr_constant_buffer_range_v1 = struct mcdr_constant_buffer_range_v1 {
+    mcdr_object* buffer;
+    int64_t offset;
+    int64_t length;
 };
 
 // One draw's index/vertex geometry, used by the bundle recorder.
@@ -128,7 +146,7 @@ using mcdr_input_element_desc = struct mcdr_input_element_desc {
 };
 
 using mcdr_pipeline_binding_desc = struct mcdr_pipeline_binding_desc {
-    uint8_t type; // 0 = CBV, 1 = SRV + static sampler, 2 = SRV
+    uint8_t type; // Same resource kinds as mcdr_binding_slot.type
     uint8_t reg;
 };
 
@@ -722,6 +740,9 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12CreateDevice(char* buf, int32_t cap);
 // 产生原生异常并以异常码 2170 作为进程退出码。幂等，重复调用安全。
 MCDR_API void MCDR_CALL mcdr_dx12DestroyDevice(void);
 
+MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateTexture3DV1(int32_t usage, int32_t format, int32_t width,
+                                                         int32_t height, int32_t depth, int32_t mipLevels);
+MCDR_API int32_t MCDR_CALL mcdr_dx12ClearStorageV1(mcdr_command_ctx* ctx, mcdr_object* storage);
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateTexture(int32_t usage, int32_t format, int32_t width,
                                                        int32_t height, int32_t depthOrLayers,
                                                        int32_t mipLevels);
@@ -739,6 +760,10 @@ MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateSampler(int32_t addressU, int32_t
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateSamplerWithMipBias(
     int32_t addressU, int32_t addressV, int32_t minFilter, int32_t magFilter, int32_t maxAnisotropy,
     float maxLod, float mipLodBias);
+
+MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateComparisonSampler(
+    int32_t addressU, int32_t addressV, int32_t minFilter, int32_t magFilter,
+    float maxLod, int32_t comparison);
 
 MCDR_API mcdr_object* MCDR_CALL mcdr_dx12CreateTextureView(mcdr_object* texture, int32_t baseMipLevel,
                                                            int32_t mipLevels);
@@ -766,6 +791,11 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12EnumerateAdapters(char* buf, int32_t cap);
 // size-query：buf == nullptr 或 cap <= 0 返回所需字节数（**含**结尾 NUL）；否则写入 NUL 结尾 UTF-8 并
 // 返回写入字节数（**不含** NUL）。没有 ACTIVE 设备（尚未创建或已销毁）返回 0。
 MCDR_API int32_t MCDR_CALL mcdr_dx12GetAdapterInfo(char* buf, int32_t cap);
+// One sample, in bytes except the last word. No partial writes on failure.
+// Physical/commit available, local budget/usage, non-local budget/usage, private/working set,
+// idle terrain DEFAULT/UPLOAD, live GPU_UPLOAD and terrain descriptor writes.
+enum { MCDR_MEMORY_BUDGET_WORDS_V1 = 12 };
+MCDR_API int32_t MCDR_CALL mcdr_dx12ReadMemoryBudgetV1(uint64_t* words, int32_t count);
 
 MCDR_API uint64_t MCDR_CALL mcdr_dx12GetQueueHandle(void);
 MCDR_API uint64_t MCDR_CALL mcdr_dx12GetDeviceHandle(void);
@@ -890,6 +920,8 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12ApplySmaaToTexture(mcdr_command_ctx* ctx, mc
 // copyTextureToTexture 做不到（缩放系数不是 1）。
 MCDR_API int32_t MCDR_CALL mcdr_dx12BlitTextureToTexture(mcdr_command_ctx* ctx, mcdr_object* src,
                                                          mcdr_object* dst);
+// Regenerates color mips from level zero outside a render pass. Returns 1 on success, 0 on error.
+MCDR_API int32_t MCDR_CALL mcdr_dx12GenerateTextureMips(mcdr_command_ctx* context, mcdr_object* texture);
 // 后置锐化（TAA / DLAA / DLSS 共用）：src -> dst 的 5-tap unsharp，amount 取 [0,1]；
 // src == dst 会被拒绝（返回 0），调用方需准备第二张同尺寸纹理。
 MCDR_API int32_t MCDR_CALL mcdr_dx12SharpenTextureToTexture(mcdr_command_ctx* ctx, mcdr_object* src,
@@ -952,6 +984,13 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12AsyncSendCommandsReady(mcdr_command_ctx* ctx
 MCDR_API void MCDR_CALL mcdr_dx12ClearAsyncRenderCtx(void);
 
 MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateGraphicsPipeline(const mcdr_pipeline_desc* desc);
+// Uses validated SM 6.x DXIL in vsData/psData. Each sampled image binds tN and sN in space0.
+MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateGraphicsPipelineDxil(const mcdr_pipeline_desc* desc);
+// Compute DXIL occupies vsData/vsLen. Release with mcdr_dx12DestroyPipeline.
+MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateComputePipelineDxil(const mcdr_pipeline_desc* desc);
+MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchComputeDxil(mcdr_command_ctx* ctx, mcdr_pipeline* pipeline,
+                                                       const mcdr_binding_slot* bindings, int32_t count,
+                                                       int32_t x, int32_t y, int32_t z);
 MCDR_API mcdr_pipeline* MCDR_CALL mcdr_dx12CreateGraphicsPipelineWithConstants(
     const mcdr_pipeline_desc* desc, int32_t byteSize);
 MCDR_API int32_t MCDR_CALL mcdr_dx12PushGraphicsConstants(mcdr_command_ctx* context, const void* data,
@@ -988,6 +1027,11 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12DispatchCompute(mcdr_command_ctx* ctx, mcdr_
 MCDR_API int32_t MCDR_CALL mcdr_dx12CompileShaderDxc(const char* source, int32_t sourceLen,
                                                      const char* entry, const char* profile, void* outDxil,
                                                      int32_t outCapacity);
+
+// Validates DXIL and reports its stage, model, signatures and bindings. Returns UTF-8 bytes
+// including NUL, or 0 with mcdrLastError. Pass (NULL, 0) to query the required capacity.
+MCDR_API int32_t MCDR_CALL mcdr_dx12ReflectShaderDxil(const void* dxil, int32_t dxilSize,
+                                                    char* outJson, int32_t outCapacity);
 
 // 能力与原因的统一查询（与界面置灰的判据同源）。返回 1=支持 0=不支持；
 // outReason 写入 UTF-8 原因（可为 NULL / capacity=0，只查能力）。
@@ -1119,6 +1163,9 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12Draw(mcdr_command_ctx* ctx, int32_t vertexCo
                                          int32_t firstVertex, int32_t firstInstance);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DrawIndexedIndirect(mcdr_command_ctx* ctx, mcdr_object* commands,
                                                         int64_t offset, int32_t drawCount);
+// One storage buffer contains a u32 count and the indexed command stream. Offsets are bytes.
+MCDR_API int32_t MCDR_CALL mcdr_dx12DrawTerrainIndirectV1(mcdr_command_ctx* ctx, mcdr_object* commands,
+                                                          int64_t offset, int64_t countOffset, int32_t maxCount);
 MCDR_API int32_t MCDR_CALL mcdr_dx12DrawIndirect(mcdr_command_ctx* ctx, mcdr_object* commands, int64_t offset,
                                                  int32_t drawCount);
 
@@ -1275,6 +1322,24 @@ MCDR_API int32_t MCDR_CALL mcdr_dx12MultiDrawBound(mcdr_command_ctx* ctx, int32_
                                                    int32_t bindingCount, const int32_t* overrideIndices,
                                                    int32_t overrideCount,
                                                    const mcdr_binding_slot* drawBindings);
+
+// Ordered, single-instance R32_UINT draws from vertex slot 0 on the current registered graphics pipeline.
+// Constant ranges are draw-major, in the order of the unique constantSlots indices into sharedBindings.
+// Arrays are read during this call. GPU resources remain retained until recording retirement.
+// A batch is one resource access. Draws must not rely on an intervening UAV barrier.
+// Success leaves the final IA and CBV bindings active. Invalid rows leave the recording unchanged.
+// After recording starts, a failure rejects the command list. Check mcdr_dx12CommandRecordingStatusV1.
+MCDR_API int32_t MCDR_CALL mcdr_dx12DrawIndexedBatchV1(
+    mcdr_command_ctx* ctx, const mcdr_indexed_draw_v1* draws, int32_t drawCount, int32_t vertexStride,
+    const mcdr_binding_slot* sharedBindings, int32_t bindingCount, const int32_t* constantSlots,
+    int32_t constantCount, const mcdr_constant_buffer_range_v1* constants);
+// V2 creates a context-owned immutable batch when *batchHandle is zero. Creation records the first
+// submission. A hit passes non-zero batchHandle with all row arrays null and counts zero.
+MCDR_API int32_t MCDR_CALL mcdr_dx12DrawIndexedBatchV2(
+    mcdr_command_ctx* ctx, uintptr_t* batchHandle, const mcdr_indexed_draw_v1* draws, int32_t drawCount,
+    int32_t vertexStride, const mcdr_binding_slot* sharedBindings, int32_t bindingCount,
+    const int32_t* constantSlots, int32_t constantCount, const mcdr_constant_buffer_range_v1* constants);
+MCDR_API int32_t MCDR_CALL mcdr_dx12ReleaseIndexedDrawBatchV2(mcdr_command_ctx* ctx, uintptr_t batchHandle);
 
 MCDR_API void* MCDR_CALL mcdr_dx12CreateWorkGraph(
     uint32_t schemaVersion, const void* dxil, int32_t dxilSize, const char* programName,
@@ -1643,11 +1708,12 @@ MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV5(const void* nodes, in
                                                            int32_t uniformCount, uint64_t budget,
                                                            const void* reduce, int32_t reduceBytes,
                                                            uint32_t bindingMode);
-// V6 accepts one stable section table with appended spatial region rows, plus one BFS membership/fade slice per page.
+// V6 accepts 32-byte physical rows, 8-byte spatial mappings, 32-byte region rows and one u64 reachability mask per region.
+// V6 globals span at least 48 bytes including the fade clock at offsets 36, 40 and 44.
 // Mode 1 uses descriptor tables. Mode 2 indexes persistent backing views through a t18 page metadata SRV.
 // Mode 2 batch handles belong to the recording thread. Draw, query and destroy them on that thread.
 // Modes 3 and 4 return one recording-thread handle per layer. Match WG and mesh instance strides:
-// mode 3 reserves 32 bytes per section, mode 4 packs XYZ and fade into 16 bytes.
+// mode 3 reserves 32 bytes per section, mode 4 packs XYZ and publication time into 16 bytes.
 MCDR_API void* MCDR_CALL mcdr_dx12CreateTerrainWorkGraphV6(const void* nodes, int32_t nodesBytes,
                                                            const void* initialize, int32_t initializeBytes,
                                                            const void* finalize, int32_t finalizeBytes,

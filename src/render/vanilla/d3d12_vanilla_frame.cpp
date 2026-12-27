@@ -1314,7 +1314,8 @@ void failRasterInputPass(void* context) {
 }
 
 int beginRasterInputPass(void* context, uint32_t indexed, void* indirectCommands,
-                         const void* extraBindings, uint32_t extraBindingCount, void** token) {
+                         const void* extraBindings, uint32_t extraBindingCount, void** token,
+                         RasterInputSource source) {
     if (token) *token = nullptr;
     auto* nativeContext = static_cast<CommandContext*>(context);
     if (!nativeContext || !token || indexed > 1 || (extraBindingCount != 0 && !extraBindings))
@@ -1332,8 +1333,10 @@ int beginRasterInputPass(void* context, uint32_t indexed, void* indirectCommands
         !nativeContext->commandList)
         return failed("raster input has no active recording owner");
     if (!state.activePass || state.activePass->pass != 0x10000) return 0;
-    if (const auto collected = collectGraphicsInputs(context, indexed != 0, indirectCommands); !collected)
-        return failed(collected.error().message.c_str());
+    if (source == RasterInputSource::CurrentBindings) {
+        if (const auto collected = collectGraphicsInputs(context, indexed != 0, indirectCommands); !collected)
+            return failed(collected.error().message.c_str());
+    }
     if (extraBindingCount != 0) {
         if (const auto appended = appendGraphicsInputBindings(context, extraBindings, extraBindingCount); !
             appended)

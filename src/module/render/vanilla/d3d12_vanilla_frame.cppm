@@ -104,8 +104,10 @@ int beginDeclaredPass(void* context, uint32_t pass, const PassResourceUse* uses,
 int finishDeclaredPass(void* context, DeclaredPassToken* token);
 int beginRasterAttachmentPass(void* context, void** token);
 int declareAdditionalRasterAttachment(void* context, void* target);
+enum class RasterInputSource { CurrentBindings, PreparedBatch };
 int beginRasterInputPass(void* context, uint32_t indexed, void* indirectCommands,
-                         const void* extraBindings, uint32_t extraBindingCount, void** token);
+                         const void* extraBindings, uint32_t extraBindingCount, void** token,
+                         RasterInputSource source = RasterInputSource::CurrentBindings);
 int finishRasterInputPass(void* context, void* token);
 void failRasterInputPass(void* context);
 int executeSmaaWorldPost(void* context, PostAdapter adapter, void* scene);

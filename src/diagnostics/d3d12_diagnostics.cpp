@@ -2,6 +2,8 @@ module;
 
 #include "_d3d12_module_prelude.h"
 #include "d3d12_frame_calls.h"
+#include <algorithm>
+#include <atomic>
 #include <dbghelp.h>
 #include <cwchar>
 #pragma comment(lib, "dbghelp.lib")
@@ -9,9 +11,9 @@ module;
 module mcdr.d3d12.device;
 
 namespace d3d12_mc {
-static int gLogLevel = 0;
+static std::atomic<int> gLogLevel{0};
 
-static bool gShutdownTraceAlways = true;
+static std::atomic<bool> gShutdownTraceAlways{true};
 
 static std::mutex gMirrorMutex;
 static std::string gConfiguredLogPath;
@@ -70,10 +72,71 @@ void logFrameCallCounters() {
                   (*calls)[FrameCall::CopyDescriptors], (*calls)[FrameCall::ExecuteCommandLists],
                   (*calls)[FrameCall::ResourceBarrier], (*calls)[FrameCall::CreateCommittedResource]);
     emitLogLine("INFO", line);
+    const auto count = [&](FrameCall call) { return (*calls)[call]; };
+    const auto microseconds = [&](FrameCall call) { return count(call) / 1'000.0; };
+    std::snprintf(line, sizeof(line),
+                  "D3D12 commands/frame: lists=%.2f pass=%.2f draw=%.2f dispatch=%.2f indirect=%.2f",
+                  count(FrameCall::CommandLists), count(FrameCall::RenderPasses), count(FrameCall::Draws),
+                  count(FrameCall::Dispatches), count(FrameCall::IndirectCalls));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line),
+                  "D3D12 state/frame: barriers=%.2f pipeline=%.2f bind=%.2f heaps=%.2f",
+                  count(FrameCall::BarrierEntries), count(FrameCall::PipelineBinds), count(FrameCall::ResourceBinds),
+                  count(FrameCall::DescriptorHeaps));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line),
+                  "D3D12 descriptors/frame: writes=%.2f copies=%.2f transient=%.2f",
+                  count(FrameCall::DescriptorWrites), count(FrameCall::DescriptorCopies),
+                  count(FrameCall::TransientDescriptorSlots));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 pipeline refs/frame: retained=%.2f released=%.2f",
+                  count(FrameCall::PipelineRetains), count(FrameCall::PipelineReleases));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 replay/frame: %.2f calls, %.2f bytes, %.2f batches, %.2f us",
+                  count(FrameCall::ReplayCalls), count(FrameCall::ReplayBytes), count(FrameCall::DrawRunBatches),
+                  microseconds(FrameCall::ReplayNanos));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 submit us/frame: record=%.2f lock=%.2f wait=%.2f",
+                  microseconds(FrameCall::SubmitNanos), microseconds(FrameCall::SubmitLockNanos),
+                  microseconds(FrameCall::SubmitWaitNanos));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 begin us/frame: lists=%.2f passes=%.2f",
+                  microseconds(FrameCall::BeginCommandListNanos), microseconds(FrameCall::BeginRenderPassNanos));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 fence wait us/frame: graphics=%.2f context=%.2f",
+                  microseconds(FrameCall::QueueFenceWaitNanos), microseconds(FrameCall::ContextFenceWaitNanos));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 surface us/frame: acquire=%.2f pending=%.2f settle=%.2f",
+                  microseconds(FrameCall::AcquireNanos), microseconds(FrameCall::PendingPresentWaitNanos),
+                  microseconds(FrameCall::SettlePresentWaitNanos));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 Present us/frame: same=%.2f hybrid=%.2f throttle=%.2f",
+                  microseconds(FrameCall::PresentNanos), microseconds(FrameCall::HybridPresentNanos),
+                  microseconds(FrameCall::HybridThrottleNanos));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 back buffer wait us/frame: same=%.2f hybrid=%.2f",
+                  microseconds(FrameCall::AcquireSameAdapterFenceNanos),
+                  microseconds(FrameCall::AcquireHybridFenceNanos));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 hybrid queue waits/frame: %.2f", count(FrameCall::HybridQueueWaits));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 buffer copy bytes/frame: upload=%.2f device=%.2f readback=%.2f",
+                  count(FrameCall::CopyUploadBufferBytes), count(FrameCall::CopyDeviceBufferBytes),
+                  count(FrameCall::CopyReadbackBufferBytes));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 buffer copies/frame: upload=%.2f device=%.2f readback=%.2f",
+                  count(FrameCall::CopyUploadBufferRegions), count(FrameCall::CopyDeviceBufferRegions),
+                  count(FrameCall::CopyReadbackBufferRegions));
+    emitLogLine("INFO", line);
+    std::snprintf(line, sizeof(line), "D3D12 texture copies/frame: upload=%.2f device=%.2f readback=%.2f",
+                  count(FrameCall::CopyFromUploadBufferToTexture), count(FrameCall::CopyTextureToDeviceBuffer) +
+                  count(FrameCall::CopyFromDeviceBufferToTexture) + count(FrameCall::CopyTextureToTexture),
+                  count(FrameCall::CopyTextureToReadback));
+    emitLogLine("INFO", line);
 }
 
 void dbgLog(const char* fmt, ...) {
-    if (gLogLevel < 1) return;
+    if (nativeLogLevel() < 1) return;
     char line[2048];
     va_list ap;
     va_start(ap, fmt);
@@ -82,7 +145,7 @@ void dbgLog(const char* fmt, ...) {
     emitLogLine("WARN", line);
 }
 void dbgLogError(const char* fmt, ...) {
-    if (gLogLevel < 0) return;
+    if (nativeLogLevel() < 0) return;
     char line[2048];
     va_list ap;
     va_start(ap, fmt);
@@ -91,7 +154,7 @@ void dbgLogError(const char* fmt, ...) {
     emitLogLine("ERROR", line);
 }
 void dbgLogWarn(const char* fmt, ...) {
-    if (gLogLevel < 1) return;
+    if (nativeLogLevel() < 1) return;
     char line[2048];
     va_list ap;
     va_start(ap, fmt);
@@ -100,7 +163,7 @@ void dbgLogWarn(const char* fmt, ...) {
     emitLogLine("WARN", line);
 }
 void dbgLogInfo(const char* fmt, ...) {
-    if (gLogLevel < 2) return;
+    if (nativeLogLevel() < 2) return;
     char line[2048];
     va_list ap;
     va_start(ap, fmt);
@@ -109,7 +172,7 @@ void dbgLogInfo(const char* fmt, ...) {
     emitLogLine("INFO", line);
 }
 void dbgLogProgress(const char* fmt, ...) {
-    if (!gShutdownTraceAlways && gLogLevel < 2) return;
+    if (!gShutdownTraceAlways.load(std::memory_order_relaxed) && nativeLogLevel() < 2) return;
     char line[2048];
     va_list ap;
     va_start(ap, fmt);
@@ -118,7 +181,7 @@ void dbgLogProgress(const char* fmt, ...) {
     emitLogLine("INFO", line);
 }
 void dbgLogDebug(const char* fmt, ...) {
-    if (gLogLevel < 3) return;
+    if (nativeLogLevel() < 3) return;
     char line[2048];
     va_list ap;
     va_start(ap, fmt);
@@ -126,8 +189,8 @@ void dbgLogDebug(const char* fmt, ...) {
     va_end(ap);
     emitLogLine("DEBUG", line);
 }
-void setLogLevel(int level) { gLogLevel = (level < 0) ? 0 : (level > 3) ? 3 : level; }
-void setShutdownTraceAlways(bool always) { gShutdownTraceAlways = always; }
+void setLogLevel(int level) { gLogLevel.store(std::clamp(level, 0, 3), std::memory_order_relaxed); }
+void setShutdownTraceAlways(bool always) { gShutdownTraceAlways.store(always, std::memory_order_relaxed); }
 
 static DWORD gInfoQueueCookie = 0;
 static void CALLBACK dx12DebugMessageCallback(D3D12_MESSAGE_CATEGORY,
@@ -265,7 +328,7 @@ void installCrashHandlerOnce() {
     SetUnhandledExceptionFilter(reinterpret_cast<LPTOP_LEVEL_EXCEPTION_FILTER>(reinterpret_cast<void*>(&dx12CrashFilter)));
 }
 
-int nativeLogLevel() { return gLogLevel; }
+int nativeLogLevel() { return gLogLevel.load(std::memory_order_relaxed); }
 
 void registerDebugMessageCallback(ID3D12InfoQueue1* queue) {
     if (FAILED(queue->RegisterMessageCallback(&dx12DebugMessageCallback,

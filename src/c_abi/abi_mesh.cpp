@@ -422,6 +422,20 @@ int32_t MCDR_CALL mcdr_dx12CompileShaderDxc(const char* source, int32_t sourceLe
     return size;
 }
 
+int32_t MCDR_CALL mcdr_dx12ReflectShaderDxil(const void* dxil, int32_t dxilSize,
+                                            char* outJson, int32_t outCapacity) {
+    constexpr auto entry = "mcdr_dx12ReflectShaderDxil";
+    if (!dxil || dxilSize <= 0 || dxilSize > 64 * 1024 * 1024) {
+        return mcdr::abi::failWith(entry, "invalid DXIL size");
+    }
+    if (outCapacity < 0 || (!outJson && outCapacity > 0)) {
+        return mcdr::abi::failWith(entry, "invalid reflection output buffer");
+    }
+    const auto reflected = reflectShaderDxil(dxil, dxilSize);
+    if (!reflected) return mcdr::abi::failWith(entry, reflected.error().message);
+    return mcdr::abi::writeString(*reflected, outJson, outCapacity);
+}
+
 static PipelinePtr* createMeshPipelineErased(const mcdr_mesh_pipeline_desc* desc, uint64_t rootSignature,
                                              int32_t byteSize = 0) {
     using mcdr::abi::failWithPtr;
